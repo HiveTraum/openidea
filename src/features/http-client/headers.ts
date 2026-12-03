@@ -2,7 +2,7 @@
 import type { Completion, CompletionContext, CompletionResult } from "@codemirror/autocomplete";
 import { METHODS } from "./language";
 
-const REQUEST_LINE = new RegExp(`^\\s*(?:(?:${METHODS.join("|")})\\s+\\S|https?://|\\{\\{)`);
+const REQUEST_LINE = new RegExp(`^\\s*(?:(?:${METHODS.join("|")}|GRPC)\\s+\\S|https?://|\\{\\{)`);
 const COMMENT = /^\s*(?:#|\/\/)/;
 
 const HEADERS = [

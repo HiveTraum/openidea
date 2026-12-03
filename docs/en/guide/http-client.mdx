@@ -98,6 +98,22 @@ You can also click the run icon in the gutter next to a request line. The editor
 - Starting a new run cancels the one in progress.
 - **Run All** runs requests in order. It stops if a request can't be prepared (for example, an unresolved variable); network errors are recorded and the next request runs.
 
+## gRPC requests
+
+```http
+### Say hello
+GRPC localhost:9003/example.Greeter/SayHello
+Authorization: Bearer {{token}}
+
+{ "name": "World" }
+```
+
+- The request line is `GRPC host:port/package.Service/Method`. Without a scheme, or with `grpc://` or `http://`, the connection is plaintext; `grpcs://` and `https://` use TLS.
+- Headers are sent as metadata. The body is the request message as JSON, with the field names of the `.proto` file or their camelCase form; an empty body sends an empty message. Variables and `< ./file` work as in HTTP requests.
+- Message types come from the server's reflection service. When the server has none, the IDE reads the `.proto` file in the project that declares the service; its imports resolve against the file's folder and each folder above it, up to the project root.
+- The response shows the gRPC status (`OK`, `NOT_FOUND: message`) in place of the HTTP status, and the message as JSON. A server-streaming method shows its messages as a JSON array once the stream ends; **Stop Request** cancels a stream that does not end. Trailers are listed after the headers under **Headers**.
+- **Convert to cURL and Copy** copies a `grpcurl` command.
+
 ## Responses
 
 The **HTTP Client** tab in the Services tool window lists past exchanges on the left, newest first, with status, method, name and time. For the selected one it shows:
@@ -168,6 +184,7 @@ Navigation reads local source and module configuration, including unsaved editor
 
 - JavaScript response handlers (`> {% ... %}`, `> handler.js`) and pre-request scripts. Handler lines are recognized and skipped.
 - Saving responses with `>>` / `>>!`, and `<>` references to previous responses (skipped).
-- WebSocket, gRPC and GraphQL requests in `.http` files. GraphQL has its own support in `.graphql` files.
+- WebSocket and GraphQL requests in `.http` files. GraphQL has its own support in `.graphql` files.
+- gRPC methods that take a stream of messages (client and bidirectional streaming), and showing a server stream while it runs.
 - Per-request SSL options, client certificates, turning off redirects, and cookie jars.
 - Importing from or exporting to cURL.

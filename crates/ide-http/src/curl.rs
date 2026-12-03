@@ -5,6 +5,9 @@ use crate::PreparedRequest;
 
 /// `req` as a cURL command line, one option per line (POSIX shell quoting).
 pub fn to_curl(req: &PreparedRequest) -> String {
+    if req.method == crate::grpc::METHOD {
+        return to_grpcurl(req);
+    }
     let mut parts = vec![format!("curl -X {} {}", req.method, quote(&req.url))];
     for (k, v) in &req.headers {
         parts.push(format!("-H {}", quote(&format!("{k}: {v}"))));
@@ -12,6 +15,24 @@ pub fn to_curl(req: &PreparedRequest) -> String {
     if let Some(body) = &req.body {
         parts.push(format!("--data-raw {}", quote(body)));
     }
+    parts.join(" \\\n  ")
+}
+
+/// A gRPC request as the grpcurl command that sends it.
+fn to_grpcurl(req: &PreparedRequest) -> String {
+    let (scheme, rest) = req.url.split_once("://").unwrap_or(("grpc", &req.url));
+    let (address, method) = rest.split_once('/').unwrap_or((rest, ""));
+    let mut parts = vec!["grpcurl".to_owned()];
+    if !matches!(scheme, "grpcs" | "https") {
+        parts[0].push_str(" -plaintext");
+    }
+    for (k, v) in &req.headers {
+        parts.push(format!("-H {}", quote(&format!("{k}: {v}"))));
+    }
+    if let Some(body) = &req.body {
+        parts.push(format!("-d {}", quote(body)));
+    }
+    parts.push(format!("{} {}", quote(address), quote(method)));
     parts.join(" \\\n  ")
 }
 
@@ -252,6 +273,25 @@ mod tests {
             http,
             "POST https://api.example.com/users?q=a b\nContent-Type: application/json\n\n{\"name\": \"O'Brien\"}\n"
         );
+    }
+
+    #[test]
+    fn a_grpc_request_becomes_a_grpcurl_command() {
+        let mut req = PreparedRequest {
+            name: None,
+            method: "GRPC".into(),
+            url: "localhost:9003/example.Greeter/SayHello".into(),
+            headers: vec![("Authorization".into(), "Bearer x".into())],
+            body: Some("{\"name\": \"World\"}".into()),
+        };
+        assert_eq!(
+            to_curl(&req),
+            "grpcurl -plaintext \\\n  -H 'Authorization: Bearer x' \\\n  -d '{\"name\": \"World\"}' \\\n  'localhost:9003' 'example.Greeter/SayHello'"
+        );
+        req.url = "grpcs://api.example.com/example.Greeter/SayHello".into();
+        req.headers.clear();
+        req.body = None;
+        assert_eq!(to_curl(&req), "grpcurl \\\n  'api.example.com' 'example.Greeter/SayHello'");
     }
 
     #[test]

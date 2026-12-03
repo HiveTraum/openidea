@@ -98,6 +98,22 @@ OpenIDEA 会从请求文件所在目录开始，逐级向上查找到项目根�
 - 开始新的运行会取消正在进行的运行。
 - **运行全部** 按顺序执行。某个请求无法准备（例如有未解析的变量）时停止；网络错误会被记录下来，然后继续下一个请求。
 
+## gRPC 请求
+
+```http
+### Say hello
+GRPC localhost:9003/example.Greeter/SayHello
+Authorization: Bearer {{token}}
+
+{ "name": "World" }
+```
+
+- 请求行写作 `GRPC host:port/package.Service/Method`。不写协议，或使用 `grpc://`、`http://` 时为明文连接；`grpcs://` 和 `https://` 使用 TLS。
+- 请求头作为元数据发送。请求体是 JSON 形式的请求消息，字段名可用 `.proto` 文件中的写法或其 camelCase 形式；请求体为空时发送空消息。变量和 `< ./file` 的用法与 HTTP 请求相同。
+- 消息类型来自服务器的反射服务。服务器没有反射服务时，IDE 读取项目中声明该服务的 `.proto` 文件；其导入相对于该文件所在目录及各级上层目录解析，直到项目根目录。
+- 响应显示 gRPC 状态（`OK`、`NOT_FOUND: message`）而不是 HTTP 状态，消息以 JSON 显示。服务端流式方法在流结束后以 JSON 数组显示全部消息；流不结束时可用**停止请求**取消。尾部元数据在**标头**中列在响应头之后。
+- **转换为 cURL 并复制**会复制一条 `grpcurl` 命令。
+
 ## 响应
 
 服务工具窗口的 **HTTP 客户端** 标签页左侧按时间倒序列出历史请求，显示状态、方法、名称和耗时。选中某条后显示：
@@ -168,6 +184,7 @@ Laravel 和 Symfony 的路由也会建立索引，来源是声明路由的 PHP �
 
 - JavaScript 响应处理脚本（`> {% ... %}`、`> handler.js`）和请求前脚本。处理脚本行能被识别，但会跳过。
 - 用 `>>` / `>>!` 保存响应，以及 `<>` 引用之前的响应（会跳过）。
-- 在 `.http` 文件中发送 WebSocket、gRPC 和 GraphQL 请求。GraphQL 在 `.graphql` 文件中有单独的支持。
+- 在 `.http` 文件中发送 WebSocket 和 GraphQL 请求。GraphQL 在 `.graphql` 文件中有单独的支持。
+- 接收消息流的 gRPC 方法（客户端流和双向流），以及在服务端流进行时实时显示消息。
 - 按请求配置 SSL、客户端证书、关闭重定向和 Cookie 存储。
 - 与 cURL 互相转换。

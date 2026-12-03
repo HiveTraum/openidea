@@ -2,13 +2,14 @@
 //!
 //! [`parse`] splits a file into requests, [`env`] resolves `{{variables}}` from
 //! `http-client(.private).env.json`, [`exec`] sends a request (cancellable,
-//! timed) and [`history`] keeps the responses. [`client`] builds every HTTP client
+//! timed), [`grpc`] sends the `GRPC` ones, and [`history`] keeps the responses. [`client`] builds every HTTP client
 //! of the backend, with the proxy of System Settings › HTTP Proxy.
 
 pub mod client;
 pub mod curl;
 pub mod env;
 pub mod exec;
+pub mod grpc;
 pub mod history;
 #[cfg(target_os = "macos")]
 mod pac;
@@ -39,21 +40,27 @@ pub struct RunInput<'a> {
 /// variables, missing includes) fail; transport errors are part of the exchange.
 pub async fn run(input: RunInput<'_>, cancel: &CancellationToken) -> IdeResult<HttpExchange> {
     let request = prepare(&input)?;
-    send(request, input.file, cancel).await
+    send(request, input.file, input.root, cancel).await
 }
 
 /// Sends an already prepared request (one the user approved as shown); `file` is the
-/// request file it came from, for the history.
+/// request file it came from, for the history; `root` is the project, whose `.proto`
+/// files describe a gRPC server without reflection.
 pub async fn send(
     request: PreparedRequest,
     file: Option<&Path>,
+    root: Option<&Path>,
     cancel: &CancellationToken,
 ) -> IdeResult<HttpExchange> {
     let time_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64() * 1000.0)
         .unwrap_or_default();
-    let result = exec::execute(&request, cancel).await;
+    let result = if request.method == grpc::METHOD {
+        grpc::execute(&request, root, cancel).await
+    } else {
+        exec::execute(&request, cancel).await
+    };
     if let Err(e) = &result
         && e.kind == ide_core::error::ErrorKind::Cancelled
     {
@@ -72,6 +79,7 @@ pub async fn send(
             url: request.url.clone(),
             status: response.as_ref().map(|r| r.status),
             total_ms: response.as_ref().map(|r| r.total_ms),
+            grpc_status: response.as_ref().and_then(|r| r.grpc.as_ref()).map(|s| s.name.clone()),
             file: file.map(IpcPath::from),
             error,
         },

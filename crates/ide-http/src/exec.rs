@@ -66,6 +66,9 @@ pub struct HttpResponse {
     pub ttfb_ms: f64,
     /// Request start → body fully read.
     pub total_ms: f64,
+    /// How a gRPC call ended; `None` for HTTP requests.
+    #[serde(default)]
+    pub grpc: Option<crate::grpc::GrpcStatus>,
 }
 
 /// Substitutes variables and reads `< file` includes (relative to the request
@@ -109,6 +112,9 @@ pub fn prepare(
             Some((_, host)) => format!("http://{host}{url}"),
             None => return Err(IdeError::invalid(format!("relative URL {url} needs a Host header"))),
         }
+    } else if raw.block.method == crate::grpc::METHOD {
+        // `grpc://` and `grpcs://` stay as written; `grpc::Target` reads them.
+        url
     } else {
         with_scheme(&url)
     };
@@ -269,6 +275,7 @@ pub async fn execute(req: &PreparedRequest, cancel: &CancellationToken) -> IdeRe
         truncated: size > bytes.len(),
         ttfb_ms: ttfb.as_secs_f64() * 1000.0,
         total_ms: total.as_secs_f64() * 1000.0,
+        grpc: None,
     })
 }
 

@@ -47,7 +47,10 @@ pub fn tls_config() -> IdeResult<rustls::ClientConfig> {
 }
 
 fn base_builder(redirect: reqwest::redirect::Policy) -> IdeResult<reqwest::ClientBuilder> {
-    let tls = tls_config()?;
+    builder_with(tls_config()?, redirect)
+}
+
+fn builder_with(tls: rustls::ClientConfig, redirect: reqwest::redirect::Policy) -> IdeResult<reqwest::ClientBuilder> {
     // `localhost` is tried on IPv4 first: local servers (Ollama, dev servers)
     // usually listen there, and on Windows a refused `::1` costs ~2 s before
     // the system resolver's order falls back. Ports come from the URL.
@@ -96,6 +99,19 @@ pub fn shared() -> IdeResult<reqwest::Client> {
 pub fn shared_without_redirects() -> IdeResult<reqwest::Client> {
     static CLIENT: Mutex<Option<Cached>> = Mutex::new(None);
     cached_client(&CLIENT, |proxy| build_with_redirect(proxy, reqwest::redirect::Policy::none()), system_proxy)
+}
+
+/// The client gRPC requests are sent with: HTTP/2 only, without the upgrade a
+/// plaintext server would not answer, and offered to a TLS server as `h2`.
+pub(crate) fn shared_grpc() -> IdeResult<reqwest::Client> {
+    static CLIENT: Mutex<Option<Cached>> = Mutex::new(None);
+    let build = |proxy: &ProxySettings| {
+        let mut tls = tls_config()?;
+        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let builder = builder_with(tls, reqwest::redirect::Policy::none())?.http2_prior_knowledge();
+        with_proxy(builder, proxy).build().map_err(|e| IdeError::internal(format!("HTTP client: {e}")))
+    };
+    cached_client(&CLIENT, build, system_proxy)
 }
 
 /// The system proxy (the environment's, then macOS / Windows settings, including

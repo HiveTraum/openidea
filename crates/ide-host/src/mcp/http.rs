@@ -170,7 +170,7 @@ The `url` field in the result is as written in the file (unsubstituted); transpo
             // Exactly the request the user approved: preparing it again would read the
             // environment files again, which may name another destination by now.
             let redact_url = prepared.url.clone();
-            let exchange = ide_http::send(prepared, Some(&path), &call.cancel).await?;
+            let exchange = ide_http::send(prepared, Some(&path), Some(call.root()), &call.cancel).await?;
             let history = call.project().http_history.clone();
             let saved = exchange.clone();
             let _ = call.host().blocking(move || history.add(&saved)).await;

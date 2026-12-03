@@ -17,7 +17,8 @@
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
-pub const METHODS: &[&str] = &["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE", "CONNECT"];
+pub const METHODS: &[&str] =
+    &["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE", "CONNECT", crate::grpc::METHOD];
 
 /// One request of a file, as shown by the gutter and the Run All list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -333,6 +334,20 @@ https://example.com/health
         assert_eq!(f.requests[0].block.method, "DELETE");
         assert_eq!(f.requests[0].block.index, 0);
         assert_eq!(f.requests[0].headers, vec![("A".into(), "b".into())]);
+    }
+
+    #[test]
+    fn grpc_requests_name_a_server_without_a_scheme() {
+        let f = parse(
+            "### Greet\nGRPC localhost:9003/example.Greeter/SayHello\nAuthorization: Bearer x\n\n{\"name\": \"World\"}\n",
+        );
+        let r = &f.requests[0];
+        assert_eq!(
+            (r.block.method.as_str(), r.block.url.as_str()),
+            ("GRPC", "localhost:9003/example.Greeter/SayHello")
+        );
+        assert_eq!(r.headers, vec![("Authorization".into(), "Bearer x".into())]);
+        assert_eq!(r.body, vec![BodyPart::Text("{\"name\": \"World\"}".into())]);
     }
 
     #[test]
