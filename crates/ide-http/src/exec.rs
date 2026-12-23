@@ -76,7 +76,7 @@ pub struct HttpResponse {
     /// Request start → body fully read.
     pub total_ms: f64,
     /// How a gRPC call ended; `None` for HTTP requests.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub grpc: Option<crate::grpc::GrpcStatus>,
 }
 

@@ -26,7 +26,7 @@ pub struct HistoryEntry {
     pub status: Option<u16>,
     pub total_ms: Option<f64>,
     /// The status name a gRPC call ended with (`OK`, `NOT_FOUND`); `None` for HTTP requests.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub grpc_status: Option<String>,
     /// The `.http` file the request came from.
     pub file: Option<IpcPath>,
