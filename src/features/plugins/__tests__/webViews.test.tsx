@@ -3,8 +3,15 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event";
 import type { PluginInfo, ViewEvent } from "@/bindings";
 import { addFileIconProvider, fileIconName, registerExternalIcons } from "@/ui";
-import { provideEditorService, type EditorInput, type EditorService } from "@/workbench/contributions";
+import {
+  provideEditorService,
+  useEditorOutlines,
+  type EditorInput,
+  type EditorService,
+} from "@/workbench/contributions";
+import { useFormFactor } from "@/platform/formFactor";
 import { useProject } from "@/platform/project";
+import { setCompactMode, useCompactMode } from "@/ui/density";
 import { isToolWindowVisible, resetToolWindowLayout, showToolWindow } from "@/workbench/toolwindows/store";
 import { ToolWindowLayout } from "@/workbench/toolwindows/ToolWindows";
 import {
@@ -18,6 +25,7 @@ import { defineViewUiPoints } from "../uiPoints";
 import { clearUiContributions, syncUiContributions } from "../projection";
 import { usePlugins } from "../store";
 import * as ptyModule from "../views/ptyBridge";
+import { clearPendingViewMessages, deliverViewMessage, onViewMessage } from "../views/viewStore";
 import { FRAME_TAG, frameDocument } from "../views/frame";
 import {
   WebView,
@@ -147,6 +155,8 @@ describe("frame bridge", () => {
           edit(v: number, e: TextChange[]): Promise<{ version: number }>;
           replace(v: number, t: string): Promise<unknown>;
           onChange(fn: (s: DocumentState) => void): void;
+          setOutline(nodes: unknown[]): Promise<unknown>;
+          onOutlineNavigate(fn: (id: string) => void): void;
         };
         saveFile(o: { name: string; data: string }): Promise<string | null>;
       };
@@ -159,6 +169,18 @@ describe("frame bridge", () => {
       expect(sent.at(-1)).toMatchObject({ op: "document.bytes" });
       reply({ reply: sent.at(-1)!.call, value: new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x00]) });
       await expect(bytes).resolves.toEqual(new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x00]));
+
+      const nodes = [{ id: "page-2", label: "Introduction", children: [] }];
+      const outline = api.document.setOutline(nodes);
+      expect(sent.at(-1)).toMatchObject({ op: "document.setOutline", args: { nodes } });
+      reply({ reply: sent.at(-1)!.call, value: null });
+      await expect(outline).resolves.toBeNull();
+      const navigate = vi.fn();
+      api.document.onOutlineNavigate(navigate);
+      window.dispatchEvent(new MessageEvent("message", { data: { tag: FRAME_TAG, outlineNavigate: "foreign" } }));
+      expect(navigate).not.toHaveBeenCalled();
+      reply({ outlineNavigate: "page-2" });
+      expect(navigate).toHaveBeenCalledExactlyOnceWith("page-2");
 
       const edited = api.document.edit(3, [{ from: 0, to: 1, insert: "X" }]);
       expect(sent.at(-1)).toMatchObject({ op: "document.edit", args: { version: 3 } });
@@ -183,7 +205,7 @@ describe("frame bridge", () => {
 });
 
 describe("WebView", () => {
-  function setup(hasCode: boolean, doc = memoryDocument("hello world"), binaryPath?: string) {
+  function setup(hasCode: boolean, doc = memoryDocument("hello world"), binaryPath?: string, outlineTabId?: string) {
     const events: ViewEvent[] = [];
     const viewEvent = vi.fn(async (_p: string, _v: string, e: ViewEvent) => void events.push(e));
     setPluginsBackend({
@@ -202,6 +224,7 @@ describe("WebView", () => {
         document={doc}
         doc={binaryPath ? null : 7}
         binaryPath={binaryPath}
+        outlineTabId={outlineTabId}
       />,
     );
     return { events, doc, view, viewEvent };
@@ -228,6 +251,57 @@ describe("WebView", () => {
     expect(frame.getAttribute("sandbox")).toBe("allow-scripts");
     expect(frame.getAttribute("src")).toBe("about:blank");
     expect(frame.getAttribute("allow")).toBeNull();
+    // A custom editor's page is not the tool window or dialog focus target.
+    expect(frame.hasAttribute("data-autofocus")).toBe(false);
+  });
+
+  it("posts native control values and density changes without replacing the frame", async () => {
+    const root = document.documentElement;
+    const style = root.getAttribute("style");
+    const compact = useCompactMode.getState();
+    const factor = useFormFactor.getState();
+    root.style.setProperty("--bg-field", "rgb(1, 2, 3)");
+    root.style.setProperty("--bg-button-primary", "rgb(4, 5, 6)");
+    root.style.setProperty("--h-field", "28px");
+    root.style.setProperty("--radius-toolbar-button", "6px");
+    const { view } = setup(false);
+    try {
+      const { frame, posted } = await frameOf(view.container);
+      fireEvent.load(frame);
+      const latest = () => posted.findLast((message) => message.theme);
+      expect(latest()).toMatchObject({
+        theme: {
+          vars: {
+            "--openidea-bg-field": "rgb(1, 2, 3)",
+            "--openidea-bg-button-primary": "rgb(4, 5, 6)",
+            "--openidea-h-field": "28px",
+            "--openidea-radius-toolbar-button": "6px",
+            "--openidea-list-row-height": "24px",
+          },
+        },
+      });
+      root.style.setProperty("--bg-button-primary", "rgb(7, 8, 9)");
+      await waitFor(() =>
+        expect(latest()).toMatchObject({ theme: { vars: { "--openidea-bg-button-primary": "rgb(7, 8, 9)" } } }),
+      );
+      const row = (height: number) =>
+        expect(latest()).toMatchObject({ theme: { vars: { "--openidea-list-row-height": `${height}px` } } });
+      act(() => setCompactMode(true));
+      row(22);
+      act(() => useFormFactor.setState({ touch: true }));
+      row(36);
+      act(() => useFormFactor.setState({ touch: false }));
+      row(22);
+      act(() => setCompactMode(false));
+      row(24);
+      expect(view.container.querySelector("iframe")).toBe(frame);
+    } finally {
+      view.unmount();
+      if (style === null) root.removeAttribute("style");
+      else root.setAttribute("style", style);
+      setCompactMode(compact);
+      useFormFactor.setState(factor);
+    }
   });
 
   it("uses the binary editor's own path for messages to plugin code", async () => {
@@ -269,6 +343,43 @@ describe("WebView", () => {
     expect(posted.find((event) => event.reply === 4)?.error).toBe("invalid byte range (at most 1 MiB per read)");
     expect(posted.find((event) => event.reply === 5)?.error).toBe("the document is read-only");
     expect(readRange.mock.calls).toEqual([[536870920, 4]]);
+  });
+
+  it("publishes a custom editor's outline and sends navigation only to its own frame", async () => {
+    const { view } = setup(false, memoryDocument(""), "/p/paper.pdf", "pdf-tab");
+    const { frame, posted, send } = await frameOf(view.container);
+    fireEvent.load(frame);
+    await act(async () => {});
+    const nodes = [
+      { id: "root", label: "Paper", children: [{ id: "chapter", label: "Chapter", detail: "7", children: [] }] },
+    ];
+    send({ call: 1, op: "document.setOutline", args: { nodes } });
+    await waitFor(() => expect(posted.find((message) => message.reply === 1)?.value).toBeNull());
+    const outline = useEditorOutlines.getState().byTab.get("pdf-tab");
+    expect(outline?.nodes).toEqual(nodes);
+    outline?.navigate("chapter");
+    expect(posted.at(-1)).toMatchObject({ outlineNavigate: "chapter" });
+    send({ call: 2, op: "document.setOutline", args: { nodes: [nodes[0], nodes[0]] } });
+    await waitFor(() =>
+      expect(posted.find((message) => message.reply === 2)?.error).toBe("invalid document outline node"),
+    );
+    expect(useEditorOutlines.getState().byTab.get("pdf-tab")).toBe(outline);
+    fireEvent.load(frame);
+    fireEvent.load(frame);
+    expect(useEditorOutlines.getState().byTab.has("pdf-tab")).toBe(false);
+    send({ call: 3, op: "document.setOutline", args: { nodes } });
+    await waitFor(() => expect(useEditorOutlines.getState().byTab.get("pdf-tab")?.nodes).toEqual(nodes));
+    view.unmount();
+    expect(useEditorOutlines.getState().byTab.has("pdf-tab")).toBe(false);
+  });
+
+  it("rejects an outline from a view without a custom editor tab", async () => {
+    const { view } = setup(false);
+    const { posted, send } = await frameOf(view.container);
+    send({ call: 1, op: "document.setOutline", args: { nodes: [] } });
+    await waitFor(() =>
+      expect(posted.find((message) => message.reply === 1)?.error).toBe("this view is not a custom editor tab"),
+    );
   });
 
   it("serves the document to the page: versioned edits, replace, stale versions, outside changes", async () => {
@@ -320,6 +431,8 @@ describe("WebView", () => {
     const view = render(<WebView pluginId="acme.draw" view="draw" label="Draw" />);
     const { frame } = await frameOf(view.container);
     expect(frame.getAttribute("src")).toContain("/r1/");
+    // A tool window's page is its content: activating the tool window focuses it.
+    expect(frame.hasAttribute("data-autofocus")).toBe(true);
 
     // Plugins refreshed, same package: the same frame, not reloaded.
     usePlugins.setState({ plugins: [info("1.0.0")] });
@@ -667,6 +780,53 @@ describe("WebView", () => {
       undefine();
       useProject.setState({ project: prevProject });
       resetToolWindowLayout();
+    }
+  });
+
+  it("buffers cold-start viewMessage deliveries until a frame mounts and finishes loading", async () => {
+    const sniffed: string[] = [];
+    const offSniffer = onViewMessage("acme.draw", "draw", (m) => sniffed.push(m));
+    let resolveUrl!: (url: string) => void;
+    setPluginsBackend({
+      ...createMemoryPluginsBackend(),
+      webPageUrl: () => new Promise<string>((resolve) => void (resolveUrl = resolve)),
+    });
+    usePlugins.setState({
+      plugins: [{ id: "acme.draw", enabled: true, hasCode: true, capabilities: [] } as unknown as PluginInfo],
+    });
+    try {
+      // 1. Message arrives before the WebView has mounted or resolved its URL.
+      deliverViewMessage("acme.draw", "draw", JSON.stringify({ op: "mcp-navigate", category: "Pod" }));
+      expect(sniffed).toHaveLength(1);
+
+      const view = render(<WebView pluginId="acme.draw" view="draw" label="Draw" />);
+      expect(view.container.querySelector("iframe")).toBeNull();
+
+      // 2. URL resolves to a non-blank page; iframe mounts, still loading.
+      act(() => resolveUrl("https://plugin.invalid/draw"));
+      const { frame, posted } = await frameOf(view.container);
+      expect(posted.some((m) => typeof m.text === "string" && m.text.includes("mcp-navigate"))).toBe(false);
+
+      // 3. Second message arrives while the iframe is mounted but before load completes.
+      deliverViewMessage("acme.draw", "draw", JSON.stringify({ op: "mcp-navigate", category: "Service" }));
+      expect(posted.some((m) => typeof m.text === "string" && m.text.includes("mcp-navigate"))).toBe(false);
+
+      // 4. Iframe load flushes both messages in order.
+      fireEvent.load(frame);
+      await waitFor(() =>
+        expect(posted.filter((m) => typeof m.text === "string" && m.text.includes("mcp-navigate"))).toHaveLength(2),
+      );
+      const texts = posted.filter((m) => typeof m.text === "string").map((m) => m.text as string);
+      expect(texts[0]).toContain('"Pod"');
+      expect(texts[1]).toContain('"Service"');
+
+      // 5. After load, subsequent messages deliver immediately.
+      deliverViewMessage("acme.draw", "draw", JSON.stringify({ op: "mcp-navigate", category: "Node" }));
+      expect(posted.some((m) => typeof m.text === "string" && m.text.includes('"Node"'))).toBe(true);
+      view.unmount();
+    } finally {
+      offSniffer();
+      clearPendingViewMessages();
     }
   });
 });

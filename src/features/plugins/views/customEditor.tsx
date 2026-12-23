@@ -19,14 +19,17 @@ import { tx } from "@/platform/i18n";
 import { EmptyState, Spinner } from "@/ui";
 import {
   editorService,
+  useEditorTabId,
   notifyEditorDocumentChanged,
   type EditorDocumentLifecycle,
   type EditorInput,
 } from "@/workbench/contributions";
 import { pluginsBackend } from "../backend";
+import { matchesPattern } from "../fileMatch";
 import { PluginView } from "./PluginView";
 import { WebView, type DocumentState, type FrameDocument } from "./WebView";
 import styles from "./PluginView.module.css";
+import { imeSyllableSpaces } from "@/editor/core/cm/imeCommit";
 
 export const CUSTOM_EDITOR_KIND = "pluginEditor";
 
@@ -44,8 +47,8 @@ export interface CustomEditorDecl {
   title: string;
   patterns: string[];
   priority: "default" | "option";
-  /** `tab`: its own tab; `split` / `preview`: beside the text editor, starting in that layout. */
-  layout?: "tab" | "split" | "preview";
+  /** `tab`: its own tab; `split` / `preview`: beside the text editor; `tabs`: bottom Text / editor tabs. */
+  layout?: "tab" | "split" | "preview" | "tabs";
   web?: string;
   binary?: boolean;
 }
@@ -61,35 +64,7 @@ export function customEditorInput(pluginId: string, decl: CustomEditorDecl, path
   return { kind: CUSTOM_EDITOR_KIND, key: `${CUSTOM_EDITOR_KIND}:${pluginId}/${decl.id}:${path}`, path, data };
 }
 
-/** File name glob (`*`, `?`, `[abc]`, `{a,b}`), case-insensitive. */
-export function matchesPattern(pattern: string, name: string): boolean {
-  let re = "";
-  for (let i = 0; i < pattern.length; i++) {
-    const c = pattern[i]!;
-    if (c === "*") re += "[^/]*";
-    else if (c === "?") re += "[^/]";
-    else if (c === "{") {
-      const end = pattern.indexOf("}", i);
-      if (end < 0) re += "\\{";
-      else {
-        re += `(?:${pattern
-          .slice(i + 1, end)
-          .split(",")
-          .map((p) => p.replace(/[.+^$()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]*"))
-          .join("|")})`;
-        i = end;
-      }
-    } else if (c === "[") {
-      const end = pattern.indexOf("]", i);
-      if (end < 0) re += "\\[";
-      else {
-        re += pattern.slice(i, end + 1);
-        i = end;
-      }
-    } else re += c.replace(/[.+^$()|\\]/g, "\\$&");
-  }
-  return new RegExp(`^${re}$`, "i").test(name);
-}
+export { matchesPattern };
 
 export function basename(path: string): string {
   return path.split(/[\\/]/).pop() ?? path;
@@ -146,6 +121,7 @@ function session(key: string, path: string): Promise<Session> {
           extensions: [
             attachment.extension,
             history(),
+            imeSyllableSpaces,
             EditorView.updateListener.of((u) => u.docChanged && changed(framing)),
           ],
         }),
@@ -265,6 +241,7 @@ function SessionBody({
   web,
   label,
   path,
+  outlineTabId,
 }: {
   state: Exclude<SessionState, null | { error: string }>;
   pluginId: string;
@@ -272,11 +249,19 @@ function SessionBody({
   web: boolean;
   label: string;
   path: string;
+  outlineTabId?: string | null;
 }) {
   const { session: s, revision } = state;
   if (web)
     return (
-      <WebView pluginId={pluginId} view={editorId} label={label} document={s.frameDocument} doc={s.attachment.doc} />
+      <WebView
+        pluginId={pluginId}
+        view={editorId}
+        label={label}
+        document={s.frameDocument}
+        doc={s.attachment.doc}
+        outlineTabId={outlineTabId}
+      />
     );
   return (
     <PluginView
@@ -299,6 +284,7 @@ export function CustomEditor({ input }: { input: EditorInput }) {
 }
 
 function BinaryCustomEditor({ input }: { input: EditorInput }) {
+  const tabId = useEditorTabId();
   const { pluginId, editorId, title } = input.data as CustomEditorData;
   const path = input.path!;
   const name = basename(path);
@@ -316,11 +302,19 @@ function BinaryCustomEditor({ input }: { input: EditorInput }) {
     [path, name],
   );
   return (
-    <WebView pluginId={pluginId} view={editorId} document={document} binaryPath={path} label={tx`${title}: ${name}`} />
+    <WebView
+      pluginId={pluginId}
+      view={editorId}
+      document={document}
+      binaryPath={path}
+      outlineTabId={tabId}
+      label={tx`${title}: ${name}`}
+    />
   );
 }
 
 function DocumentCustomEditor({ input }: { input: EditorInput }) {
+  const tabId = useEditorTabId();
   const data = input.data as CustomEditorData;
   const state = useSession(input.key, input.path ?? "", false);
 
@@ -345,6 +339,7 @@ function DocumentCustomEditor({ input }: { input: EditorInput }) {
         web={!!data.web}
         label={tx`${data.title}: ${basename(input.path ?? "")}`}
         path={input.path ?? ""}
+        outlineTabId={tabId}
       />
       <div className={styles.status}>
         <button

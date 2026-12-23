@@ -5,7 +5,7 @@
  */
 import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import clsx from "clsx";
-import type { HttpExchange, HttpHistoryEntry } from "@/platform/ipc";
+import type { HttpExchange, HttpHistoryEntry, HttpPreScriptResult, HttpScriptResult } from "@/platform/ipc";
 import {
   Button,
   EmptyState,
@@ -18,9 +18,12 @@ import {
   T,
   useSelectionBoundary,
 } from "@/ui";
+import { codeHighlighter, languageForPath } from "@/editor/lsp/markdown";
+import { tokenSpans, type SourceToken } from "@/ui/tokenSpans";
 import { ConsoleFindBar } from "@/ui/ConsoleFindBar";
 import { DEFAULT_FIND_OPTIONS, findInLines, type ConsoleMatch, type FindOptions } from "@/ui/consoleFind";
-import { formatBinding, hasPrimaryModifier, hostBinding, registerKeyClaim } from "@/platform/keymap";
+import { formatBinding, hasPrimaryModifier, hostBinding, registerKeyClaim, shortcutLabel } from "@/platform/keymap";
+import { CookiesDialog } from "./CookiesDialog";
 import { bodyKind, formatMs, formatSize, prettyBody } from "./format";
 import { cancelRunning, clearHistory, refreshHistory, selectEntry, useHttpClient } from "./store";
 import styles from "./HttpClient.module.css";
@@ -65,7 +68,7 @@ function EntryRow({ entry, selected }: { entry: HttpHistoryEntry; selected: bool
   );
 }
 
-type Tab = "body" | "headers" | "request";
+type Tab = "body" | "headers" | "request" | "tests";
 
 function ExchangeView({ ex }: { ex: HttpExchange }) {
   const [tab, setTab] = useState<Tab>("body");
@@ -75,13 +78,31 @@ function ExchangeView({ ex }: { ex: HttpExchange }) {
   const r = ex.response;
   const kind = r?.body != null ? bodyKind(r.contentType, r.body) : "text";
   const body = useMemo(() => (r?.body == null ? null : raw ? r.body : prettyBody(kind, r.body)), [r, raw, kind]);
+  const [colored, setColored] = useState<{ body: string; tokens: SourceToken[] } | null>(null);
+  // Syntax colours for a formatted body; Show Raw and bodies past the cap stay plain.
+  useEffect(() => {
+    if (raw || kind === "text" || body == null || body.length > MAX_HIGHLIGHT) return;
+    let alive = true;
+    void codeHighlighter(body, languageForPath(`response.${kind}`), () => alive).then((colorize) => {
+      if (alive && colorize) setColored({ body, tokens: colorize(0, body.length) });
+    });
+    return () => {
+      alive = false;
+    };
+  }, [raw, kind, body]);
+  const tokens = colored && colored.body === body && !raw ? colored.tokens : null;
   const [findOpen, setFindOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [findOptions, setFindOptions] = useState<FindOptions>(DEFAULT_FIND_OPTIONS);
   const [active, setActive] = useState(0);
   const findInput = useRef<HTMLInputElement>(null);
   const searchable = findOpen && tab === "body" && body != null;
-  const lines = useMemo(() => (body ?? "").split("\n").map((text, id) => ({ id, text })), [body]);
+  // Only Find reads the body line by line: a large response is not split into
+  // line objects until the find bar is open on the body tab.
+  const lines = useMemo(
+    () => (searchable ? (body ?? "").split("\n").map((text, id) => ({ id, text })) : []),
+    [searchable, body],
+  );
   const found = useMemo(
     () => (searchable ? findInLines(lines, query, findOptions) : { matches: [], overflow: false, invalid: false }),
     [searchable, lines, query, findOptions],
@@ -183,6 +204,7 @@ function ExchangeView({ ex }: { ex: HttpExchange }) {
           { id: "body", label: "Response" },
           { id: "headers", label: r ? tx`Headers (${r.headers.length})` : "Headers" },
           { id: "request", label: "Request" },
+          ...(ex.script || ex.preScript ? [{ id: "tests", label: testsLabel(ex.script) }] : []),
         ]}
         trailing={
           tab === "body" && body != null ? (
@@ -243,13 +265,18 @@ function ExchangeView({ ex }: { ex: HttpExchange }) {
             </EmptyState>
           ) : (
             <pre className={styles.pre} aria-label={tx("Response body")}>
-              {found.matches.length ? highlighted(lines, found.matches, activeIndex) : body}
+              {found.matches.length
+                ? highlighted(body, lines, found.matches, activeIndex, tokens)
+                : tokens
+                  ? tokenSpans(body, 0, body.length, tokens)
+                  : body}
               {r.truncated && (
                 <span className={styles.truncated}>{`\n… truncated (${formatSize(r.size)} received)`}</span>
               )}
             </pre>
           ))}
         {tab === "headers" && r && <HeaderTable headers={r.headers} />}
+        {tab === "tests" && (ex.script || ex.preScript) && <TestsTab script={ex.script} preScript={ex.preScript} />}
         {tab === "request" && (
           <pre className={styles.pre}>
             {`${ex.request.method} ${ex.request.url}\n`}
@@ -262,30 +289,116 @@ function ExchangeView({ ex }: { ex: HttpExchange }) {
   );
 }
 
-/** The body with its find matches marked, the current one distinctly. */
-function highlighted(lines: readonly { text: string }[], matches: readonly ConsoleMatch[], current: number): ReactNode {
+/** Bodies longer than this stay plain: parsing them would hold up the UI. */
+const MAX_HIGHLIGHT = 200_000;
+
+/** The body with its find matches marked, the current one distinctly, over its syntax colours. */
+function highlighted(
+  body: string,
+  lines: readonly { text: string }[],
+  matches: readonly ConsoleMatch[],
+  current: number,
+  tokens: readonly SourceToken[] | null,
+): ReactNode {
   const out: ReactNode[] = [];
-  let m = 0;
-  lines.forEach(({ text }, line) => {
-    if (line > 0) out.push("\n");
-    let at = 0;
-    for (; m < matches.length && matches[m]!.line === line; m++) {
-      const { start, end } = matches[m]!;
-      if (start > at) out.push(text.slice(at, start));
-      out.push(
-        <mark
-          key={m}
-          className={clsx(styles.match, m === current && styles.matchCurrent)}
-          data-find-current={m === current ? "" : undefined}
-        >
-          {text.slice(start, end)}
-        </mark>,
-      );
-      at = end;
-    }
-    if (at < text.length) out.push(text.slice(at));
+  let pos = 0;
+  let lineStart = 0;
+  let line = 0;
+  // Segments are asked for in order, so the tokens are walked once: `tokenSpans`
+  // gets only those overlapping the segment, not the whole body's every time.
+  let first = 0;
+  const spans = (from: number, to: number) => {
+    if (!tokens) return tokenSpans(body, from, to, null);
+    while (first < tokens.length && tokens[first]!.to <= from) first++;
+    let end = first;
+    while (end < tokens.length && tokens[end]!.from < to) end++;
+    return tokenSpans(body, from, to, tokens.slice(first, end));
+  };
+  matches.forEach((m, i) => {
+    while (line < m.line) lineStart += lines[line++]!.text.length + 1;
+    const from = lineStart + m.start;
+    const to = lineStart + m.end;
+    out.push(...spans(pos, from));
+    out.push(
+      <mark
+        // oxlint-disable-next-line react/no-array-index-key -- matches have no id; position is the identity
+        key={`m${i}`}
+        className={clsx(styles.match, i === current && styles.matchCurrent)}
+        data-find-current={i === current ? "" : undefined}
+      >
+        {spans(from, to)}
+      </mark>,
+    );
+    pos = to;
   });
+  out.push(...spans(pos, body.length));
   return <Fragment>{out}</Fragment>;
+}
+
+function testsLabel(script: HttpScriptResult | null | undefined): string {
+  const tests = script?.tests ?? [];
+  if (!tests.length) return tx("Tests");
+  const passed = tests.filter((t) => t.passed).length;
+  return tx`Tests (${passed}/${tests.length})`;
+}
+
+function handlerReported(script: HttpScriptResult | null | undefined): boolean {
+  return script != null && (script.error != null || script.tests.length > 0 || script.logs.length > 0);
+}
+
+/** Pre-request logs above response-handler results. The section is omitted when the script logged nothing. */
+function TestsTab({
+  script,
+  preScript,
+}: {
+  script: HttpScriptResult | null | undefined;
+  preScript: HttpPreScriptResult | null | undefined;
+}) {
+  const logs = preScript?.logs ?? [];
+  const handler = handlerReported(script);
+  return (
+    <>
+      {logs.length > 0 && (
+        <section aria-labelledby="http-pre-request-script">
+          <h3 id="http-pre-request-script" className={styles.scriptSectionTitle}>
+            {tx("Pre-request script")}
+          </h3>
+          <pre className={styles.pre}>{logs.join("\n")}</pre>
+        </section>
+      )}
+      {handler && script && <ScriptResult script={script} />}
+      {!logs.length && !handler && <EmptyState title="No tests" />}
+    </>
+  );
+}
+
+/** What the response handlers reported: their error, `client.test` outcomes and `client.log` lines. */
+function ScriptResult({ script }: { script: HttpScriptResult }) {
+  return (
+    <>
+      {script.error != null && <pre className={clsx(styles.pre, styles.statusError)}>{script.error}</pre>}
+      {script.tests.length > 0 && (
+        <table className={styles.headers} aria-label={tx("Tests")}>
+          <tbody>
+            {script.tests.map((t, i) => (
+              // oxlint-disable-next-line react/no-array-index-key -- test names may repeat; position is the identity
+              <tr key={i}>
+                <th className={t.passed ? styles.statusOk : styles.statusError}>
+                  {t.passed ? tx("Passed") : tx("Failed")}
+                </th>
+                <td>{t.message ? `${t.name}: ${t.message}` : t.name}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {script.logs.length > 0 && (
+        <pre className={styles.pre} aria-label={tx("Log")}>
+          {script.logs.join("\n")}
+        </pre>
+      )}
+    </>
+  );
 }
 
 function HeaderTable({ headers }: { headers: Array<[string, string]> }) {
@@ -323,7 +436,7 @@ export function HttpClientView() {
           )}
           {history.length === 0 && !running ? (
             <EmptyState title="No requests yet">
-              <T>Run a request from an .http file with the gutter ▶ or ⌘↩.</T>
+              {tx`Run a request from an .http file with the gutter ▶ or ${shortcutLabel("http.runRequest") ?? formatBinding(hostBinding("Meta+Enter"))}.`}
             </EmptyState>
           ) : (
             history.map((h) => <EntryRow key={h.id} entry={h} selected={h.id === selected} />)
@@ -364,11 +477,14 @@ export function HttpClientView() {
 
 export function HttpClientHeaderActions() {
   const running = useHttpClient((s) => !!s.running);
+  const [cookiesOpen, setCookiesOpen] = useState(false);
   return (
     <>
       <IconButton icon="stop" title="Stop Request" disabled={!running} onClick={cancelRunning} />
       <IconButton icon="refresh" title="Reload History" onClick={() => void refreshHistory()} />
+      <IconButton icon="cookie" title="Cookies" onClick={() => setCookiesOpen(true)} />
       <IconButton icon="trash" title="Clear History" onClick={() => void clearHistory()} />
+      {cookiesOpen && <CookiesDialog onClose={() => setCookiesOpen(false)} />}
     </>
   );
 }

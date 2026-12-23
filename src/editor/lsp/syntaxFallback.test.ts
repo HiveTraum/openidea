@@ -24,6 +24,7 @@ const cmd = {
   findSymbols: vi.fn((): R<SymbolMatch[]> => ok([])),
   navIndexDefinitions: vi.fn((): R<SymbolMatch[]> => ok([])),
   navResolveModule: vi.fn((): R<string | null> => ok(null)),
+  fsReadText: vi.fn((): R<string> => ok("")),
   applyWorkspaceEdit: vi.fn((): R<unknown> => ok(null)),
 };
 
@@ -71,6 +72,7 @@ const sym = (name: string, kind: SymbolMatch["kind"], path: string, container: s
   path,
   relPath: path.slice(1),
   range: r(3, 4, 4 + name.length),
+  definition: true,
   score: 1,
   indices: [],
 });
@@ -198,9 +200,37 @@ describe("declarationFallback", () => {
     expect(cmd.findSymbols).toHaveBeenCalledWith("foo", "all", 500);
     expect(res).toEqual({
       kind: "targets",
-      targets: [{ path: "/p/b.ts", range: r(3, 4, 7), name: "foo", kind: "function", container: "util" }],
+      targets: [
+        { path: "/p/b.ts", range: r(3, 4, 7), name: "foo", kind: "function", container: "util", definition: true },
+      ],
       ambiguous: false,
     });
+  });
+
+  it("takes the Java class the file imports among same-named ones", async () => {
+    const java = { doc: 1, path: "/p/src/com/example/Demo.java", language: "java" };
+    const source = Text.of(["package com.example;", "", "import com.example.a.User;", "", "class Demo { User u; }"]);
+    cmd.syntaxLocals.mockReturnValueOnce(
+      ok({ status: "notLocal", name: "User", range: r(4, 13, 17), reason: "unresolved" }),
+    );
+    cmd.syntaxNodeAt.mockReturnValueOnce(ok({ node: node("type_identifier", r(4, 13, 17)), ancestors: [] }));
+    cmd.findSymbols.mockReturnValueOnce(
+      ok([
+        sym("User", "class", "/p/src/com/example/b/User.java"),
+        sym("User", "class", "/p/src/com/example/a/User.java"),
+      ]),
+    );
+    cmd.fsReadText.mockImplementation((path?: unknown) =>
+      ok(`package ${String(path).includes("/a/") ? "com.example.a" : "com.example.b"};\n\npublic class User {}`),
+    );
+    const res = await fb.declarationFallback(java, source, { line: 4, col: 14 });
+    expect(res).toMatchObject({
+      kind: "targets",
+      targets: [{ path: "/p/src/com/example/a/User.java" }],
+      ambiguous: false,
+    });
+    cmd.fsReadText.mockReset();
+    cmd.fsReadText.mockImplementation(() => ok(""));
   });
 
   it("does not filter members by role", async () => {
@@ -1332,4 +1362,9 @@ describe("same-document fragment navigation", () => {
       expect(openFile).not.toHaveBeenCalled();
     },
   );
+});
+
+it("reads a macro-body identifier with supplementary-plane letters whole", () => {
+  const at = { node: { kind: "preproc_arg" } } as NodeAt;
+  expect(fb.identifierText(Text.of(["#define A 𠮷x(1)"]), at, { line: 0, col: 12 })).toBe("𠮷x");
 });

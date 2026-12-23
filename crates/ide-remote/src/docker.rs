@@ -4,7 +4,7 @@
 //! container's. The console, stdin, Stop and test parsers then work as for any
 //! local run.
 
-use crate::target::remote_command;
+use crate::target::{is_python, remote_command};
 use ide_core::remote_settings::{RunTarget, RunTargetKind};
 use ide_core::{IdeError, IdeResult};
 use ide_run::RunConfig;
@@ -36,6 +36,25 @@ pub struct ContainerRun<'a> {
     /// Runs the program for the debugger to attach: Python under debugpy, Node.js (a `js-debug`
     /// configuration) with its inspector waiting.
     pub debug: Option<ContainerDebug<'a>>,
+    /// A PHP debug run: the port on this machine where the debugger listens. Xdebug in the
+    /// container connects to it ([`XDEBUG_HOST`]); the program itself runs as usual.
+    pub xdebug: Option<u16>,
+}
+
+/// The name of this machine in a container. Docker Desktop resolves it; elsewhere `docker run`
+/// gets `--add-host` for it (`compose run` has no such option: the service needs it under
+/// `extra_hosts`).
+pub const XDEBUG_HOST: &str = "host.docker.internal";
+
+/// The variables that make Xdebug 3 debug every PHP process of the run (the script, PHPUnit's
+/// and Composer's children) and connect to the debugger on this machine. Variables the
+/// configuration sets itself win.
+fn xdebug_env(port: u16) -> [(&'static str, String); 3] {
+    [
+        ("XDEBUG_MODE", "debug".into()),
+        ("XDEBUG_SESSION", "1".into()),
+        ("XDEBUG_CONFIG", format!("client_host={XDEBUG_HOST} client_port={port}")),
+    ]
 }
 
 /// A debug run: the program starts under [`DEBUG_BOOTSTRAP`] (Node.js: with `--inspect-brk`),
@@ -197,6 +216,9 @@ pub fn container_config(config: &RunConfig, run: &ContainerRun) -> IdeResult<Run
     if ide_run::is_python_kind(&config.kind) && !command.env.contains_key("PYTHONUNBUFFERED") {
         env.insert("PYTHONUNBUFFERED".into(), "1".into());
     }
+    if let Some(port) = run.xdebug {
+        env.extend(xdebug_env(port).map(|(key, value)| (key.to_owned(), value)));
+    }
     env.extend(command.env.clone());
     let pty = config.extras.emulate_terminal;
     let mut args: Vec<String> = Vec::new();
@@ -211,6 +233,9 @@ pub fn container_config(config: &RunConfig, run: &ContainerRun) -> IdeResult<Run
             }
             let root = run.root.to_string_lossy();
             args.extend(["--volume".into(), format!("{root}:{}", run.container_root)]);
+            if run.xdebug.is_some() {
+                args.extend(["--add-host".into(), format!("{XDEBUG_HOST}:host-gateway")]);
+            }
         }
         RunTargetKind::Compose => {
             if target.service.trim().is_empty() {
@@ -241,13 +266,17 @@ pub fn container_config(config: &RunConfig, run: &ContainerRun) -> IdeResult<Run
             docker_env.insert(key.clone(), value.clone());
         }
     }
-    for port in target.ports.iter().map(|p| p.trim()).filter(|p| !p.is_empty()) {
+    // Per-configuration replacements belong only to this launch, never interpreter probes.
+    let pair = config.extras.compose_override.as_ref().filter(|_| target.kind == RunTargetKind::Compose);
+    let (ports, options) = pair.map_or((&target.ports, &target.run_options), |p| (&p.ports, &p.run_options));
+    for port in ports.iter().map(|p| p.trim()).filter(|p| !p.is_empty()) {
         args.extend(["--publish".into(), port.to_owned()]);
     }
     // A development server on a target without ports of its own: its port, on this machine's
     // loopback interface only (the service's mapping when it has one; `compose run` publishes
     // none of them).
-    if let Some(port) = server.filter(|_| target.ports.iter().all(|p| p.trim().is_empty())) {
+    // An explicit replacement, including an empty port list, opts out of this fallback.
+    if let Some(port) = server.filter(|_| pair.is_none() && ports.iter().all(|p| p.trim().is_empty())) {
         let here = run.service_ports.iter().find(|(_, inside)| *inside == port).map_or(port, |(here, _)| *here);
         args.extend(["--publish".into(), format!("127.0.0.1:{here}:{port}")]);
     }
@@ -255,17 +284,18 @@ pub fn container_config(config: &RunConfig, run: &ContainerRun) -> IdeResult<Run
         args.extend(["--user".into(), format!("{uid}:{gid}")]);
     }
     let node = node_debug(config);
+    let go = crate::delve::go_debug(config);
     if let Some(debug) = &run.debug {
         let port = debug.port;
         args.extend(["--publish".into(), format!("127.0.0.1:{port}:{port}")]);
     }
-    if let Some(debug) = run.debug.as_ref().filter(|_| !node) {
+    if let Some(debug) = run.debug.as_ref().filter(|_| !node && !go) {
         args.extend(["--volume".into(), format!("{}:{DEBUG_DIR}:ro", debug.bootstrap_dir.to_string_lossy())]);
         if let Some(lib) = debug.debugpy {
             args.extend(["--volume".into(), format!("{}:{DEBUGPY_DIR}:ro", lib.to_string_lossy())]);
         }
     }
-    let options = target.run_options.trim();
+    let options = options.trim();
     if !options.is_empty() {
         args.extend(ide_run::import::split_args(options));
     }
@@ -276,7 +306,7 @@ pub fn container_config(config: &RunConfig, run: &ContainerRun) -> IdeResult<Run
     match (command.shell_line, &run.debug) {
         (Some(_), Some(_)) => {
             return Err(IdeError::invalid(format!(
-                "'{}' is a shell command line: only a Python or Node.js program can be debugged in a container. Set Command to the Python or Node.js executable and put the script in Arguments",
+                "'{}' is a shell command line: only a Python, Node.js or Go program can be debugged in a container. Set Command to the Python, Node.js or Go executable and put the script or package in Arguments",
                 config.name
             )));
         }
@@ -284,6 +314,10 @@ pub fn container_config(config: &RunConfig, run: &ContainerRun) -> IdeResult<Run
         // Inside the container the inspector listens on every interface, for the published port.
         (None, Some(debug)) if node => {
             args.extend(node_debug_command(&command.program, &command.args, "0.0.0.0", debug.port)?)
+        }
+        // Delve too listens on every interface inside the container.
+        (None, Some(debug)) if go => {
+            args.extend(crate::delve::delve_command(&command.program, &command.args, "0.0.0.0", debug.port)?)
         }
         (None, Some(debug)) => {
             let bootstrap = format!("{DEBUG_DIR}/{DEBUG_BOOTSTRAP_NAME}");
@@ -308,6 +342,7 @@ pub fn container_config(config: &RunConfig, run: &ContainerRun) -> IdeResult<Run
     out.env = docker_env;
     let extras = &mut out.extras;
     extras.target = None;
+    extras.compose_override = None;
     extras.env_files.clear();
     // The docker CLI needs `HOME` (contexts, credentials); the container gets only `env`.
     extras.include_system_env = true;
@@ -325,6 +360,38 @@ pub fn python_probe_args(target: &RunTarget, root: &Path, name: &str, code: &str
         "" => "python3",
         python => python,
     };
+    let mut args = probe_run_args(target, root)?;
+    args.extend(["--name".into(), name.to_owned(), "--label".into(), "openidea.python-probe=true".into()]);
+    args.extend(["--entrypoint".into(), python.to_owned(), probe_image(target)]);
+    args.extend(["-c".into(), code.to_owned()]);
+    Ok(args)
+}
+
+/// The docker CLI arguments that run `php -r code` in a new container of the target's image or
+/// service, removed when it exits. Xdebug is off: a php.ini with
+/// `xdebug.start_with_request=yes` would connect to a listening debugger. The image's
+/// entrypoint and the service's dependencies are skipped, as for [`python_probe_args`].
+pub fn php_probe_args(target: &RunTarget, root: &Path, code: &str) -> IdeResult<Vec<String>> {
+    let php = match target.php.trim() {
+        "" => "php",
+        php => php,
+    };
+    let mut args = probe_run_args(target, root)?;
+    args.extend(["--rm", "--label", "openidea.php-probe=true", "--env", "XDEBUG_MODE=off"].map(String::from));
+    args.extend(["--entrypoint".into(), php.to_owned(), probe_image(target)]);
+    args.extend(["-r".into(), code.to_owned()]);
+    Ok(args)
+}
+
+fn probe_image(target: &RunTarget) -> String {
+    match target.kind {
+        RunTargetKind::Compose => target.service.trim().to_owned(),
+        _ => target.image.trim().to_owned(),
+    }
+}
+
+/// `run`, or `compose --file … run` without the service's dependencies and a terminal.
+fn probe_run_args(target: &RunTarget, root: &Path) -> IdeResult<Vec<String>> {
     let mut args: Vec<String> = Vec::new();
     match target.kind {
         RunTargetKind::Docker => {
@@ -347,23 +414,11 @@ pub fn python_probe_args(target: &RunTarget, root: &Path, name: &str, code: &str
             return Err(IdeError::invalid(format!("Run target '{}' is not a container", target.name)));
         }
     }
-    args.extend(["--name".into(), name.to_owned(), "--label".into(), "openidea.python-probe=true".into()]);
-    args.extend(["--entrypoint".into(), python.to_owned()]);
-    args.push(match target.kind {
-        RunTargetKind::Compose => target.service.trim().to_owned(),
-        _ => target.image.trim().to_owned(),
-    });
-    args.extend(["-c".into(), code.to_owned()]);
     Ok(args)
 }
 
 /// Project managers whose `run` executes in the project's environment (`uv run python …`).
 const PYTHON_RUNNERS: [&str; 6] = ["uv", "poetry", "pdm", "pipenv", "hatch", "rye"];
-
-fn is_python(program: &str) -> bool {
-    let name = program.rsplit('/').next().unwrap_or(program);
-    name == "python" || name == "python2" || name.starts_with("python3")
-}
 
 /// Why tsx can't be debugged on a run target yet: js-debug's attach never lets the program start
 /// past tsx's loader worker.
@@ -546,11 +601,192 @@ pub fn compose_container_root(config_json: &str, service: &str, root: &Path) -> 
     })
 }
 
+/// The path in the container of `file`, through the mount whose folder here is the longest
+/// prefix of it: `(folder here, folder in the container)`. `None` outside every mount.
+pub fn container_file(file: &Path, mounts: &[(std::path::PathBuf, String)]) -> Option<String> {
+    let (rel, folder) = mounts
+        .iter()
+        .filter_map(|(local, folder)| Some((file.strip_prefix(local).ok()?, folder, local.components().count())))
+        .max_by_key(|(_, _, depth)| *depth)
+        .map(|(rel, folder, _)| (rel, folder.trim_end_matches('/')))?;
+    let rel = crate::mapping::posix(rel);
+    Some(match (folder.is_empty(), rel.is_empty()) {
+        (true, true) => "/".to_owned(),
+        (_, true) => folder.to_owned(),
+        _ => format!("{folder}/{rel}"),
+    })
+}
+
+/// A tool of the project that PHP runs (PHPStan, PHP-CS-Fixer, Laravel Pint), in a new container.
+pub struct PhpTool<'a> {
+    pub target: &'a RunTarget,
+    /// The project folder here, mounted at `container_root` (a Docker target; a Compose
+    /// service has its own mounts).
+    pub root: &'a Path,
+    pub container_root: &'a str,
+    /// The container's name: removing it stops the tool.
+    pub name: &'a str,
+    /// The folder the tool runs in, in the container.
+    pub cwd: &'a str,
+    /// Folders outside the project the tool reads or writes: `(folder here, folder in the container)`.
+    pub volumes: &'a [(std::path::PathBuf, String)],
+    pub user: Option<(u32, u32)>,
+}
+
+/// The docker CLI arguments that run `php args` in a new container of the target's image or
+/// service, removed when it exits. Unlike a run (`container_config`) it publishes no ports, so
+/// it never competes with a running server for one, and it skips the image's entrypoint and the
+/// service's dependencies, which a check of some files does not need. Xdebug is off: in debug
+/// mode it would try to reach a debugger on every run.
+pub fn php_tool_args(tool: &PhpTool, args: &[String]) -> IdeResult<Vec<String>> {
+    let target = tool.target;
+    let mut out: Vec<String> = Vec::new();
+    match target.kind {
+        RunTargetKind::Docker => {
+            if target.image.trim().is_empty() {
+                return Err(IdeError::invalid(format!("Run target '{}' has no image", target.name)));
+            }
+            out.extend(["run", "--rm", "--init"].map(String::from));
+            out.extend(["--volume".into(), format!("{}:{}", tool.root.to_string_lossy(), tool.container_root)]);
+        }
+        RunTargetKind::Compose => {
+            if target.service.trim().is_empty() {
+                return Err(IdeError::invalid(format!("Run target '{}' has no service", target.name)));
+            }
+            out.push("compose".into());
+            for file in target.compose_files.iter().map(|f| f.trim()).filter(|f| !f.is_empty()) {
+                out.extend(["--file".into(), tool.root.join(file).to_string_lossy().into_owned()]);
+            }
+            out.extend(["run", "--rm", "--no-deps", "--no-TTY"].map(String::from));
+        }
+        RunTargetKind::Ssh | RunTargetKind::Wsl => {
+            return Err(IdeError::invalid(format!("Run target '{}' is not a container", target.name)));
+        }
+    }
+    out.extend(["--name".into(), tool.name.to_owned(), "--label".into(), "openidea.php-tool=true".into()]);
+    for (here, inside) in tool.volumes {
+        out.extend(["--volume".into(), format!("{}:{inside}", here.to_string_lossy())]);
+    }
+    out.extend(["--workdir".into(), tool.cwd.to_owned(), "--env".into(), "XDEBUG_MODE=off".into()]);
+    if let Some((uid, gid)) = tool.user {
+        out.extend(["--user".into(), format!("{uid}:{gid}")]);
+    }
+    let options = target.run_options.trim();
+    if !options.is_empty() {
+        out.extend(ide_run::import::split_args(options));
+    }
+    let php = match target.php.trim() {
+        "" => "php",
+        php => php,
+    };
+    out.extend(["--entrypoint".into(), php.to_owned()]);
+    out.push(match target.kind {
+        RunTargetKind::Compose => target.service.trim().to_owned(),
+        _ => target.image.trim().to_owned(),
+    });
+    out.extend(args.iter().cloned());
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
     use std::path::PathBuf;
+
+    #[test]
+    fn a_php_tool_runs_in_a_new_container_without_ports_or_xdebug() {
+        let root = PathBuf::from(if cfg!(windows) { r"C:\work\proj" } else { "/work/proj" });
+        let copies = PathBuf::from(if cfg!(windows) { r"C:\tmp\copy" } else { "/tmp/copy" });
+        let volumes = [(copies.clone(), "/copy".to_owned())];
+        let tool = |target: &RunTarget, user| {
+            let tool = PhpTool {
+                target,
+                root: &root,
+                container_root: "/app",
+                name: "openidea-php-tool-1",
+                cwd: "/app/api",
+                volumes: &volumes,
+                user,
+            };
+            php_tool_args(&tool, &["vendor/bin/phpstan".to_owned(), "analyse".to_owned()])
+        };
+        let docker = RunTarget {
+            kind: RunTargetKind::Docker,
+            name: "php".into(),
+            image: " php:8.3-cli ".into(),
+            ports: vec!["8000:8000".into()],
+            run_options: "--network host".into(),
+            ..Default::default()
+        };
+        let expected: Vec<String> = [
+            "run",
+            "--rm",
+            "--init",
+            "--volume",
+            &format!("{}:/app", root.display()),
+            "--name",
+            "openidea-php-tool-1",
+            "--label",
+            "openidea.php-tool=true",
+            "--volume",
+            &format!("{}:/copy", copies.display()),
+            "--workdir",
+            "/app/api",
+            "--env",
+            "XDEBUG_MODE=off",
+            "--user",
+            "501:20",
+            "--network",
+            "host",
+            "--entrypoint",
+            "php",
+            "php:8.3-cli",
+            "vendor/bin/phpstan",
+            "analyse",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(tool(&docker, Some((501, 20))).unwrap(), expected, "the target's ports are not published");
+
+        let compose = RunTarget {
+            kind: RunTargetKind::Compose,
+            name: "app".into(),
+            service: "app".into(),
+            compose_files: vec!["compose.yaml".into(), " ".into()],
+            php: "php8.3".into(),
+            ..Default::default()
+        };
+        let args = tool(&compose, None).unwrap();
+        assert_eq!(
+            args[..3],
+            ["compose".to_string(), "--file".into(), root.join("compose.yaml").display().to_string()]
+        );
+        assert_eq!(args[3..7], ["run", "--rm", "--no-deps", "--no-TTY"].map(String::from));
+        assert!(!args.contains(&format!("{}:/app", root.display())), "the service mounts the project itself");
+        assert_eq!(
+            args[args.len() - 5..],
+            ["--entrypoint", "php8.3", "app", "vendor/bin/phpstan", "analyse"].map(String::from)
+        );
+
+        let no_image = RunTarget { kind: RunTargetKind::Docker, name: "x".into(), ..Default::default() };
+        assert!(tool(&no_image, None).is_err());
+        let ssh = RunTarget { kind: RunTargetKind::Ssh, name: "x".into(), ..Default::default() };
+        assert!(tool(&ssh, None).is_err());
+    }
+
+    #[test]
+    fn a_file_here_is_named_through_the_closest_mount() {
+        let base = PathBuf::from(if cfg!(windows) { r"C:\work" } else { "/work" });
+        let mounts = [(base.clone(), "/src/".to_owned()), (base.join("proj"), "/app".to_owned())];
+        let file = |rel: &str| container_file(&rel.split('/').fold(base.clone(), |p, c| p.join(c)), &mounts);
+        assert_eq!(file("proj/src/A.php").as_deref(), Some("/app/src/A.php"));
+        assert_eq!(file("proj").as_deref(), Some("/app"));
+        assert_eq!(file("other/B.php").as_deref(), Some("/src/other/B.php"));
+        assert_eq!(container_file(Path::new("elsewhere"), &mounts), None);
+        // And back.
+        assert_eq!(mounted_file("/app/src/A.php", &mounts), Some(base.join("proj").join("src").join("A.php")));
+    }
 
     #[cfg(unix)]
     fn config(command: &str, args: &[&str]) -> RunConfig {
@@ -588,6 +824,7 @@ mod tests {
             name: "openidea-app-1",
             user: Some((501, 20)),
             debug: None,
+            xdebug: None,
         }
     }
 
@@ -649,6 +886,39 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn php_debug_run_tells_xdebug_where_the_debugger_listens() {
+        let none = BTreeMap::new();
+        let target = RunTarget { kind: RunTargetKind::Docker, image: "php:8.3-cli".into(), ..Default::default() };
+        let mut c = config("php", &["/work/proj/artisan", "test"]);
+        c.kind = "php".into();
+        let mut r = run(&target, &none, &none);
+        r.xdebug = Some(9123);
+        let out = container_config(&c, &r).unwrap();
+        assert_eq!(
+            out.args.join(" "),
+            "run --rm --interactive --init --volume /work/proj:/workspaces/proj \
+             --add-host host.docker.internal:host-gateway \
+             --name openidea-app-1 --label openidea.run=app --workdir /workspaces/proj \
+             --env DATA --env XDEBUG_CONFIG --env XDEBUG_MODE --env XDEBUG_SESSION --user 501:20 \
+             php:8.3-cli php /workspaces/proj/artisan test"
+        );
+        assert_eq!(out.env["XDEBUG_CONFIG"], "client_host=host.docker.internal client_port=9123");
+        assert_eq!((out.env["XDEBUG_MODE"].as_str(), out.env["XDEBUG_SESSION"].as_str()), ("debug", "1"));
+        assert!(!out.args.contains(&"--publish".to_string()), "Xdebug connects out: no port is published");
+
+        // The configuration's own value wins; a Compose service gets no `--add-host`.
+        c.env.insert("XDEBUG_MODE".into(), "debug,coverage".into());
+        let target = RunTarget { kind: RunTargetKind::Compose, service: "app".into(), ..Default::default() };
+        let mut r = run(&target, &none, &none);
+        r.xdebug = Some(9123);
+        let out = container_config(&c, &r).unwrap();
+        assert_eq!(out.env["XDEBUG_MODE"], "debug,coverage");
+        assert!(!out.args.contains(&"--add-host".to_string()));
+        assert!(out.args.ends_with(&["app", "php", "/workspaces/proj/artisan", "test"].map(String::from)));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn compose_target_runs_in_a_new_container_of_the_service() {
         let target = RunTarget {
             kind: RunTargetKind::Compose,
@@ -698,6 +968,37 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn compose_override_replaces_both_fields_only_for_this_launch() {
+        let parent = RunTarget {
+            kind: RunTargetKind::Compose,
+            service: "web".into(),
+            ports: vec!["8000:80".into()],
+            run_options: "--no-deps".into(),
+            ..Default::default()
+        };
+        let none = BTreeMap::new();
+        let args =
+            |config: &RunConfig, target: &RunTarget| container_config(config, &run(target, &none, &none)).unwrap().args;
+        let mut c = config("python", &["main.py"]);
+        c.extras.compose_override = Some(ide_run::ComposeOverride {
+            ports: vec!["8100:80".into()],
+            run_options: r#"--label "profile=green api""#.into(),
+        });
+        let child = args(&c, &parent);
+        assert!(child.windows(2).any(|w| w == ["--publish", "8100:80"]));
+        assert!(child.windows(3).any(|w| w == ["--label", "profile=green api", "web"]));
+        assert!(!child.iter().any(|a| a == "8000:80" || a == "--no-deps"));
+        let docker = RunTarget { kind: RunTargetKind::Docker, image: "python".into(), ..parent.clone() };
+        assert!(args(&c, &docker).contains(&"--no-deps".into()));
+        c.extras.compose_override = Some(ide_run::ComposeOverride { ports: vec![], run_options: String::new() });
+        c.args = vec!["-m".into(), "flask".into(), "run".into()];
+        assert!(!args(&c, &parent).iter().any(|a| a == "--publish" || a == "--no-deps"));
+        c.extras.compose_override = None;
+        assert!(args(&c, &parent).windows(2).any(|w| w == ["--publish", "8000:80"]));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn python_probe_runs_the_interpreter_in_a_kept_container() {
         let root = Path::new("/work/proj");
         let target = RunTarget {
@@ -724,6 +1025,31 @@ mod tests {
         assert!(python_probe_args(&empty, root, "p", "x").unwrap_err().message.contains("no service"));
     }
 
+    #[test]
+    fn php_probe_runs_the_targets_php_in_a_container_removed_afterwards() {
+        let root = Path::new("proj");
+        let target = RunTarget {
+            kind: RunTargetKind::Compose,
+            service: "app".into(),
+            php: "/usr/local/bin/php8.3".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            php_probe_args(&target, root, "echo 1;").unwrap().join(" "),
+            "compose run --no-deps --no-TTY --rm --label openidea.php-probe=true --env XDEBUG_MODE=off \
+             --entrypoint /usr/local/bin/php8.3 app -r echo 1;"
+        );
+        let target = RunTarget { kind: RunTargetKind::Docker, image: "php:8.3-cli".into(), ..Default::default() };
+        assert_eq!(
+            php_probe_args(&target, root, "x").unwrap().join(" "),
+            "run --rm --label openidea.php-probe=true --env XDEBUG_MODE=off --entrypoint php php:8.3-cli -r x"
+        );
+        let ssh = RunTarget { name: "box".into(), ..Default::default() };
+        assert!(php_probe_args(&ssh, root, "x").unwrap_err().message.contains("not a container"));
+        let empty = RunTarget { kind: RunTargetKind::Docker, name: "d".into(), ..Default::default() };
+        assert!(php_probe_args(&empty, root, "x").unwrap_err().message.contains("no image"));
+    }
+
     /// The container's command line of `c` debugged on `target` (after the image).
     #[cfg(unix)]
     fn debugged(target: &RunTarget, c: &RunConfig) -> IdeResult<Vec<String>> {
@@ -736,6 +1062,28 @@ mod tests {
         });
         let out = container_config(c, &r)?;
         Ok(out.args)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compose_debug_preserves_the_targets_python_27_interpreter() {
+        let target = RunTarget {
+            kind: RunTargetKind::Compose,
+            service: "app".into(),
+            python: "/usr/local/bin/python2.7".into(),
+            ..Default::default()
+        };
+        let args = debugged(&target, &config("/local/bin/python2.7", &["main.py", "one argument"])).unwrap();
+        let end = [
+            "app",
+            &target.python,
+            "/opt/openidea/debug/openidea_debug.py",
+            "41234",
+            "/workspaces/proj",
+            "main.py",
+            "one argument",
+        ];
+        assert_eq!(&args[args.len() - end.len()..], end);
     }
 
     #[cfg(unix)]
@@ -794,6 +1142,24 @@ mod tests {
             Some(ContainerDebug { port: 41234, bootstrap_dir: Path::new("/data/container-debug"), debugpy: None });
         let args = container_config(&config("python3", &["main.py"]), &r).unwrap().args.join(" ");
         assert!(args.contains("openidea/debug:ro python:3.12") && !args.contains("debugpy-lib"), "{args}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn debug_starts_go_under_delve_on_the_published_port() {
+        let target = RunTarget { kind: RunTargetKind::Docker, image: "golang:1.23".into(), ..Default::default() };
+        let c = RunConfig { debug_adapter: Some("delve".into()), ..config("go", &["run", "./cmd/api", "-v"]) };
+        let args = debugged(&target, &c).unwrap();
+        let line = args.join(" ");
+        assert!(line.contains("--publish 127.0.0.1:41234:41234 golang:1.23 sh -c "), "{line}");
+        assert!(!line.contains("openidea/debug"), "no bootstrap for Go: {line}");
+        let dlv = args.iter().position(|a| a == "dlv").unwrap();
+        assert_eq!(
+            args[dlv..].join(" "),
+            "dlv debug ./cmd/api --headless --listen=0.0.0.0:41234 --api-version=2 --output=/tmp/openidea-dlv-41234 -- -v"
+        );
+        let shell = RunConfig { debug_adapter: Some("delve".into()), ..config("go run .", &[]) };
+        assert!(debugged(&target, &shell).unwrap_err().message.contains("Go"));
     }
 
     #[cfg(unix)]

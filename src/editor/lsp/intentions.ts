@@ -237,7 +237,7 @@ export async function applyQuickFix(view: EditorView) {
  * Commands a server leaves to the client (jdtls' `java.action.applyRefactoringCommand`, which
  * opens a dialog or asks for a destination). A handler returns false for arguments it doesn't take.
  */
-type ClientCommand = (view: EditorView, args: readonly unknown[]) => Promise<boolean>;
+type ClientCommand = (view: EditorView, args: readonly unknown[], action: CodeAction) => Promise<boolean>;
 const clientCommands = new Map<string, ClientCommand>();
 
 export function registerClientCommand(name: string, run: ClientCommand): () => void {
@@ -264,7 +264,7 @@ export async function applyCodeAction(view: EditorView, action: EditorQuickFix) 
     return;
   }
   const client = !action.edit && action.command ? clientCommands.get(action.command.command) : undefined;
-  if (client && (await client(view, action.command!.arguments.map(parseArgument)))) return;
+  if (client && (await client(view, action.command!.arguments.map(parseArgument), action))) return;
   const before = view.state.doc;
   // The server's edit and its reformatting undo as one step (with the refactoring's own Undo).
   const grouped = beginHistoryGroup(view);
@@ -504,7 +504,8 @@ export async function intentionPreview(
   const files = full.edit?.files ?? [];
   const here = files.find((f) => f.kind === "edit" && f.path === ctx.path);
   const others = new Set(files.map((f) => (f.kind === "rename" ? f.from : f.path)).filter((p) => p !== ctx.path)).size;
-  const note = others ? `Also changes ${others} other ${others === 1 ? "file" : "files"}` : undefined;
+  const note =
+    others === 1 ? tx("Also changes 1 other file") : others ? tx`Also changes ${others} other files` : undefined;
   if (here?.kind === "edit") {
     const lines = editPreviewLines(doc, here.edits);
     if (lines.length) return { kind: "diff", lines, note };
@@ -608,6 +609,8 @@ export async function showIntentions(view: EditorView) {
       items,
       busy,
       preview,
+      hasPreview: (item) => previews.has(item.id),
+      previewSource: () => view.state.doc,
       themeClasses: view.themeClasses,
       onClose: () => {
         dismissed = true;

@@ -12,7 +12,8 @@ import { activeEditor } from "@/editor/api";
 import { docBackend, type MemoryBackend } from "@/editor/core/backend";
 import { subscribeDiagnostics } from "@/editor/lsp/diagnostics";
 import type { Commit, CompletionItem, CompletionKind, LogQuery } from "@/bindings";
-import { openProject } from "@/platform/project";
+import { openProject, useProject } from "@/platform/project";
+import { isTauri } from "@/platform/ipc";
 import { setInvokeRoute } from "@/platform/tauriCore";
 import { editorService } from "./contributions";
 
@@ -69,6 +70,11 @@ export interface PerfProbe {
    * `latencyMs` (a `git log` call). `0` commits removes it.
    */
   fakeGitLog(commits: number, latencyMs?: number): void;
+  /**
+   * Answers `settings_set` in-process, as the backend does: the dotted key lands in a copy of the
+   * current settings (`null` removes it) and the full updated settings are returned.
+   */
+  fakeSettingsSet(): void;
   /**
    * Opens an all-in-one diff of `files` generated files changed between two revisions, answering
    * the Git reads its blocks make: 40 lines each, every 50th file 1,000 lines.
@@ -190,6 +196,12 @@ function requireView() {
 }
 
 export function installPerfProbe(): () => void {
+  // The plain-browser perf build has no backend: answer `close_project` so closing a project runs
+  // the same frontend cleanup as the desktop app. A Tauri runtime installed later (the e2e stub)
+  // gets the command itself; only a window without one answers here.
+  const closeRoute = !isTauri();
+  if (closeRoute)
+    setRoute("perfCloseProject", (cmd) => (cmd === "close_project" && !isTauri() ? Promise.resolve(undefined) : null));
   let diagnosticGeneration = 0;
   let diagnosticOpening: { generation: number; path: string; doc: number | null; published: boolean } | null = null;
   let stopDiagnostics: (() => void) | null = null;
@@ -276,6 +288,29 @@ export function installPerfProbe(): () => void {
             }
           : null,
       );
+    },
+    fakeSettingsSet() {
+      setRoute("settingsSet", (cmd, args) => {
+        if (cmd !== "settings_set") {
+          return null;
+        }
+        const { key, value } = args as { key: string; value: string };
+        const next = structuredClone(useProject.getState().settings ?? {}) as Record<string, unknown>;
+        const path = key.split(".");
+        let node = next;
+        for (const segment of path.slice(0, -1)) {
+          node[segment] ??= {};
+          node = node[segment] as Record<string, unknown>;
+        }
+        const last = path[path.length - 1]!;
+        const parsed: unknown = JSON.parse(value);
+        if (parsed === null) {
+          delete node[last];
+        } else {
+          node[last] = parsed;
+        }
+        return Promise.resolve(next);
+      });
     },
     async openCombinedDiff(files) {
       const paths = Array.from(
@@ -369,6 +404,7 @@ export function installPerfProbe(): () => void {
   const w = window as unknown as { __openideaPerf?: PerfProbe };
   w.__openideaPerf = probe;
   return () => {
+    if (closeRoute) setRoute("perfCloseProject", null);
     stopDiagnostics?.();
     delete w.__openideaPerf;
   };

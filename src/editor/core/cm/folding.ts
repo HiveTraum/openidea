@@ -8,17 +8,21 @@ import {
   EditorSelection,
   EditorState,
   Prec,
+  RangeSet,
   StateEffect,
   StateField,
   Text,
+  type ChangeSet,
   type Extension,
   type Line,
+  type Range,
 } from "@codemirror/state";
-import type { EditorView, ViewUpdate } from "@codemirror/view";
+import { EditorView, GutterMarker, ViewPlugin, gutter, type ViewUpdate } from "@codemirror/view";
 import {
   codeFolding,
   foldEffect,
   foldGutter,
+  foldNodeProp,
   foldService,
   foldable,
   foldedRanges,
@@ -199,14 +203,14 @@ function foldAtLine(folds: readonly BackendFold[], lineStart: number, lineEnd: n
   return best;
 }
 
-const backendFoldService = foldService.of((state, lineStart, lineEnd) => {
+function backendFoldService(state: EditorState, lineStart: number, lineEnd: number) {
   const folds = state.field(backendFolds, false);
   if (!folds?.length) return null;
   const f = foldAtLine(folds, lineStart, lineEnd);
   if (!f) return null;
   // Don't fold away the caret line's own content.
   return { from: f.from, to: f.to };
-});
+}
 
 /** Lines scanned upwards from the caret when looking for the enclosing fold region. */
 const MAX_SCAN_LINES = 2000;
@@ -242,8 +246,7 @@ export function foldAtCaret(view: EditorView): boolean {
     const r = enclosingFoldRange(view.state, range.head);
     if (r) effects.push(foldEffect.of(r));
   }
-  if (effects.length) view.dispatch({ effects });
-  return effects.length > 0;
+  return dispatchFolding(view, effects);
 }
 
 /**
@@ -302,19 +305,97 @@ export function foldRegions(
   return dispatchFolding(view, setFoldedEffects(view.state, regions, collapse));
 }
 
-function dispatchFolding(view: EditorView, effects: StateEffect<unknown>[]): boolean {
+/** A caret a collapse moved to the start of the fold hiding it: back to `anchor`/`head` on expand (IDEA's `SavedCaretPosition`). */
+interface SavedCaret {
+  at: number;
+  anchor: number;
+  head: number;
+}
+
+const saveCarets = StateEffect.define<SavedCaret[]>();
+
+const hiddenAt = (state: EditorState, pos: number): boolean => {
+  let hidden = false;
+  foldedRanges(state).between(pos, pos, (from, to) => {
+    if (from < pos && pos < to) hidden = true;
+  });
+  return hidden;
+};
+
+/** Dropped by an edit or a caret move, as IDEA drops its saved position. */
+const savedCarets = StateField.define<readonly SavedCaret[]>({
+  create: () => [],
+  update(value, tr) {
+    if (tr.docChanged) return [];
+    for (const e of tr.effects) if (e.is(saveCarets)) return e.value;
+    if (!value.length) return value;
+    // An expand keeps the carets it could not restore yet (still inside another fold).
+    if (tr.effects.some((e) => e.is(unfoldEffect))) return value.filter((c) => hiddenAt(tr.state, c.head));
+    return tr.selection ? [] : value;
+  },
+});
+
+/** An expand (⌘=, the gutter arrow, Expand All…) puts each caret it uncovers back where the collapse took it from. */
+const restoreCarets = EditorState.transactionFilter.of((tr) => {
+  if (tr.docChanged || tr.selection || !tr.effects.some((e) => e.is(unfoldEffect))) return tr;
+  const saved = tr.startState.field(savedCarets, false);
+  if (!saved?.length) return tr;
+  const state = tr.state;
+  const restorable = saved.filter((c) => !hiddenAt(state, c.head) && !hiddenAt(state, c.anchor));
+  if (!restorable.length) return tr;
+  let restored = false;
+  const ranges = state.selection.ranges.map((r) => {
+    const i = restorable.findIndex((c) => r.empty && r.head === c.at);
+    if (i < 0) return r;
+    const [c] = restorable.splice(i, 1);
+    restored = true;
+    return EditorSelection.range(c!.anchor, c!.head);
+  });
+  if (!restored) return tr;
+  return [tr, { selection: EditorSelection.create(ranges, state.selection.mainIndex), sequential: true }];
+});
+
+/**
+ * Applies fold `effects`, moving each caret a new fold hides to the start of the outermost fold
+ * around it (as IDEA does) and remembering where it was for the next expand.
+ */
+export function dispatchFolding(view: EditorView, effects: StateEffect<unknown>[]): boolean {
   if (!effects.length) return false;
-  // A caret inside a fold would unfold it again: it moves to the fold, as in IDEA.
-  const folds = effects.filter((e) => e.is(foldEffect)).map((e) => e.value as { from: number; to: number });
-  const sel = view.state.selection;
-  const selection = EditorSelection.create(
-    sel.ranges.map((r) => {
-      const f = folds.find((x) => x.from < r.head && r.head < x.to);
-      return f ? EditorSelection.cursor(f.from) : r;
-    }),
-    sel.mainIndex,
-  );
-  view.dispatch({ effects, selection });
+  // A caret inside a fold would unfold it again: it moves to the start of the
+  // outermost fold around it once the effects apply, as in IDEA.
+  const folded = foldedRanges(view.state.update({ effects }).state);
+  // Repeated for overlapping folds.
+  const outside = (pos: number): number => {
+    let start = pos;
+    folded.between(pos, pos, (from, to) => {
+      if (from < pos && pos < to) start = Math.min(start, from);
+    });
+    return start === pos ? pos : outside(start);
+  };
+  // A hidden head takes its anchor out too; a visible one keeps the range as it is.
+  // Merging ranges can flip one's direction and hide its head again, so repeat until stable.
+  const original = view.state.selection;
+  let sel = original;
+  for (;;) {
+    const next = EditorSelection.create(
+      sel.ranges.map((r) => {
+        const head = outside(r.head);
+        return head === r.head ? r : EditorSelection.range(outside(r.anchor), head);
+      }),
+      sel.mainIndex,
+    );
+    if (next.eq(sel)) break;
+    sel = next;
+  }
+  // An unchanged selection stays out of the transaction (Vim resets its repeat record on one).
+  if (sel === original) {
+    view.dispatch({ effects });
+    return true;
+  }
+  const saved = original.ranges
+    .filter((r) => outside(r.head) !== r.head)
+    .map((r) => ({ at: outside(r.head), anchor: r.anchor, head: r.head }));
+  view.dispatch({ effects: [...effects, saveCarets.of(saved)], selection: sel });
   return true;
 }
 
@@ -473,10 +554,10 @@ function dispatchEffects(view: EditorView, effects: StateEffect<unknown>[]): boo
   return effects.length > 0;
 }
 
-export const collapseAll = (view: EditorView) => dispatchEffects(view, collapseAllEffects(view.state));
+export const collapseAll = (view: EditorView) => dispatchFolding(view, collapseAllEffects(view.state));
 export const expandAll = (view: EditorView) => dispatchEffects(view, expandAllEffects(view.state));
 export const collapseRecursively = (view: EditorView) =>
-  dispatchEffects(
+  dispatchFolding(
     view,
     view.state.selection.ranges.flatMap((r) => collapseRecursivelyEffects(view.state, r.head)),
   );
@@ -486,11 +567,16 @@ export const expandRecursively = (view: EditorView) =>
     view.state.selection.ranges.flatMap((r) => expandRecursivelyEffects(view.state, r.head)),
   );
 
-function chevron(open: boolean, visibility: FoldingOutlineVisibility): HTMLElement {
-  const span = document.createElement("span");
+function chevron(open: boolean, visibility: FoldingOutlineVisibility, button = false): HTMLElement {
+  const span = document.createElement(button ? "button" : "span");
+  if (span instanceof HTMLButtonElement) {
+    span.type = "button";
+    span.tabIndex = -1; // Arrow keys and the Collapse / Expand actions keep keyboard focus in the editor.
+  }
   span.className = open ? "cm-openidea-foldOpen" : "cm-openidea-foldClosed";
   span.classList.toggle("cm-openidea-foldOnHover", open && visibility === "hover");
-  span.title = open ? "Collapse" : "Expand";
+  span.title = open ? tx("Collapse") : tx("Expand");
+  if (button) span.setAttribute("aria-label", span.title);
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
   svg.setAttribute("width", "9");
@@ -522,14 +608,33 @@ export function backendFoldingChanged(update: ViewUpdate): boolean {
  * The folded chip is an in-flow widget drawn at the fold start, which for header-line folds is
  * the same position as the zero-width anchors of the line-end annotations (`codeLens.ts`, inline
  * blame, plugin messages). Their absolutely positioned boxes park a fixed offset past those
- * anchors, so a chip drawn after them paints under (over) the hint. Each consumer measures the
- * chip and steps past it, but only when the chip follows its anchor in the DOM — a chip earlier
- * in the line (mid-line import folds) already sits before the anchor and cannot overlap.
+ * anchors, so a chip drawn after them — and any in-flow content kept after it by an IDEA-style
+ * fold — paints under (over) the hint. Each consumer measures that width and steps past it, but
+ * only when the chip follows its anchor in the DOM — a chip earlier in the line (mid-line import
+ * folds) already sits before the anchor and cannot overlap.
  */
 export function foldChipWidth(el: HTMLElement): number {
   const chip = el.closest(".cm-line")?.querySelector(".cm-foldPlaceholder");
   if (!chip || !(el.compareDocumentPosition(chip) & Node.DOCUMENT_POSITION_FOLLOWING)) return 0;
-  return Math.round(chip.getBoundingClientRect().width);
+  let width = chip.getBoundingClientRect().width;
+  for (let node = chip.nextSibling; node; node = node.nextSibling) {
+    if (node.nodeType === Node.TEXT_NODE) {
+      if (!node.textContent?.trim()) continue;
+      try {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        width += range.getBoundingClientRect().width || 0;
+      } catch {
+        // Environments without Range layout geometry contribute 0.
+      }
+    } else if (node.nodeType === Node.ELEMENT_NODE) {
+      const sibling = node as Element;
+      const position = getComputedStyle(sibling).position;
+      if (position === "absolute" || position === "fixed") continue;
+      width += sibling.getBoundingClientRect().width;
+    }
+  }
+  return Math.round(width);
 }
 
 // Long image payloads would occupy thousands of soft-wrapped rows before the first editor measure.
@@ -554,16 +659,278 @@ export function markdownImageFolds(state: EditorState) {
   return effects;
 }
 
-export function foldingExtension(showOutline = true, visibility: FoldingOutlineVisibility = "hover"): Extension {
+type Fold = { from: number; to: number };
+type ArrowDirection = "open" | "closed" | "bottom";
+
+/**
+ * What an arrow folds. With the range in the arrow itself, an edit above a fold made every
+ * arrow below the caret a new arrow on each keystroke, and so a new element, though the
+ * chevron looks the same. The gutter plugin moves the target in place instead: an arrow is
+ * the same arrow, and keeps its element, while it points at the same target.
+ */
+class FoldTarget {
+  constructor(
+    readonly direction: ArrowDirection,
+    public fold: Fold,
+  ) {}
+}
+
+const targetKey = (direction: ArrowDirection, fold: Fold) => `${direction}:${fold.from}:${fold.to}`;
+
+class FoldArrow extends GutterMarker {
+  constructor(
+    readonly target: FoldTarget,
+    readonly visibility: FoldingOutlineVisibility,
+  ) {
+    super();
+  }
+
+  eq(other: FoldArrow): boolean {
+    return this.target === other.target;
+  }
+
+  toDOM(view: EditorView) {
+    const bottom = this.target.direction === "bottom";
+    const open = this.target.direction !== "closed";
+    const el = chevron(open, this.visibility, true);
+    if (bottom) el.classList.replace("cm-openidea-foldOpen", "cm-openidea-foldBottom");
+    el.addEventListener("mousedown", (e) => e.preventDefault());
+    el.addEventListener("click", () => {
+      // Where the fold is now: an edit above may have moved it since this element was built.
+      const fold = this.target.fold;
+      if (!bottom) {
+        view.dispatch({ effects: (open ? foldEffect : unfoldEffect).of(fold) });
+      } else {
+        // Keep the surviving header where the reader clicked the closing line.
+        const y = el.getBoundingClientRect().top - view.scrollDOM.getBoundingClientRect().top;
+        dispatchFolding(view, [
+          foldEffect.of(fold),
+          EditorView.scrollIntoView(fold.from, { y: "start", yMargin: Math.max(0, y) }),
+        ]);
+      }
+      view.focus();
+    });
+    return el;
+  }
+}
+
+/** Index asynchronous backend ranges by closing line once per result, including offscreen headers. */
+const endsByBackend = new WeakMap<BackendFold[], Map<number, number[]>>();
+function backendEnds(state: EditorState): Map<number, number[]> {
+  const folds = state.field(backendFolds);
+  let ends = endsByBackend.get(folds);
+  if (!ends) {
+    ends = new Map();
+    for (const fold of folds) {
+      const end = state.doc.lineAt(fold.to).from;
+      const headers = ends.get(end);
+      if (headers) headers.push(fold.from);
+      else ends.set(end, [fold.from]);
+    }
+    endsByBackend.set(folds, ends);
+  }
+  return ends;
+}
+
+const refreshFoldEnds = StateEffect.define<null>();
+
+function foldingGutter(visibility: FoldingOutlineVisibility): Extension {
+  const markers = ViewPlugin.fromClass(
+    class {
+      marks: RangeSet<GutterMarker>;
+      // Custom fold services (Angular blocks, Gherkin sections) answer only by start line.
+      // Index the unvisited prefix in short idle slices when the reader jumps directly to a closing line.
+      serviceHeaders = new Map<number, Set<number>>();
+      nextLine = 1;
+      cancelIdle?: () => void;
+      /** The targets of the arrows drawn last, by where their folds are. */
+      private targets = new Map<string, FoldTarget>();
+      private drawn = new Set<string>();
+
+      constructor(view: EditorView) {
+        this.marks = this.build(view);
+        this.schedule(view);
+      }
+
+      update(update: ViewUpdate) {
+        const servicesChanged = update.startState.facet(foldService) !== update.state.facet(foldService);
+        const treeChanged = syntaxTree(update.startState) !== syntaxTree(update.state);
+        if (update.docChanged || servicesChanged || treeChanged) {
+          this.nextLine = 1;
+          this.serviceHeaders.clear();
+        }
+        if (
+          update.docChanged ||
+          update.viewportChanged ||
+          backendFoldingChanged(update) ||
+          treeChanged ||
+          foldedRanges(update.startState) !== foldedRanges(update.state) ||
+          servicesChanged ||
+          update.transactions.some((tr) => tr.effects.some((e) => e.is(refreshFoldEnds)))
+        ) {
+          this.move(update.changes);
+          this.marks = this.build(update.view);
+          this.schedule(update.view);
+        }
+      }
+
+      /** Carries each target to where the edit put its fold, so an arrow whose fold only moved is kept. */
+      private move(changes: ChangeSet) {
+        const moved = new Map<string, FoldTarget>();
+        for (const target of this.targets.values()) {
+          // As CodeMirror moves a folded range: the start stays before an insertion at it, the end goes after.
+          target.fold = {
+            from: changes.mapPos(target.fold.from, -1),
+            to: changes.mapPos(target.fold.to, 1),
+          };
+          moved.set(targetKey(target.direction, target.fold), target);
+        }
+        this.targets = moved;
+      }
+
+      private arrow(fold: Fold, direction: ArrowDirection): FoldArrow {
+        const key = targetKey(direction, fold);
+        this.drawn.add(key);
+        let target = this.targets.get(key);
+        if (!target) this.targets.set(key, (target = new FoldTarget(direction, fold)));
+        return new FoldArrow(target, visibility);
+      }
+
+      destroy() {
+        this.cancelIdle?.();
+      }
+
+      remember(end: number, from: number) {
+        const known = this.serviceHeaders.get(end);
+        if (known) known.add(from);
+        else this.serviceHeaders.set(end, new Set([from]));
+      }
+
+      schedule(view: EditorView) {
+        if (
+          this.cancelIdle ||
+          view.state.facet(foldService).length <= 1 ||
+          this.nextLine >= view.state.doc.lineAt(view.viewport.from).number
+        )
+          return;
+        const index = () => {
+          this.cancelIdle = undefined;
+          const { state } = view;
+          const stop = state.doc.lineAt(view.viewport.from).number;
+          const services = state.facet(foldService).filter((service) => service !== backendFoldService);
+          const deadline = performance.now() + 4;
+          let changed = false;
+          for (let count = 0; this.nextLine < stop && count < 128 && performance.now() < deadline; count++) {
+            const line = state.doc.line(this.nextLine++);
+            for (const service of services) {
+              const fold = service(state, line.from, line.to);
+              if (!fold) continue;
+              const end = state.doc.lineAt(fold.to).from;
+              if (end > line.from) {
+                this.remember(end, line.from);
+                if (end >= view.viewport.from && end <= view.viewport.to) changed = true;
+              }
+              break;
+            }
+          }
+          if (changed) view.dispatch({ effects: refreshFoldEnds.of(null) });
+          this.schedule(view);
+        };
+        if (typeof requestIdleCallback === "function") {
+          const id = requestIdleCallback(index, { timeout: 100 });
+          this.cancelIdle = () => cancelIdleCallback(id);
+        } else {
+          const id = setTimeout(index, 16);
+          this.cancelIdle = () => clearTimeout(id);
+        }
+      }
+
+      build(view: EditorView): RangeSet<GutterMarker> {
+        const { state } = view;
+        const visible = new Set<number>();
+        const headers = new Set<number>();
+        const marks: Range<GutterMarker>[] = [];
+        const bottoms = new Map<number, Fold>();
+        const folded = foldedRanges(state);
+        const ends = backendEnds(state);
+        this.drawn.clear();
+        for (const block of view.viewportLineBlocks) {
+          let closed: Fold | null = null;
+          folded.between(block.from, block.to, (from, to) => {
+            if (!closed || from < closed.from || (from === closed.from && to > closed.to)) closed = { from, to };
+          });
+          if (closed) {
+            marks.push(this.arrow(closed, "closed").range(block.from));
+            continue;
+          }
+          visible.add(block.from);
+          headers.add(block.from);
+          for (const header of this.serviceHeaders.get(block.from) ?? []) headers.add(header);
+          for (const from of ends.get(block.from) ?? []) headers.add(state.doc.lineAt(from).from);
+        }
+        // A syntax fold ending in a visible range may start above it. Walk its ancestor
+        // stack, including embedded languages, instead of scanning back to the file start.
+        const tree = syntaxTree(state);
+        for (const range of view.visibleRanges) {
+          for (
+            let stack: ReturnType<typeof tree.resolveStack> | null = tree.resolveStack(range.from, 1);
+            stack;
+            stack = stack.next
+          ) {
+            const node = stack.node;
+            const fold = node.type.prop(foldNodeProp)?.(node, state);
+            if (fold) headers.add(state.doc.lineAt(fold.from).from);
+          }
+        }
+        for (const from of headers) {
+          const line = state.doc.lineAt(from);
+          const fold = foldable(state, line.from, line.to);
+          if (!fold || isFolded(state, fold)) continue;
+          if (visible.has(from)) marks.push(this.arrow(fold, "open").range(from));
+          const end = state.doc.lineAt(fold.to).from;
+          if (state.facet(foldService).length > 1 && end !== from) this.remember(end, from);
+          if (end !== from && visible.has(end) && fold.from > (bottoms.get(end)?.from ?? -1)) bottoms.set(end, fold);
+        }
+        for (const [end, fold] of bottoms) marks.push(this.arrow(fold, "bottom").range(end));
+        // A target no arrow shows any more is not carried along.
+        for (const key of this.targets.keys()) if (!this.drawn.has(key)) this.targets.delete(key);
+        return RangeSet.of(marks, true);
+      }
+    },
+  );
+  return [
+    markers,
+    gutter({
+      class: "cm-foldGutter",
+      markers: (view) => view.plugin(markers)?.marks ?? RangeSet.empty,
+      domEventHandlers: {
+        click: (_view, _line, event) => {
+          const target = event.target;
+          if (!(target instanceof Element) || target.closest("button")) return false;
+          const arrow = target.closest(".cm-gutterElement")?.querySelector("button");
+          arrow?.click();
+          return !!arrow;
+        },
+      },
+    }),
+  ];
+}
+
+export function foldingExtension(
+  showOutline = true,
+  visibility: FoldingOutlineVisibility = "hover",
+  showBottomArrows = true,
+): Extension {
+  const outline = showBottomArrows
+    ? foldingGutter(visibility)
+    : foldGutter({ markerDOM: (open) => chevron(open, visibility), foldingChanged: backendFoldingChanged });
   return [
     // The chevron column sits right of contributed icon gutters (IDEA new UI).
-    showOutline
-      ? Prec.lowest(
-          foldGutter({ markerDOM: (open) => chevron(open, visibility), foldingChanged: backendFoldingChanged }),
-        )
-      : [],
+    showOutline ? Prec.lowest(outline) : [],
     backendFolds,
-    backendFoldService,
+    savedCarets,
+    restoreCarets,
+    foldService.of(backendFoldService),
     foldPreviewExtension,
     // Recreate the preview by expanding a folded statement if its source is changed.
     // Edits above it simply move CodeMirror's fold and keep the preview intact.

@@ -56,6 +56,7 @@ A test run opens a tab in the **Run** tool window with the test tree next to the
 - **Show Passed** and **Show Ignored** filter the tree. Passed tests are hidden by default; the filters are remembered.
 - **⋯ › Test Runner Options › Select First Failed Test When Finished** selects the first failed test, with its output, when a run ends. It is off by default.
 - **⋯ › Test Runner Options › Track Running Test** selects each test, with its output, as it starts while the run is in progress. It is on by default.
+- **⋯ › Test Runner Options › Navigate with Single Click** opens the source of the test you select with a click or the arrow keys, and leaves the focus in the tree. It is off by default.
 - Right-click a test or a selection for **Run '…'**, **Debug '…'** and **Jump to Source**.
 - For an assertion failure with expected and actual values, **Show Diff** opens them side by side.
 - For a Jest or Vitest snapshot mismatch, **Update Snapshot** (on the test or its file or suite, above the failure output, and in the gutter run menu) reruns just those tests with `-u`, so only their snapshots are rewritten.
@@ -76,6 +77,10 @@ Jasmine runs get it too, selecting the failed specs with `--filter=`.
 ### Watch mode (Jest, Vitest)
 
 Turn on **Modify options › Watch for changes** in a Jest or Vitest test configuration, or the **Rerun Automatically** toggle in the test tree toolbar, to keep the runner watching (`jest --watchAll`, `vitest watch`). After each edit the tests run again in the same tab, and each cycle's results replace the previous ones in the tree. **Stop**, turning the toggle off, or closing the tab ends the watcher. Debug, **Rerun Failed Tests** and runs of selected tests run once. A script that runs `vitest run` is started as `vitest watch` through the package manager; a script that runs more than Jest or Vitest (`jest && eslint .`, `tsc && vitest run`) runs once.
+
+### Rerun Automatically
+
+For every other test runner, turn on **Rerun Automatically** in the test tree toolbar: after a file of the project is saved (by you or by autosave), the tab's tests run again once the delay passes (3 seconds by default; **More Actions › Set AutoTest Delay** offers 1 to 10). While a saved file has a syntax error nothing runs; the save that fixes it does. A test run in progress is not stopped: it runs again when it ends. The same goes for a debug session or another run of a configuration that doesn't allow parallel runs. An automatic run saves no other file. Only saves made in the editor count, so files written by the tests, the build or other programs don't start a run. The toggle lasts as long as the tab.
 
 ## Navigate between code and tests
 

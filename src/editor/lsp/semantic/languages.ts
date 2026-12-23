@@ -30,6 +30,8 @@ export interface SemanticToken {
   from: number;
   doc: Text;
   tree: Tree | undefined;
+  /** Set by the hook: whether the token is a local for rainbow colouring, overriding `isLocal`. */
+  local?: boolean;
 }
 
 /** Documentation of a language construct that has no source declaration. */
@@ -53,10 +55,26 @@ export interface LanguageSemantics {
     rainbow: ((name: string) => string) | undefined,
     symbols: Map<string, string>,
   ): SemanticRange[];
+  /**
+   * `syntaxRanges` and `fallbackRanges` (without symbols), at least those of the nodes overlapping `windows`
+   * (sorted line ranges), for a language whose ranges each depend only on their node, its line and the text up to
+   * `rangesReach` before it: equal there to the whole-tree passes, so an edit recomputes the lines it touches
+   * instead of the whole file.
+   */
+  rangesIn?(
+    tree: Tree,
+    doc: Text,
+    windows: ReadonlyArray<{ from: number; to: number }>,
+    rainbow?: (name: string) => string,
+  ): { syntax: SemanticRange[]; fallback: SemanticRange[] };
+  /** With `rangesIn`: how far past an edit (in UTF-16 units) the edited text can change a range. */
+  rangesReach?: number;
   /** Extra classes for a server token, on top of the generic ones. */
   tokenClasses?(token: SemanticToken): void;
   /** Whether a server token counts as a local for rainbow colouring; default: the generic rule. */
   isLocal?(token: Pick<SemanticToken, "type" | "modifiers" | "kind">): boolean;
+  /** Display the leading signature in Quick Documentation without changing the server response. */
+  formatDocSignature?(text: string): string;
   /** Documentation of the language construct called at `pos`, if there is one. */
   constructAt?(state: EditorState, pos: number): ConstructDoc | null;
   /** Construct documentation by name (completion item detail). */
@@ -88,14 +106,89 @@ export interface GenerateEntry {
 }
 
 const registry: Record<string, LanguageSemantics> = {};
+const listeners = new Set<() => void>();
+
+/**
+ * Semantics modules load the first time a document of their language asks for
+ * them, so PHP/Python/etc. rules never download in a Java-only session.
+ */
+const modules = {
+  cpp: () => import("./cpp"),
+  csharp: () => import("./csharp"),
+  go: () => import("./go"),
+  java: () => import("./java"),
+  javascript: () => import("./javascript"),
+  kotlin: () => import("./kotlin"),
+  php: () => import("./php"),
+  python: () => import("./python"),
+  razor: () => import("./razor"),
+  rust: () => import("./rust"),
+  scala: () => import("./scala"),
+};
+const loaders: Record<string, keyof typeof modules> = {
+  c: "cpp",
+  cpp: "cpp",
+  "objective-c": "cpp",
+  "objective-cpp": "cpp",
+  csharp: "csharp",
+  go: "go",
+  java: "java",
+  javascript: "javascript",
+  javascriptreact: "javascript",
+  typescript: "javascript",
+  typescriptreact: "javascript",
+  svelte: "javascript",
+  kotlin: "kotlin",
+  php: "php",
+  python: "python",
+  razor: "razor",
+  rust: "rust",
+  scala: "scala",
+};
+const loading = new Map<string, Promise<void>>();
+const attempted = new Set<string>();
 
 export function registerLanguageSemantics(languages: string | readonly string[], semantics: LanguageSemantics): void {
   for (const language of typeof languages === "string" ? [languages] : languages) {
     const id = language.toLowerCase();
     registry[id] = { ...registry[id], ...semantics };
   }
+  for (const listener of listeners) listener();
+}
+
+/** Calls `listener` when a language's semantics finish registering (asynchronously imported). */
+export function onLanguageSemanticsChanged(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export function ensureLanguageSemantics(language: string | null | undefined): Promise<void> {
+  if (!language) return Promise.resolve();
+  const id = language.toLowerCase();
+  if (registry[id]) return Promise.resolve();
+  const module = loaders[id];
+  if (!module) return Promise.resolve();
+  let pending = loading.get(module);
+  if (!pending) {
+    attempted.add(id);
+    pending = Promise.resolve(modules[module]())
+      .then(() => undefined)
+      .catch((e: unknown) => {
+        attempted.delete(id);
+        console.warn(`cannot load ${id} semantics`, e);
+      })
+      .finally(() => loading.delete(module));
+    loading.set(module, pending);
+  }
+  return pending;
 }
 
 export function languageSemantics(language: string | null | undefined): LanguageSemantics | undefined {
-  return language ? registry[language.toLowerCase()] : undefined;
+  if (!language) return undefined;
+  const id = language.toLowerCase();
+  const found = registry[id];
+  if (!found && !attempted.has(id)) void ensureLanguageSemantics(id);
+  return found;
 }

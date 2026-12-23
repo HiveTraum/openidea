@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import type { GroupImperativeHandle, Layout } from "react-resizable-panels";
-import type { RunConfig } from "@/platform/ipc";
+import { call, commands, isTauri, type RunConfig } from "@/platform/ipc";
 import type { RunTargetValid } from "@/platform/remoteSettings";
 import { setConsoleSoftWrap, useAgentRunSettings, useWorkflowSettings } from "@/platform/workflowSettings";
 import {
@@ -20,7 +20,7 @@ import {
 } from "@/ui";
 import { executeAction } from "@/platform/actions";
 import { formatBinding, hostBinding, shortcutLabel } from "@/platform/keymap";
-import { ConsoleModel } from "./console";
+import { CONSOLE_LEVELS, ConsoleModel } from "./console";
 import { ConsoleView } from "./ConsoleView";
 import { TerminalConsole } from "./TerminalConsole";
 import { runDirectory } from "./navigate";
@@ -50,12 +50,16 @@ import {
   isLive,
   pinSession,
 } from "./store";
+import { toggleAutoRerun } from "./autoRerun";
+import { runWithExecutor } from "./executors";
 import { rerunFailedConfigs } from "./testing/rerun";
 import { formatDuration, frameworkFor, nodeOutput } from "./testing";
 import { TestStatusBar, TestTreeView } from "./TestTreeView";
 import { StackTracePanel, useStackTraces, type StackTraceTab } from "./stackTrace";
 import { ThreadDumpPanel } from "./threadDump/ThreadDumpPanel";
 import { isJvmRun } from "./threadDump/actions";
+import { isDotnetRun } from "./dotnetDiagnostics/actions";
+import { CountersPanel, GcHeapPanel } from "./dotnetDiagnostics/DotnetDiagnosticsPanels";
 import { closeRunTab, runTabMenu } from "./runTabs";
 import { showApplicationUpdate, useApplicationUpdates } from "./applicationUpdate";
 import { isUpdatable } from "./updatePolicies";
@@ -66,7 +70,16 @@ import { agentName } from "./agentConfig";
 import { archivedAgentSessions, closeAgentArchive } from "./agentRuns";
 import styles from "./Run.module.css";
 import { tx } from "@/platform/i18n";
-import { SERVICES_WINDOW } from "@/workbench/contributions";
+import type { LogLevel } from "@/ui/logColors";
+import {
+  SERVICES_WINDOW,
+  parsePluginLogFiles,
+  pluginOwnerFromConfig,
+  runExecutors,
+  usePaneShown,
+  useRunExecutors,
+} from "@/workbench/contributions";
+import { ContributedToolbar } from "@/workbench/ContributedToolbar";
 import { TomcatSessionPanel } from "./TomcatSessionPanel";
 
 const TEST_SPLIT_DEFAULTS = {
@@ -114,6 +127,22 @@ function DefaultSessionPanel({ session, showLifecycle = true }: { session: RunSe
   const softWrap = useWorkflowSettings((s) => s.console.softWrap);
   const [selectedTest, setSelectedTest] = useState<string | null>(null);
   const [findOpen, setFindOpen] = useState(false);
+  const [levels, setLevels] = useState<ReadonlySet<LogLevel>>(() => new Set(CONSOLE_LEVELS));
+  const [levelFilterOpen, setLevelFilterOpen] = useState(false);
+  const levelFilterButton = useRef<HTMLButtonElement>(null);
+  const toggleLevel = (level: LogLevel) =>
+    setLevels((current) => {
+      const next = new Set(current);
+      if (next.has(level)) next.delete(level);
+      else next.add(level);
+      return next;
+    });
+  const [logTabBySession, setLogTabBySession] = useState<{ sessionId: RunSession["id"]; tab: string }>({
+    sessionId: session.id,
+    tab: "console",
+  });
+  const selectedLogTab = logTabBySession.sessionId === session.id ? logTabBySession.tab : "console";
+  const setSelectedLogTab = (tab: string) => setLogTabBySession({ sessionId: session.id, tab });
   const body = useRef<HTMLDivElement>(null);
   const moreButton = useRef<HTMLButtonElement>(null);
   const [moreOpen, setMoreOpen] = useState(false);
@@ -128,11 +157,17 @@ function DefaultSessionPanel({ session, showLifecycle = true }: { session: RunSe
   const hasFlutterActions = supportsHotReload(session.config);
   const reloadable = canHotReload(session, useFlutterRunApps());
   const canDumpThreads = isJvmRun(session.config);
+  const hasDotnetDiagnostics = isDotnetRun(session.config);
   // Eight standard buttons with group spacing and insets, then 24 px plus gap per extra button
   // (Rerun Failed Tests in a test run, else Up / Down the Stack Trace, which overflow with the toggles).
   const fullToolbarWidth =
     228 +
-    26 * ((hasTests ? 1 : 2) + Number(canUpdateApplication) + Number(canDumpThreads) + 2 * Number(hasFlutterActions));
+    26 *
+      ((hasTests ? 1 : 2) +
+        Number(canUpdateApplication) +
+        Number(canDumpThreads) +
+        2 * Number(hasDotnetDiagnostics) +
+        2 * Number(hasFlutterActions));
   useLayoutEffect(() => {
     const pane = body.current;
     if (!hasRuntime || !pane || (!showLifecycle && !hasTests)) return;
@@ -155,6 +190,12 @@ function DefaultSessionPanel({ session, showLifecycle = true }: { session: RunSe
   const cwd = runDirectory(session.config.cwd);
   const container = containerTarget(session.config);
   const baseConfig = useRun(() => baseConfigOf(session));
+  // IDEA's test tree offers the configuration's other executors (Run with Coverage, Profile…).
+  const executorMap = useRunExecutors((s) => s.executors);
+  const testExecutors = useMemo(
+    () => runExecutors(executorMap).filter((e) => e.supports(baseConfig)),
+    [executorMap, baseConfig],
+  );
   // Test results mutate in place; their version refreshes the selection.
   const failedSelection = useMemo(
     () => (running ? [] : rerunFailedConfigs(baseConfig, failedTests(session.id))),
@@ -190,6 +231,9 @@ function DefaultSessionPanel({ session, showLifecycle = true }: { session: RunSe
     return m;
   }, [selectedTest, rt, version]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const logFiles = useMemo(() => parsePluginLogFiles(session.config), [session.config]);
+  const logOwner = useMemo(() => pluginOwnerFromConfig(session.config), [session.config]);
+
   if (!rt) return null;
   const overflowConsoleToggles = showLifecycle && compactToolbar && !rt.terminal;
   const consoleToggles = [
@@ -219,63 +263,101 @@ function DefaultSessionPanel({ session, showLifecycle = true }: { session: RunSe
     />
   );
 
+  const activeLogFile =
+    selectedLogTab !== "console" && logOwner ? (logFiles.find((f) => f.id === selectedLogTab) ?? null) : null;
+
   const consoleColumn = (
     <div className={styles.consoleColumn}>
-      {rt.tests && <TestStatusBar results={rt.tests} version={version} running={testsRunning} />}
-      {rt.console.dropped > 0 && !testModel && (
-        <div className={styles.notice}>{tx`${rt.console.dropped.toLocaleString()} earlier lines were discarded`}</div>
-      )}
-      {testModel && (
-        <div className={styles.notice}>
-          <button type="button" className={styles.noticeLink} onClick={() => setSelectedTest(null)}>
-            <T>Show all output</T>
-          </button>
-          {selectedTest && canUpdateSnapshots(session.id, [selectedTest]) && (
-            <button
-              type="button"
-              className={styles.noticeLink}
-              onClick={() => void updateSnapshots(session.id, [selectedTest])}
-            >
-              <T>Update Snapshot</T>
-            </button>
-          )}
-        </div>
-      )}
-      {rt.terminal && !testModel ? (
-        <TerminalConsole
-          output={rt.terminal}
-          cwd={cwd}
-          onData={(data) => writeTerminal(session.id, data)}
-          onResize={(cols, rows) => resizeTerminal(session.id, cols, rows)}
-          aria-label={tx`${session.config.name} terminal`}
+      {logOwner && logFiles.length > 0 && (
+        <Tabs
+          variant="compact"
+          aria-label={tx("Console")}
+          items={[
+            { id: "console", label: tx("Console") },
+            ...logFiles.map((f) => ({ id: f.id, label: f.title, verbatim: true })),
+          ]}
+          activeId={activeLogFile ? activeLogFile.id : "console"}
+          onSelect={setSelectedLogTab}
         />
-      ) : (
-        <ConsoleView
-          model={testModel ?? rt.console}
-          version={version}
+      )}
+      {activeLogFile && logOwner ? (
+        <PluginLogTailPane
+          key={`${session.id}:${activeLogFile.id}:${activeLogFile.path}`}
+          pluginId={logOwner}
+          path={activeLogFile.path}
+          title={activeLogFile.title}
+          running={running}
           softWrap={softWrap}
-          follow={testModel ? false : follow}
+          follow={follow}
           onFollowChange={setFollow}
           findOpen={findOpen}
           onFindOpenChange={setFindOpen}
           cwd={cwd}
           module={session.config.module}
           container={container}
-          onClear={() => clearConsole(session.id)}
-          // A test run's Previous / Next Occurrence go through its failed tests.
-          occurrences={rt.tests ? undefined : showLifecycle ? "run" : SERVICES_WINDOW}
-          input={
-            !testModel && acceptsInput(session)
-              ? {
-                  pending: rt.input,
-                  onChange: (text) => setPendingInput(session.id, text),
-                  onSubmit: (line) => void sendStdin(session.id, line),
-                  onEof: () => void closeStdin(session.id),
-                }
-              : undefined
-          }
-          aria-label={tx`${session.config.name} output`}
         />
+      ) : (
+        <>
+          {rt.tests && <TestStatusBar results={rt.tests} version={version} running={testsRunning} />}
+          {rt.console.dropped > 0 && !testModel && (
+            <div
+              className={styles.notice}
+            >{tx`${rt.console.dropped.toLocaleString()} earlier lines were discarded`}</div>
+          )}
+          {testModel && (
+            <div className={styles.notice}>
+              <button type="button" className={styles.noticeLink} onClick={() => setSelectedTest(null)}>
+                <T>Show all output</T>
+              </button>
+              {selectedTest && canUpdateSnapshots(session.id, [selectedTest]) && (
+                <button
+                  type="button"
+                  className={styles.noticeLink}
+                  onClick={() => void updateSnapshots(session.id, [selectedTest])}
+                >
+                  <T>Update Snapshot</T>
+                </button>
+              )}
+            </div>
+          )}
+          {rt.terminal && !testModel ? (
+            <TerminalConsole
+              output={rt.terminal}
+              cwd={cwd}
+              onData={(data) => writeTerminal(session.id, data)}
+              onResize={(cols, rows) => resizeTerminal(session.id, cols, rows)}
+              aria-label={tx`${session.config.name} terminal`}
+            />
+          ) : (
+            <ConsoleView
+              model={testModel ?? rt.console}
+              version={version}
+              softWrap={softWrap}
+              follow={testModel ? false : follow}
+              onFollowChange={setFollow}
+              findOpen={findOpen}
+              onFindOpenChange={setFindOpen}
+              cwd={cwd}
+              module={session.config.module}
+              container={container}
+              onClear={() => clearConsole(session.id)}
+              // A test run's Previous / Next Occurrence go through its failed tests.
+              occurrences={rt.tests ? undefined : showLifecycle ? "run" : SERVICES_WINDOW}
+              levels={levels}
+              input={
+                !testModel && acceptsInput(session)
+                  ? {
+                      pending: rt.input,
+                      onChange: (text) => setPendingInput(session.id, text),
+                      onSubmit: (line) => void sendStdin(session.id, line),
+                      onEof: () => void closeStdin(session.id),
+                    }
+                  : undefined
+              }
+              aria-label={tx`${session.config.name} output`}
+            />
+          )}
+        </>
       )}
     </div>
   );
@@ -320,7 +402,7 @@ function DefaultSessionPanel({ session, showLifecycle = true }: { session: RunSe
                 title="Update Application"
                 shortcut={shortcutLabel("run.updateApplication")}
                 disabled={session.status !== "running" || updating}
-                onClick={() => showApplicationUpdate(session.id)}
+                onClick={(e) => showApplicationUpdate(session.id, e.currentTarget)}
               />
             )}
             {canDumpThreads && (
@@ -331,6 +413,24 @@ function DefaultSessionPanel({ session, showLifecycle = true }: { session: RunSe
                 actionArg={session.id}
                 disabled={session.status !== "running"}
               />
+            )}
+            {hasDotnetDiagnostics && (
+              <>
+                <IconButton
+                  icon="counters"
+                  title="Show .NET Counters"
+                  action="run.dotnetCounters"
+                  actionArg={session.id}
+                  disabled={session.status !== "running"}
+                />
+                <IconButton
+                  icon="heap-snapshot"
+                  title="Capture .NET Heap Snapshot"
+                  action="run.dotnetHeapSnapshot"
+                  actionArg={session.id}
+                  disabled={session.status !== "running"}
+                />
+              </>
             )}
             {hasFlutterActions && (
               <>
@@ -363,6 +463,37 @@ function DefaultSessionPanel({ session, showLifecycle = true }: { session: RunSe
                 pressed={findOpen}
                 onClick={() => setFindOpen((v) => !v)}
               />
+              <IconButton
+                ref={levelFilterButton}
+                icon="filter"
+                title="Filter Levels"
+                pressed={levels.size < CONSOLE_LEVELS.length}
+                aria-haspopup="menu"
+                aria-expanded={levelFilterOpen}
+                onClick={() => setLevelFilterOpen((open) => !open)}
+              />
+              <Menu
+                open={levelFilterOpen}
+                anchor={levelFilterButton}
+                aria-label="Filter Levels"
+                placement="bottom-start"
+                items={CONSOLE_LEVELS.map((level) => ({
+                  label:
+                    level === "error"
+                      ? "Error"
+                      : level === "warn"
+                        ? "Warning"
+                        : level === "info"
+                          ? "Info"
+                          : level === "debug"
+                            ? "Debug"
+                            : "Trace",
+                  checked: levels.has(level),
+                  keepOpen: true,
+                  run: () => toggleLevel(level),
+                }))}
+                onClose={() => setLevelFilterOpen(false)}
+              />
               {!overflowConsoleToggles && (
                 <>
                   {stackTraceActions.map(({ label, icon, action }) => (
@@ -376,6 +507,22 @@ function DefaultSessionPanel({ session, showLifecycle = true }: { session: RunSe
             </>
           )}
           <IconButton icon="trash" title="Clear All" onClick={() => clearConsole(session.id)} />
+          <ContributedToolbar
+            slot="runConsole.toolbar"
+            whenContext={{
+              runConfigKind: session.config.kind,
+              runConfigId: session.config.id,
+              runActive: running,
+              runDebug: false,
+            }}
+            defaultArg={JSON.stringify({
+              id: session.runId !== null ? String(session.runId) : session.id,
+              configId: session.config.id,
+              kind: session.config.kind,
+              running,
+              debug: false,
+            })}
+          />
         </div>
         <div className={styles.toolbarGroup}>
           {showLifecycle ? (
@@ -432,11 +579,19 @@ function DefaultSessionPanel({ session, showLifecycle = true }: { session: RunSe
                 canUpdateSnapshots={(ids) => canUpdateSnapshots(session.id, ids)}
                 onUpdateSnapshots={(ids) => void updateSnapshots(session.id, ids)}
                 canRunTests={(ids) => canRunSelectedTests(session.id, ids)}
-                onRunTests={(ids, debug) => void runSelectedTests(session.id, ids, debug)}
+                executors={testExecutors}
+                onRunTests={(ids, debug, executor) =>
+                  void runSelectedTests(
+                    session.id,
+                    ids,
+                    debug,
+                    executor ? (config, base) => runWithExecutor(config, executor, base) : undefined,
+                  )
+                }
                 rerunAutomatically={
                   frameworkFor(session.config) === "js"
                     ? { on: !!session.watching && running, toggle: () => toggleRerunAutomatically(session.id) }
-                    : undefined
+                    : { on: !!session.autoRerun, toggle: () => toggleAutoRerun(session.id), delayed: true }
                 }
               />
             </SplitPanel>
@@ -627,10 +782,110 @@ export function RunView() {
           <SessionPanel key={id} session={current.session} />
         ) : current.trace.kind === "threads" ? (
           <ThreadDumpPanel key={id} tab={current.trace} />
+        ) : current.trace.kind === "dotnetCounters" ? (
+          <CountersPanel key={id} tab={current.trace} />
+        ) : current.trace.kind === "gcHeap" ? (
+          <GcHeapPanel key={id} tab={current.trace} />
         ) : (
           <StackTracePanel key={id} tab={current.trace} />
         )}
       </div>
     </div>
+  );
+}
+
+function PluginLogTailPane({
+  pluginId,
+  path,
+  title,
+  running,
+  softWrap,
+  follow,
+  onFollowChange,
+  findOpen,
+  onFindOpenChange,
+  cwd,
+  module,
+  container,
+}: {
+  pluginId: string;
+  path: string;
+  title: string;
+  running: boolean;
+  softWrap: boolean;
+  follow: boolean;
+  onFollowChange: (v: boolean) => void;
+  findOpen: boolean;
+  onFindOpenChange: (v: boolean) => void;
+  cwd: string;
+  module?: string | null;
+  container?: string | null;
+}) {
+  const shown = usePaneShown();
+  const model = useMemo(() => new ConsoleModel(), []);
+  const [version, setVersion] = useState(0);
+  const [exists, setExists] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const offsetRef = useRef(0);
+
+  useEffect(() => {
+    if (!shown) return;
+    let cancelled = false;
+    const poll = async () => {
+      if (!isTauri()) return;
+      try {
+        const chunk = await call(commands.pluginRunLogTail(pluginId, path, offsetRef.current, null));
+        if (cancelled) return;
+        setError(null);
+        setExists(chunk.exists);
+        offsetRef.current = Number(chunk.offset);
+        if (chunk.truncated) {
+          model.clear();
+        }
+        if (chunk.content) {
+          model.append({ kind: "stdout", text: chunk.content });
+        }
+        if (chunk.truncated || chunk.content) {
+          setVersion((v) => v + 1);
+        }
+      } catch (e) {
+        if (!cancelled) setError(e instanceof Error ? e.message : String(e));
+      }
+    };
+    void poll();
+    if (!running)
+      return () => {
+        cancelled = true;
+      };
+    const timer = setInterval(() => void poll(), 1200);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [pluginId, path, running, model, shown]);
+
+  return (
+    <>
+      {error && <div className={styles.notice}>{error}</div>}
+      {!error && !exists && <div className={styles.notice}>{tx("Waiting for output…")}</div>}
+      <ConsoleView
+        model={model}
+        version={version}
+        softWrap={softWrap}
+        follow={follow}
+        onFollowChange={onFollowChange}
+        findOpen={findOpen}
+        onFindOpenChange={onFindOpenChange}
+        cwd={cwd}
+        module={module}
+        container={container}
+        onClear={() => {
+          model.clear();
+          setVersion((v) => v + 1);
+        }}
+        occurrences="run"
+        aria-label={title}
+      />
+    </>
   );
 }

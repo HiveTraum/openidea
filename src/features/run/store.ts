@@ -3,8 +3,12 @@
  * (one Run tool window tab each). Output streams through a Channel into a
  * per-session `ConsoleModel`, batched per animation frame.
  */
+import { withGradleTestRun, withMavenRunnerToggles } from "@/platform/buildModel";
 import { withRunTarget } from "@/platform/runTargetSelection";
-import { notifyCwdError, withExpandedCwd } from "./cwdMacros";
+import { onFlutterDevice, sameRunInstance } from "@/workbench/flutterDevices";
+import { notifyMacroError, withExpandedRunMacros } from "./cwdMacros";
+import { chosenDevice, onDevice } from "./devices";
+import { ANDROID_KIND, androidRecovery, offerLogcat } from "./androidType";
 import { create } from "zustand";
 import { Channel } from "@tauri-apps/api/core";
 import {
@@ -13,12 +17,14 @@ import {
   isTauri,
   isCancelled,
   nextRequestId,
+  onIdeEvent,
   type RequestId,
   type OutputChunk,
   type RunConfig,
   type RunId,
   type RunImportSource,
   type TestCaseReport,
+  type UnityTestRun,
 } from "@/platform/ipc";
 import {
   findJavaModule,
@@ -29,12 +35,19 @@ import {
   remoteJavaAgentNote,
 } from "@/platform/javaLaunch";
 import { downloadJdkActions } from "@/platform/jdk";
-import { buildToolRecovery } from "@/platform/buildToolRecovery";
+import { buildToolRecovery, goSdkRecovery, goSettingsAction } from "@/platform/buildToolRecovery";
 import { useProject } from "@/platform/project";
 import { isRemoteWindow } from "@/platform/remote";
 import { executeAction } from "@/platform/actions";
 import { workflowSettings } from "@/platform/workflowSettings";
-import { maybeEditorService, notifications, toolWindowService, useDebugRunSessions } from "@/workbench/contributions";
+import {
+  maybeEditorService,
+  notifications,
+  stripTransientPluginParams,
+  toolWindowService,
+  useDebugRunSessions,
+} from "@/workbench/contributions";
+import { expireAspireDashboard, watchAspireDashboard } from "@/workbench/aspireDashboard";
 import { applyBuildPolicyToCommand } from "./buildCommand";
 import { ConsoleModel } from "./console";
 import { jvmFrameTarget } from "./links";
@@ -45,6 +58,7 @@ import {
   TestResults,
   withTestReporting,
   type TestEvent,
+  type TestNode,
   type TestOutputParser,
 } from "./testing";
 import { PluginTestOutput } from "./testing/plugin";
@@ -62,6 +76,7 @@ import { recordTestStates } from "./testing/states";
 import { packageScript, watchLaunch } from "./testing/watch";
 import { failedTestPaths, leafTestPaths, rerunFailedConfigs, testsConfigs } from "./testing/rerun";
 import { testsBySubproject } from "./testing/gradleSubprojects";
+import { followsVariant, withChosenVariant } from "./androidVariantRun";
 import {
   snapshotFailures,
   snapshotRunner,
@@ -70,7 +85,14 @@ import {
   targetNodes,
 } from "./testing/snapshots";
 import type { StateQuery } from "./testing/states";
-import { buildCMake, isCMakeBuild } from "./cmake";
+import {
+  buildCMake,
+  cmakeChooserConfigs,
+  cmakeCompanionBuilds,
+  isCMakeBuild,
+  isCMakeProjectConfig,
+  isCMakeTargetBuild,
+} from "./cmake";
 import { compoundChildren, uniqueName } from "./configs";
 import { remoteLabel, startWithRemedies } from "./remote";
 import { TerminalOutput } from "./terminalOutput";
@@ -89,8 +111,20 @@ import {
 import { gradleBootLaunch, gradleDelegation, gradleTestLaunch } from "./gradleRun";
 import { openUrl } from "./navigate";
 import { tx, txPart } from "@/platform/i18n";
-import { followLaunchBuild } from "@/features/build/store";
-import { UNITY_CONFIG_KIND } from "./unity";
+import { followLaunchBuild } from "@/workbench/contributions";
+import { UnityTestRunEvents } from "./testing/unity";
+import { unityConsoleLines } from "./unityConsole";
+import {
+  UNITY_CONFIG_KIND,
+  UNITY_CONSOLE_ID,
+  UNITY_CONSOLE_KIND,
+  UNITY_TEST_KIND,
+  unityConsoleConfig,
+  unityTestConfig,
+  unityTestConfigId,
+  unityTestFilter,
+  unityTestMode,
+} from "./unity";
 
 /** The permanent "Current File" pseudo-configuration of the chooser (runs the active file's context). */
 export const CURRENT_FILE = "current-file";
@@ -127,6 +161,8 @@ export interface RunSession {
   backgroundCheck?: boolean;
   /** Jest / Vitest watch mode: the process reruns the tests after each edit. */
   watching?: boolean;
+  /** "Rerun Automatically": the tests run again after saves (`autoRerun.ts`). */
+  autoRerun?: boolean;
 }
 
 interface SessionRuntime {
@@ -168,12 +204,20 @@ interface SessionRuntime {
    * process becomes SIGKILL, which writes no profile), so the first Stop's continuation checks it.
    */
   stopSent?: boolean;
+  /** The exit is known and being applied; a second report of it changes nothing. */
+  exiting?: boolean;
   /** User input typed into the console, not yet sent (IDEA: Enter sends the line). */
   input: string;
   /** Output of a run that emulates a terminal (instead of `console`). */
   terminal: TerminalOutput | null;
   /** Last size the terminal console reported (sent once the process has an id). */
   terminalSize: { cols: number; rows: number } | null;
+  /** An in-host Unity test run: snapshots from `unityTests` are folded into the session's results. */
+  unityTests?: { events: UnityTestRunEvents };
+  /** Stops an in-host live console session (the Unity Editor Console) when the user clicks Stop. */
+  stopHandler?: () => void;
+  /** Removes subscriptions when the runtime is replaced, closed or cleared. */
+  dispose?: () => void;
 }
 
 interface RunState {
@@ -189,6 +233,8 @@ interface RunState {
   recent: string[];
   /** The chooser's "All Configurations" group is expanded (kept per project). */
   allExpanded: boolean;
+  /** Chooser groups (kinds, plus "pinned" and "recent") listed collapsed (kept per project). */
+  collapsedGroups: string[];
   sessions: RunSession[];
   activeSession: string | null;
   /** Output version per session (re-render trigger for the console). */
@@ -217,6 +263,7 @@ export const useRun = create<RunState>(() => ({
   pinned: [],
   recent: [],
   allExpanded: false,
+  collapsedGroups: [],
   sessions: [],
   activeSession: null,
   versions: {},
@@ -229,6 +276,8 @@ export const useRun = create<RunState>(() => ({
 }));
 
 const runtimes = new Map<string, SessionRuntime>();
+/** The Unity test session whose `unityTests` snapshots the Editor's single run belongs to. */
+let activeUnityRun: { sessionId: string; events: UnityTestRunEvents } | null = null;
 let sessionSeq = 0;
 
 export function runtime(sessionId: string): SessionRuntime | undefined {
@@ -239,6 +288,9 @@ export function runtime(sessionId: string): SessionRuntime | undefined {
 // Configurations
 
 const SELECTED_KEY = "openidea.run.selected:";
+
+/** The configuration the IDE selected because none was chosen; null once one is. */
+let autoSelected: string | null = null;
 
 function readSelected(root: string): string | null {
   try {
@@ -257,8 +309,11 @@ function writeSelected(root: string, id: string | null) {
   }
 }
 
+let loadConfigsSeq = 0;
+
 export async function loadConfigs(): Promise<void> {
   if (useProject.getState().project?.trusted === false) return;
+  const seq = ++loadConfigsSeq;
   const root = useProject.getState().project?.root;
   if (!root) {
     useRun.setState({ configs: [], loaded: false, selectedId: null });
@@ -270,51 +325,94 @@ export async function loadConfigs(): Promise<void> {
   }
   try {
     const [saved] = await Promise.all([call(commands.runConfigs()), loadRunTemplates()]);
-    if (useProject.getState().project?.root !== root) return;
+    if (seq !== loadConfigsSeq || useProject.getState().project?.root !== root) return;
     // Temporary configs survive reloads (and restarts) until saved or evicted; a saved one wins.
     // They are kept without what settings derived: today's toolchains apply to them, as to the others.
     const kept = readTemporary(root).filter((t) => !saved.some((c) => c.id === t.id));
     const temps = kept.length ? await call(commands.runApplySettings(kept)).catch(() => kept) : kept;
-    if (useProject.getState().project?.root !== root) return;
+    if (seq !== loadConfigsSeq || useProject.getState().project?.root !== root) return;
     const configs = [...saved, ...temps];
-    if (useProject.getState().project?.unity && !configs.some((config) => config.kind === UNITY_CONFIG_KIND)) {
-      let id = "unity-editor";
-      while (configs.some((config) => config.id === id)) id += "-attach";
-      configs.push({
-        id,
-        name: "Unity Editor",
-        kind: UNITY_CONFIG_KIND,
-        command: "",
-        args: [],
-        cwd: null,
-        env: {},
-        detected: true,
-        isTest: false,
-        debugAdapter: null,
-      });
+    if (useProject.getState().project?.unity) {
+      if (!configs.some((config) => config.kind === UNITY_CONFIG_KIND)) {
+        let id = "unity-editor";
+        while (configs.some((config) => config.id === id)) id += "-attach";
+        configs.push({
+          id,
+          name: "Unity Editor",
+          kind: UNITY_CONFIG_KIND,
+          command: "",
+          args: [],
+          cwd: null,
+          env: {},
+          detected: true,
+          isTest: false,
+          debugAdapter: null,
+        });
+      }
+      if (!configs.some((config) => config.kind === UNITY_CONSOLE_KIND)) {
+        let id = UNITY_CONSOLE_ID;
+        while (configs.some((config) => config.id === id)) id += "-console";
+        configs.push({ ...unityConsoleConfig(), id });
+      }
+      for (const mode of ["editMode", "playMode"] as const) {
+        if (configs.some((config) => config.kind === UNITY_TEST_KIND && unityTestMode(config) === mode)) continue;
+        let id = unityTestConfigId(mode);
+        while (configs.some((config) => config.id === id)) id += "-unity";
+        configs.push({ ...unityTestConfig(mode), id });
+      }
     }
-    const stored = useRun.getState().selectedId ?? readSelected(root);
-    const selectedId =
-      stored === CURRENT_FILE || configs.some((c) => c.id === stored)
-        ? stored
-        : (configs.find((config) => config.kind === UNITY_CONFIG_KIND)?.id ??
-          defaultSelection(saved)?.id ??
-          CURRENT_FILE);
+    const cmake = configs.some(isCMakeProjectConfig);
+    const available = cmake ? cmakeChooserConfigs(configs) : configs;
+    const companions = cmakeCompanionBuilds(configs);
+    // A selection the IDE made itself moves to an Android app the first Gradle sync found.
+    const { selectedId: current, configs: before } = useRun.getState();
+    const appAppeared =
+      current === autoSelected &&
+      configs.some((c) => c.kind === ANDROID_KIND) &&
+      !before.some((c) => c.kind === ANDROID_KIND);
+    const savedSelection = (appAppeared ? null : current) ?? readSelected(root);
+    const stored = savedSelection === null ? null : (companions.get(savedSelection) ?? savedSelection);
+    const history = (key: string) => {
+      const ids = readIds(key, root);
+      return companions.size ? [...new Set(ids.map((id) => companions.get(id) ?? id))] : ids;
+    };
+    const defaults = cmake ? cmakeChooserConfigs(saved) : saved;
+    const keep = stored === CURRENT_FILE || available.some((c) => c.id === stored);
+    const selectedId = keep
+      ? stored
+      : (configs.find((config) => config.kind === UNITY_CONFIG_KIND)?.id ??
+        defaultSelection(defaults)?.id ??
+        CURRENT_FILE);
+    // Still the IDE's pick while it stays selected.
+    if (!keep) autoSelected = selectedId;
+    else if (stored !== autoSelected) autoSelected = null;
     useRun.setState({
       configs,
       temporary: temps.map((t) => t.id),
-      pinned: readIds(PINNED_KEY, root),
-      recent: readIds(RECENT_KEY, root),
-      allExpanded: readAllExpanded(root),
+      pinned: history(PINNED_KEY),
+      recent: history(RECENT_KEY),
+      allExpanded: readAllExpanded(root, cmake),
+      collapsedGroups: readIds(COLLAPSED_GROUPS_KEY, root),
       loaded: true,
       loadError: null,
       selectedId,
     });
-    if (isRemoteWindow()) void reattachRemoteRuns(root, configs);
+    if (isRemoteWindow() && !reattached) {
+      reattached = true;
+      void reattachRemoteRuns(root, configs);
+    }
   } catch (e) {
+    if (seq !== loadConfigsSeq) return;
     useRun.setState({ loaded: true, loadError: e instanceof Error ? e.message : String(e) });
   }
 }
+
+/**
+ * Whether the runs that were there when this project opened have been picked up. Only then: a run
+ * this window is starting is on the backend's list before its tab knows its id, and a later reload
+ * of the configurations would show it in a second tab.
+ */
+let reattached = false;
 
 /** Reattaches running `ProcessManager` sessions (including `docker compose up`, `docker run` and apps) on a persistent remote daemon. */
 async function reattachRemoteRuns(root: string, knownConfigs: readonly RunConfig[]): Promise<void> {
@@ -322,12 +420,15 @@ async function reattachRemoteRuns(root: string, knownConfigs: readonly RunConfig
   try {
     live = await commands.runList();
   } catch {
+    if (useProject.getState().project?.root === root) reattached = false;
     return;
   }
   if (useProject.getState().project?.root !== root) return;
   for (const info of live) {
     if (!info.running) continue;
-    if (useRun.getState().sessions.some((s) => s.runId === info.id)) continue;
+    const { sessions } = useRun.getState();
+    if (sessions.some((s) => s.runId === info.id || (s.status === "starting" && s.config.id === info.configId)))
+      continue;
     const sessionId = `run${++sessionSeq}`;
     const channel = new Channel<OutputChunk>();
     let generation = 0;
@@ -343,7 +444,7 @@ async function reattachRemoteRuns(root: string, knownConfigs: readonly RunConfig
       const config = knownConfigs.find((c) => c.id === attached.config.id) ?? attached.config;
       const rt = newRuntime(config);
       generation = rt.generation;
-      if (attached.info.pty) rt.terminal = new TerminalOutput();
+      if (attached.info.pty) rt.terminal = createTerminalOutput(rt);
       rt.lineListeners.push((line) => noteStartedServer(sessionId, generation, line));
       runtimes.set(sessionId, rt);
       const session: RunSession = {
@@ -364,6 +465,12 @@ async function reattachRemoteRuns(root: string, knownConfigs: readonly RunConfig
       }));
       for (const chunk of attached.buffered) enqueue(sessionId, chunk);
       flush(sessionId);
+      // It may have exited between the two answers, before there was a session to finish.
+      const exited = pendingExits.get(info.id);
+      if (exited !== undefined) {
+        pendingExits.delete(info.id);
+        finishSession(sessionId, exited);
+      }
     } catch {
       /* run exited before attach */
     }
@@ -377,8 +484,10 @@ async function reattachRemoteRuns(root: string, knownConfigs: readonly RunConfig
 export function defaultSelection(configs: readonly RunConfig[]): RunConfig | undefined {
   const score = (c: RunConfig) => {
     if (c.isTest) return 1;
+    if (isCMakeTargetBuild(c)) return 0;
+    if (c.kind === "cmake-application" && isCMakeProjectConfig(c)) return 3;
     // A root Xcode scheme has no cwd; one in a subfolder runs there.
-    if (c.kind === "spring-boot" || (c.kind === "xcode" && !c.cwd)) return 4;
+    if (c.kind === "spring-boot" || c.kind === ANDROID_KIND || (c.kind === "xcode" && !c.cwd)) return 4;
     const s = `${c.id} ${c.name}`.toLowerCase();
     if (/bootrun|spring-boot:run|:run\b|run:|\bdev\b|\bstart\b|\bserve\b|runserver/.test(s)) return 3;
     if (/build|package|lint|check|format|clean/.test(s)) return 0;
@@ -396,13 +505,15 @@ export function selectConfig(id: string | null) {
 const PINNED_KEY = "openidea.run.pinned:";
 const RECENT_KEY = "openidea.run.recent:";
 const ALL_EXPANDED_KEY = "openidea.run.allExpanded:";
+const COLLAPSED_GROUPS_KEY = "openidea.run.collapsedGroups:";
 export const MAX_RECENT = 5;
 
-function readAllExpanded(root: string): boolean {
+function readAllExpanded(root: string, defaultExpanded: boolean): boolean {
   try {
-    return localStorage.getItem(ALL_EXPANDED_KEY + root) === "1";
+    const value = localStorage.getItem(ALL_EXPANDED_KEY + root);
+    return value === null ? defaultExpanded : value === "1";
   } catch {
-    return false;
+    return defaultExpanded;
   }
 }
 
@@ -413,11 +524,22 @@ export function toggleAllConfigurations() {
   const root = useProject.getState().project?.root;
   if (!root) return;
   try {
-    if (allExpanded) localStorage.setItem(ALL_EXPANDED_KEY + root, "1");
-    else localStorage.removeItem(ALL_EXPANDED_KEY + root);
+    const key = ALL_EXPANDED_KEY + root;
+    if (!allExpanded && !useRun.getState().configs.some(isCMakeProjectConfig)) localStorage.removeItem(key);
+    else localStorage.setItem(key, allExpanded ? "1" : "0");
   } catch {
     /* storage unavailable */
   }
+}
+
+/** Folds or unfolds one of the chooser's labelled groups ("npm", "Pinned", …). Kept per project. */
+export function toggleGroupCollapsed(group: string) {
+  const { collapsedGroups } = useRun.getState();
+  const next = collapsedGroups.includes(group)
+    ? collapsedGroups.filter((g) => g !== group)
+    : [...collapsedGroups, group];
+  useRun.setState({ collapsedGroups: next });
+  writeIds(COLLAPSED_GROUPS_KEY, next);
 }
 
 function readIds(key: string, root: string): string[] {
@@ -534,40 +656,85 @@ export function persistTemporary() {
     .catch(() => {});
 }
 
-/** IDEA's `isConfigurationFromContext` for an Application: the same main class of the same module. */
+/**
+ * IDEA's `isConfigurationFromContext` for an Application: the same main class of the same module.
+ * Test runs share the runner's main class, so for them the tests it selects (its arguments) must
+ * match too, as IDEA's JUnit configurations compare the class and method.
+ */
 function sameApplication(a: RunConfig, b: RunConfig): boolean {
   if (!isJvmApplication(a) || !isJvmApplication(b)) return false;
-  const main = parseJavaArgs(a.args).mainClass;
-  return main !== null && main === parseJavaArgs(b.args).mainClass && (a.module ?? a.cwd) === (b.module ?? b.cwd);
+  const [x, y] = [parseJavaArgs(a.args), parseJavaArgs(b.args)];
+  if (x.mainClass === null || x.mainClass !== y.mainClass || (a.module ?? a.cwd) !== (b.module ?? b.cwd)) return false;
+  if (!a.isTest && !b.isTest) return true;
+  return (
+    a.isTest === b.isTest &&
+    x.programArgs.length === y.programArgs.length &&
+    x.programArgs.every((arg, i) => arg === y.programArgs[i])
+  );
+}
+
+/** Split Maven's attached and separate profile options from the other arguments. */
+function splitMavenProfiles(args: readonly string[]): { other: string[]; profiles: string[] } {
+  const other: string[] = [];
+  const profiles: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--") {
+      other.push(...args.slice(i));
+      break;
+    }
+    if (arg === "-P" || arg === "--activate-profiles") {
+      profiles.push(arg);
+      if (i + 1 < args.length && args[i + 1] !== "--") profiles.push(args[++i]!);
+    } else if (arg.startsWith("-P") || arg.startsWith("--activate-profiles=")) {
+      profiles.push(arg);
+    } else {
+      other.push(arg);
+    }
+  }
+  return { other, profiles };
+}
+
+function withGoalProfiles(saved: RunConfig, goal: RunConfig): RunConfig {
+  const { other: args, profiles: previous } = splitMavenProfiles(saved.args);
+  const { profiles } = splitMavenProfiles(goal.args);
+  if (!previous.length && !profiles.length) return saved;
+  const end = args.indexOf("--");
+  args.splice(end < 0 ? args.length : end, 0, ...profiles);
+  return { ...saved, args };
 }
 
 /**
- * IDEA's `isConfigurationFromContext` for a Maven / Gradle goal: the same command line run by the
- * same build tool in the same build directory, whatever the configuration is named (#4436). The
- * existing configuration is run as is, so reuse must not drop option flags.
+ * IDEA's `isConfigurationFromContext` for a Maven / Gradle goal: same tool, directory and
+ * arguments. Maven tool-window goals supply their own profiles, so those don't affect reuse.
  */
-function sameBuildGoal(a: RunConfig, b: RunConfig): boolean {
+function sameBuildGoal(a: RunConfig, b: RunConfig, mavenGoal: boolean): boolean {
   if ((a.kind !== "maven" && a.kind !== "gradle") || a.kind !== b.kind) return false;
   if (a.command !== b.command || (a.cwd ?? "") !== (b.cwd ?? "")) return false;
-  return a.args.length > 0 && a.args.length === b.args.length && a.args.every((arg, i) => arg === b.args[i]);
+  const aArgs = mavenGoal ? splitMavenProfiles(a.args).other : a.args;
+  const bArgs = mavenGoal ? splitMavenProfiles(b.args).other : b.args;
+  return aArgs.length > 0 && aArgs.length === bArgs.length && aArgs.every((arg, i) => arg === bArgs[i]);
 }
 
 /**
  * Selects the configuration for a gutter / context run: a saved or detected
  * configuration with the same id is reused, otherwise `config` becomes a
- * temporary one (the oldest idle temporary is dropped beyond five).
+ * temporary one (the oldest idle temporary is dropped beyond five). A `select`
+ * of false (a Maven / Gradle tool-window goal run, like IDEA) adopts the temporary
+ * configuration without changing which configuration is selected.
  */
-export function adoptTemporary(config: RunConfig): RunConfig {
+export function adoptTemporary(config: RunConfig, select = true, mavenGoal = false): RunConfig {
+  mavenGoal = mavenGoal && config.kind === "maven";
   const state = useRun.getState();
   // IDEA's `findExistingConfiguration`: a configuration the user keeps for this context wins.
   const existing =
     state.configs.find((c) => c.id === config.id) ??
     state.configs.find(
-      (c) => !state.temporary.includes(c.id) && (sameApplication(c, config) || sameBuildGoal(c, config)),
+      (c) => !state.temporary.includes(c.id) && (sameApplication(c, config) || sameBuildGoal(c, config, mavenGoal)),
     );
   if (existing && !state.temporary.includes(config.id)) {
-    selectConfig(existing.id);
-    return existing;
+    if (select) selectConfig(existing.id);
+    return mavenGoal && existing.kind === "maven" ? withGoalProfiles(existing, config) : existing;
   }
   // Two configurations with one name can't be saved (IDEA's `suggestUniqueName`): goals that differ
   // only in options (`clean install` / `clean install -U`) are named alike.
@@ -587,7 +754,7 @@ export function adoptTemporary(config: RunConfig): RunConfig {
   ];
   useRun.setState({ configs, temporary });
   persistTemporary();
-  selectConfig(config.id);
+  if (select) selectConfig(config.id);
   return config;
 }
 
@@ -602,10 +769,11 @@ export function dropStaleContextConfigs(removed: readonly string[]) {
   const root = useProject.getState().project?.root;
   if (!root || !removed.length || !temporary.length) return;
   // Temporary ids carry the project-relative path (the full path outside the root).
-  const gone = new Set(removed.map((p) => (p.startsWith(`${root}/`) ? p.slice(root.length + 1) : p)));
+  const gone = removed.map((p) => (p.startsWith(`${root}/`) ? p.slice(root.length + 1) : p));
   const stale = (id: string) => {
-    const m = /^context:(?:file|build):(.+?)(?:#.+)?$/.exec(id);
-    return !!m && gone.has(m[1]!);
+    const path = /^context:(?:file|build):(.+?)(?:#.+)?$/.exec(id)?.[1];
+    // A removed folder takes the configurations of the files under it.
+    return !!path && gone.some((g) => path === g || path.startsWith(`${g}/`));
   };
   const dropped = temporary.filter(stale);
   if (!dropped.length) return;
@@ -683,7 +851,7 @@ export async function saveUserConfigs(user: RunConfig[], removedDetectedIds: str
   );
   await call(
     commands.runSaveConfigs(
-      user.map((c) => ({ ...c, detected: false })),
+      user.map((c) => ({ ...stripTransientPluginParams(c), detected: false })),
       removedDetectedIds,
     ),
   );
@@ -810,6 +978,13 @@ export function applyConsoleSettings() {
     rt.console.setMaxChars(limit);
     bump(id);
   }
+}
+
+function createTerminalOutput(rt: SessionRuntime): TerminalOutput {
+  return new TerminalOutput((text, kind) => {
+    if (kind !== "system") for (const l of rt.lineListeners) l(text);
+    else for (const l of rt.systemListeners) l(text);
+  });
 }
 
 function newRuntime(config: RunConfig): SessionRuntime {
@@ -943,6 +1118,9 @@ function reusableTab(sessions: readonly RunSession[], active: string | null, con
 /** Tabs a starting run is about to take: runs started together (compounds, reruns of several packages) must not take the same one. */
 const claimedTabs = new Set<string>();
 
+/** A run is on its way to the tab: its before launch tasks may still be running. */
+export const isTabLaunching = (id: string) => claimedTabs.has(id);
+
 /** Pins or unpins a session's tab. */
 export function pinSession(id: string, pinned: boolean) {
   patchSession(id, { pinned });
@@ -958,6 +1136,12 @@ interface StartRunOptions {
   onSystemLine?: (text: string) => void;
   /** The process exited. */
   onExit?: (exitCode: number | null, stopped: boolean) => void;
+  /**
+   * A run nobody asked for just now ("Rerun Automatically"): it keeps the active tab, saves no
+   * file, and launches nothing when it would have to stop an instance or this returns false
+   * after the before launch tasks.
+   */
+  unattended?: () => boolean;
   /** Before launch tasks already ran (or must not run). */
   prepared?: boolean;
   /** Type-level `prepareLaunch` already ran before fallback to `startRun`. */
@@ -967,6 +1151,165 @@ interface StartRunOptions {
   /** Runs before the stop signal when the user stops this run (run executors). */
   beforeStop?: (runId: RunId) => Promise<void>;
   check?: { signal: AbortSignal; own: (sessionId: string) => void };
+  /** The debugger of this run has started already and waits for the program: not another instance of it. */
+  debuggerWaiting?: boolean;
+  /** Gets the chosen device ready for `launch` too, which otherwise names its device itself. */
+  prepareDevice?: boolean;
+  /** A helper run (before launch build): not on the device chosen in the title bar. */
+  noDevice?: boolean;
+}
+
+/** Finishes an in-host Unity test session, recording its results for the test tree and gutter. */
+function finishUnityTestSession(
+  sessionId: string,
+  rt: SessionRuntime,
+  generation: number,
+  outcome: {
+    status: "finished" | "failed";
+    exitCode: number | null;
+    stopped?: boolean;
+    message?: string;
+  },
+) {
+  if (runtimes.get(sessionId) !== rt || rt.generation !== generation) return;
+  const current = getSession(sessionId);
+  if (!current) return;
+  const tests = rt.tests;
+  if (tests) {
+    if (outcome.stopped || outcome.status === "failed") tests.apply([{ type: "end" }]);
+    tests.finish(outcome.stopped ? 1 : outcome.status === "finished" ? (outcome.exitCode ?? 0) : 1);
+    recordTestStates(tests);
+  }
+  if (outcome.message) {
+    const kind = outcome.status === "failed" ? "stderr" : "system";
+    enqueue(sessionId, {
+      kind,
+      text: outcome.message.endsWith("\n") ? outcome.message : `${outcome.message}\n`,
+    });
+    flush(sessionId);
+  }
+  if (outcome.stopped) {
+    patchSession(sessionId, { status: "finished", stopped: true, exitCode: outcome.exitCode, endedAt: Date.now() });
+  } else if (outcome.status === "failed") {
+    patchSession(sessionId, { status: "failed", exitCode: outcome.exitCode, endedAt: Date.now() });
+  } else {
+    patchSession(sessionId, { status: "finished", exitCode: outcome.exitCode, endedAt: Date.now() });
+  }
+  bump(sessionId);
+  if (!current.backgroundCheck && !outcome.stopped && outcome.status === "finished" && outcome.exitCode)
+    notifyExit(sessionId, outcome.exitCode);
+  try {
+    rt.onExit?.(outcome.exitCode, !!outcome.stopped);
+  } catch (e) {
+    console.error("run exit listener failed", e);
+  }
+}
+
+/** Runs a live in-host console session following the Unity Editor's Console output. */
+function runUnityConsoleSession(sessionId: string, rt: SessionRuntime, generation: number) {
+  let stopped = false;
+  const off = onIdeEvent("unityConsole", (event) => {
+    if (stopped || runtimes.get(sessionId) !== rt || rt.generation !== generation) return;
+    let added = false;
+    for (const entry of event.entries) {
+      for (const line of unityConsoleLines(entry)) {
+        rt.console.append({ kind: line.kind, text: line.text }, line.level);
+        added = true;
+      }
+    }
+    if (!added) return;
+    rt.console.flush();
+    bump(sessionId);
+  });
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    off();
+    if (rt.dispose === stop) delete rt.dispose;
+    if (rt.stopHandler === stop) delete rt.stopHandler;
+  };
+  rt.dispose = stop;
+  rt.stopHandler = () => {
+    stop();
+    patchSession(sessionId, { status: "finished", stopped: true, endedAt: Date.now() });
+    bump(sessionId);
+  };
+  patchSession(sessionId, { status: "running" });
+  bump(sessionId);
+}
+
+/** Runs a Unity EditMode / PlayMode test configuration through the Editor pipeline. */
+async function runUnityTestsSession(sessionId: string, generation: number, config: RunConfig, rt: SessionRuntime) {
+  const mode = unityTestMode(config);
+  const filter = unityTestFilter(config);
+  const root = useProject.getState().project?.root ?? null;
+  const events = new UnityTestRunEvents(root);
+  rt.unityTests = { events };
+  activeUnityRun ??= { sessionId, events };
+  const request = { id: nextRequestId(), controller: new AbortController() };
+  rt.resolveRequest = request;
+  const apply = (run: UnityTestRun) => {
+    if (activeUnityRun?.events !== events) return;
+    if (runtimes.get(sessionId) !== rt || rt.generation !== generation) return;
+    const testEvents = events.apply(run);
+    if (!rt.tests || !testEvents.length) return;
+    rt.tests.apply(testEvents);
+    bump(sessionId);
+  };
+  const off = onIdeEvent("unityTests", (event) => apply(event.run));
+  patchSession(sessionId, { status: "running" });
+  const header = mode === "editMode" ? tx("Running EditMode tests…") : tx("Running PlayMode tests…");
+  enqueue(sessionId, { kind: "system", text: `${header}\n` });
+  flush(sessionId);
+  try {
+    const run = await call(commands.unityRunTests(mode, filter, request.id));
+    if (runtimes.get(sessionId) !== rt || rt.generation !== generation) return;
+    apply(run);
+    const current = getSession(sessionId);
+    const stopped = request.controller.signal.aborted || !!current?.stopped || run.status === "cancelled";
+    if (stopped) {
+      finishUnityTestSession(sessionId, rt, generation, {
+        status: "finished",
+        exitCode: null,
+        stopped: true,
+        message: tx("Unity tests were cancelled"),
+      });
+    } else if (run.status === "failed") {
+      finishUnityTestSession(sessionId, rt, generation, {
+        status: "failed",
+        exitCode: null,
+        message: run.message ?? tx("Unity tests failed to run"),
+      });
+    } else {
+      finishUnityTestSession(sessionId, rt, generation, {
+        status: "finished",
+        exitCode: run.summary.failed > 0 ? 1 : 0,
+      });
+    }
+  } catch (error) {
+    if (runtimes.get(sessionId) !== rt || rt.generation !== generation) return;
+    const current = getSession(sessionId);
+    if (request.controller.signal.aborted || current?.stopped || isCancelled(error)) {
+      finishUnityTestSession(sessionId, rt, generation, {
+        status: "finished",
+        exitCode: null,
+        stopped: true,
+        message: tx("Unity tests were cancelled"),
+      });
+    } else {
+      const message = error instanceof Error ? error.message : String(error);
+      finishUnityTestSession(sessionId, rt, generation, {
+        status: "failed",
+        exitCode: null,
+        message: tx`Error running '${config.name}': ${message}\n`,
+      });
+    }
+  } finally {
+    off();
+    if (activeUnityRun?.events === events) activeUnityRun = null;
+    if (rt.resolveRequest === request) delete rt.resolveRequest;
+    if (rt.unityTests?.events === events) delete rt.unityTests;
+  }
 }
 
 /** Starts `config`, reusing the tab of a finished (or the given) session (see `reusableTab`). */
@@ -982,6 +1325,8 @@ export async function startRun(
     return await startRunIn(config, reuse, baseConfig, options);
   } finally {
     claimedTabs.delete(reuse);
+    // A launch that gave up changes nothing else: tells those waiting for the tab.
+    useRun.setState({});
   }
 }
 
@@ -993,16 +1338,22 @@ async function startRunIn(
 ): Promise<RunSession | null> {
   const check = options.check;
   check?.signal.throwIfAborted();
-  config = withRunTarget(config);
+  config = onFlutterDevice(withGradleTestRun(withMavenRunnerToggles(withRunTarget(config))));
+  if (!options.launch && followsVariant(config)) config = await withChosenVariant(config);
   try {
-    config = await withExpandedCwd(config);
+    config = await withExpandedRunMacros(config);
   } catch (e) {
-    if (!check) notifyCwdError(config, e);
+    if (!check) notifyMacroError(config, e);
     return null;
   }
   check?.signal.throwIfAborted();
   if (!options.launch && isCMakeBuild(config)) {
-    await buildCMake(config.id, options.show !== false);
+    const root = useProject.getState().project?.root;
+    const error = await buildCMake(config.id, options.show !== false, config.name);
+    if (!error && isCMakeTargetBuild(config) && useProject.getState().project?.root === root) {
+      const { configs } = useRun.getState();
+      markRecent(cmakeCompanionBuilds(configs).get(config.id) ?? config.id);
+    }
     return null;
   }
   if (config.kind === "compound") {
@@ -1028,6 +1379,7 @@ async function startRunIn(
   )
     return null;
   check?.signal.throwIfAborted();
+  if (options.unattended && !options.unattended()) return null;
   const state = useRun.getState();
   const busy = (s: RunSession) => isLive(s);
   let session = reuse ? state.sessions.find((s) => s.id === reuse) : undefined;
@@ -1035,10 +1387,10 @@ async function startRunIn(
   // runs asks before stopping its running instances; rerunning a tab restarts it without asking.
   const others = config.allowParallel
     ? []
-    : state.sessions.filter((s) => s.config.id === config.id && busy(s) && s.id !== session?.id);
-  const debugging = config.allowParallel ? [] : liveDebugSessions(config.id);
+    : state.sessions.filter((s) => sameRunInstance(s.config, config) && busy(s) && s.id !== session?.id);
+  const debugging = config.allowParallel || options.debuggerWaiting ? [] : liveDebugSessions(config.id, config);
   if (others.length || debugging.length) {
-    if (check) return null;
+    if (check || options.unattended) return null;
     const instances = others.length + debugging.length + (session && busy(session) ? 1 : 0);
     if (workflowSettings().run.confirmRerun && !(await confirmRerun(config.name, instances))) return null;
     await Promise.all([...others.map((s) => stopSession(s.id)), ...debugging.map((d) => d.stop())]);
@@ -1058,7 +1410,8 @@ async function startRunIn(
 
   if (picked) claimedTabs.add(picked.id);
   try {
-    await maybeEditorService()?.saveAll();
+    // Unattended runs test what was saved: no format on save or Save As under the user's hands.
+    if (!options.unattended) await maybeEditorService()?.saveAll();
   } catch {
     /* saving is best effort */
   } finally {
@@ -1069,8 +1422,8 @@ async function startRunIn(
   if (
     check &&
     !config.allowParallel &&
-    (useRun.getState().sessions.some((s) => s.config.id === config.id && isLive(s)) ||
-      liveDebugSessions(config.id).length)
+    (useRun.getState().sessions.some((s) => sameRunInstance(s.config, config) && isLive(s)) ||
+      liveDebugSessions(config.id, config).length)
   )
     return null;
   const startedAt = Date.now();
@@ -1078,7 +1431,10 @@ async function startRunIn(
     const prev = runtimes.get(session.id);
     const rt = newRuntime(config);
     rt.generation = (prev?.generation ?? 0) + 1;
-    if (prev) cancelFlush(prev);
+    if (prev) {
+      cancelFlush(prev);
+      prev.dispose?.();
+    }
     runtimes.set(session.id, rt);
     session = {
       ...session,
@@ -1095,11 +1451,13 @@ async function startRunIn(
       httpPath: undefined,
       backgroundCheck: undefined,
       watching: undefined,
+      // The toggle belongs to the tab's configuration, not to whatever reuses the tab.
+      autoRerun: (session.baseConfig ?? session.config).id === (baseConfig ?? config).id && session.autoRerun,
     };
     const updated = session;
     useRun.setState((s) => ({
       sessions: s.sessions.map((x) => (x.id === updated.id ? updated : x)),
-      activeSession: updated.id,
+      activeSession: options.unattended ? s.activeSession : updated.id,
     }));
   } else {
     session = {
@@ -1164,6 +1522,15 @@ async function startRunIn(
     return getSession(sessionId) ?? null;
   }
 
+  if (config.kind === UNITY_TEST_KIND && !options.launch) {
+    void runUnityTestsSession(sessionId, generation, config, rt);
+    return getSession(sessionId) ?? null;
+  }
+  if (config.kind === UNITY_CONSOLE_KIND && !options.launch) {
+    runUnityConsoleSession(sessionId, rt, generation);
+    return getSession(sessionId) ?? null;
+  }
+
   rt.onDecodedStderr = !check && config.showOnStderr ? () => revealSession(sessionId) : undefined;
   const channel = new Channel<OutputChunk>();
   channel.onmessage = (chunk) => {
@@ -1216,6 +1583,7 @@ async function startRunIn(
         (frameworkFor(launch) === "cypress" ? typeFor("cypress")?.prepareLaunch : undefined));
     if (prepare) {
       launch = await prepare(launch, {
+        mode: "run",
         report: (text, kind = "system") => {
           enqueue(sessionId, { kind, text });
           flush(sessionId);
@@ -1224,12 +1592,38 @@ async function startRunIn(
       if (!check && launch.kind === "tomcat") useRun.setState({ activeSession: sessionId });
       if (runtimes.get(sessionId)?.generation !== generation) return getSession(sessionId) ?? null;
     }
+    // On the device chosen in the title bar: after `prepareLaunch`, which rebuilds the arguments.
+    const ownDevice = options.noDevice || (options.launch && !options.prepareDevice);
+    const device = ownDevice ? undefined : chosenDevice(launch);
+    if (device) {
+      enqueue(sessionId, { kind: "system", text: tx`Preparing ${device.device.name}…\n` });
+      flush(sessionId);
+      // Stop while an emulator boots gives up the wait (`stopSession` aborts a starting run's request).
+      const request = { id: nextRequestId(), controller: new AbortController() };
+      rt.resolveRequest = request;
+      const replaced = () => request.controller.signal.aborted || runtimes.get(sessionId)?.generation !== generation;
+      try {
+        launch = await onDevice(launch, "run", request.controller.signal);
+      } catch (e) {
+        // A stopped or rerun session's wait: its error belongs to no session that is still running.
+        if (replaced()) return getSession(sessionId) ?? null;
+        throw e;
+      } finally {
+        if (rt.resolveRequest === request) delete rt.resolveRequest;
+      }
+      if (replaced()) return getSession(sessionId) ?? null;
+    }
+    // Raw output, so the dashboard is found in terminal runs (dotnet watch) too.
+    if (launch.params?.aspireHost) {
+      const watch = watchAspireDashboard(`aspire:${sessionId}`, config.name);
+      rt.outputListeners.add((_, text) => watch(text));
+    }
     const machine = isFlutterMachineRun(launch);
     if (machine) rt.stdout = flutterMachineOutput(sessionId, config);
     // Debug launches read the agent's output lines, `flutter run --machine` speaks JSON: never through a terminal.
     if ((options.launch || launch.isTest || machine) && launch.emulateTerminal)
       launch = { ...launch, emulateTerminal: false };
-    if (launch.emulateTerminal) rt.terminal = new TerminalOutput();
+    if (launch.emulateTerminal) rt.terminal = createTerminalOutput(rt);
     patchSession(sessionId, { terminal: !!launch.emulateTerminal });
     let started =
       launch.params?.framework === "plugin"
@@ -1281,6 +1675,7 @@ async function startRunIn(
     const exited = pendingExits.get(info.id);
     // "Redirect input from": stdin is the file, the console takes no input.
     patchSession(sessionId, { runId: info.id, status: "running", stdinClosed: !!launch.stdinFile });
+    offerLogcat(started);
     if (exited !== undefined) {
       pendingExits.delete(info.id);
       finishSession(sessionId, exited);
@@ -1291,7 +1686,8 @@ async function startRunIn(
       if (check && runtimes.get(sessionId) === rt) patchSession(sessionId, { status: "failed", endedAt: Date.now() });
       return getSession(sessionId) ?? null;
     }
-    const message = e instanceof Error ? e.message : String(e);
+    const recovery = goSdkRecovery(e);
+    const message = recovery?.body ?? (e instanceof Error ? e.message : String(e));
     enqueue(sessionId, { kind: "stderr", text: tx`Error running '${config.name}': ${message}\n` });
     flush(sessionId);
     patchSession(sessionId, { status: "failed", endedAt: Date.now() });
@@ -1300,7 +1696,7 @@ async function startRunIn(
         group: "run",
         level: "error",
         title: `Error running '${remoteLabel(config)}'`,
-        ...buildToolRecovery(message),
+        ...(recovery ?? (config.kind === ANDROID_KIND ? androidRecovery(message, config) : buildToolRecovery(message))),
       });
   }
   return getSession(sessionId) ?? null;
@@ -1382,67 +1778,84 @@ async function resolveJvmApplication(sessionId: string, config: RunConfig): Prom
 /** Exit codes that arrived before `runStart` resolved (keyed by run id). */
 const pendingExits = new Map<RunId, number | null>();
 
+/** Shows the rest of an exited process's output and completes its test results. */
+async function settleOutput(session: RunSession, rt: SessionRuntime, code: number | null): Promise<void> {
+  const sessionId = session.id;
+  flush(sessionId);
+  if (rt.stdout) for (const shown of rt.stdout.end()) rt.console.append(shown);
+  rt.console.flush();
+  rt.terminal?.flush();
+  await rt.pluginTests?.end();
+  if (runtimes.get(sessionId) !== rt) return;
+  if (rt.tests && (rt.parser || rt.pluginTests)) {
+    rt.tests.apply(rt.parser?.end?.() ?? []);
+    if (rt.dotnetReports) {
+      try {
+        const events = await rt.dotnetReports.read((path) => call(commands.fsReadText(path)));
+        if (runtimes.get(sessionId) !== rt) return;
+        rt.tests.apply(events);
+      } catch (e) {
+        rt.console.append({ kind: "system", text: tx`Could not read .NET test results: ${String(e)}\n` });
+      }
+    }
+    if (rt.xcodeReports?.bundle) {
+      try {
+        const events = xcresultEvents(await call(commands.runXcodeTestResults(rt.xcodeReports.bundle)));
+        if (runtimes.get(sessionId) !== rt) return;
+        rt.tests.apply(events);
+      } catch (e) {
+        rt.console.append({ kind: "system", text: tx`Could not read Xcode test results: ${String(e)}\n` });
+      }
+    }
+    // Surefire / Gradle print only failures and class totals: per-test results come from the XML reports.
+    if (frameworkFor(session.config) === "jvm") {
+      const reports = await jvmReports(session);
+      applyTestReports(rt.tests, reports);
+      moveToReportedClasses(
+        rt.tests,
+        reports.map((r) => r.className),
+      );
+    }
+    if (runtimes.get(sessionId) !== rt) return;
+    rt.tests.finish(code);
+    recordTestStates(rt.tests);
+    // The build's test task succeeded without running a test: say why instead of ending silently.
+    const ran = rt.tests.counts();
+    if (code === 0 && frameworkFor(session.config) === "jvm" && !(ran.passed + ran.failed + ran.skipped)) {
+      const why = tx(
+        "No tests ran. The build may skip them (skipTests, maven.test.skip, a disabled test task) or lack their engine: JUnit 4 tests on the JUnit Platform need junit-vintage-engine.",
+      );
+      rt.console.append({ kind: "system", text: `\n${why}\n` });
+      rt.console.flush();
+      rt.terminal?.flush();
+    }
+  }
+}
+
 function finishSession(sessionId: string, code: number | null) {
+  expireAspireDashboard(`aspire:${sessionId}`);
   const rt = runtimes.get(sessionId);
   const session = getSession(sessionId);
   if (!session) return;
+  if (rt?.exiting) return;
   if (!rt) {
     // Nothing to flush: the run's output runtime is gone already. The exit is still the
     // authority on the process being over, so the tab must not stay "stopping" for ever.
     patchSession(sessionId, { status: "finished", exitCode: code, endedAt: Date.now() });
     return;
   }
+  rt.exiting = true;
   // Output still on the channel lands before the exit is applied.
   setTimeout(() => {
     void (async () => {
       if (runtimes.get(sessionId) !== rt) return;
-      flush(sessionId);
-      if (rt.stdout) for (const shown of rt.stdout.end()) rt.console.append(shown);
-      rt.console.flush();
-      await rt.pluginTests?.end();
-      if (runtimes.get(sessionId) !== rt) return;
-      if (rt.tests && (rt.parser || rt.pluginTests)) {
-        rt.tests.apply(rt.parser?.end?.() ?? []);
-        if (rt.dotnetReports) {
-          try {
-            const events = await rt.dotnetReports.read((path) => call(commands.fsReadText(path)));
-            if (runtimes.get(sessionId) !== rt) return;
-            rt.tests.apply(events);
-          } catch (e) {
-            rt.console.append({ kind: "system", text: tx`Could not read .NET test results: ${String(e)}\n` });
-          }
-        }
-        if (rt.xcodeReports?.bundle) {
-          try {
-            const events = xcresultEvents(await call(commands.runXcodeTestResults(rt.xcodeReports.bundle)));
-            if (runtimes.get(sessionId) !== rt) return;
-            rt.tests.apply(events);
-          } catch (e) {
-            rt.console.append({ kind: "system", text: tx`Could not read Xcode test results: ${String(e)}\n` });
-          }
-        }
-        // Surefire / Gradle print only failures and class totals: per-test results come from the XML reports.
-        if (frameworkFor(session.config) === "jvm") {
-          const reports = await jvmReports(session);
-          applyTestReports(rt.tests, reports);
-          moveToReportedClasses(
-            rt.tests,
-            reports.map((r) => r.className),
-          );
-        }
-        if (runtimes.get(sessionId) !== rt) return;
-        rt.tests.finish(code);
-        recordTestStates(rt.tests);
-        // The build's test task succeeded without running a test: say why instead of ending silently.
-        const ran = rt.tests.counts();
-        if (code === 0 && frameworkFor(session.config) === "jvm" && !(ran.passed + ran.failed + ran.skipped)) {
-          const why = tx(
-            "No tests ran. The build may skip them (skipTests, maven.test.skip, a disabled test task) or lack their engine: JUnit 4 tests on the JUnit Platform need junit-vintage-engine.",
-          );
-          rt.console.append({ kind: "system", text: `\n${why}\n` });
-          rt.console.flush();
-        }
+      try {
+        await settleOutput(session, rt, code);
+      } catch (e) {
+        // Whatever failed to be shown or read, the process is over.
+        console.error("showing the end of a run failed", e);
       }
+      if (runtimes.get(sessionId) !== rt) return;
       patchSession(sessionId, { status: "finished", exitCode: code, endedAt: Date.now() });
       if (session.config.kind === "tomcat") onTomcatSessionExit(sessionId, code, !!getSession(sessionId)?.stopped);
       bump(sessionId);
@@ -1483,17 +1896,53 @@ async function jvmReports(session: RunSession): Promise<TestCaseReport[]> {
  * what the test printed before it.
  */
 export function applyTestReports(tests: TestResults, reports: readonly TestCaseReport[]) {
-  const reported = reports.filter((r) => tests.hasResult([r.className, r.name]));
-  tests.apply(testReportEvents(reports).filter((e) => !("path" in e) || !tests.hasResult(e.path)));
-  for (const r of reported) {
+  if (reports.length === 0) return;
+  const key = (className: string, name: string) => JSON.stringify([className, name]);
+  const aliases = new Map<string, string[][]>();
+  const visit = (node: TestNode) => {
+    if (node.children.length) {
+      node.children.forEach(visit);
+    } else if (node.reportName && tests.hasResult(node.path)) {
+      const k = key(node.path[0]!, node.reportName);
+      const paths = aliases.get(k) ?? [];
+      paths.push(node.path);
+      aliases.set(k, paths);
+    }
+  };
+  tests.roots.forEach(visit);
+  const reportCounts = new Map<string, number>();
+  for (const r of reports) {
+    const k = key(r.className, r.name);
+    if (aliases.has(k)) reportCounts.set(k, (reportCounts.get(k) ?? 0) + 1);
+  }
+  const reported: { report: TestCaseReport; path: string[] }[] = [];
+  const additional: TestCaseReport[] = [];
+  for (const r of reports) {
+    const k = key(r.className, r.name);
+    const paths = aliases.get(k);
+    if (paths?.length) {
+      // Each live result consumes one XML case. An ambiguous display name cannot identify
+      // which method's output to enrich, but must not add extra test results either.
+      if (paths.length === 1 && reportCounts.get(k) === 1) reported.push({ report: r, path: paths[0]! });
+      paths.pop();
+      continue;
+    }
     const path = [r.className, r.name];
-    const printed = printedLines(r);
-    const shown = new Set(tests.node(path).output);
+    if (tests.hasResult(path)) reported.push({ report: r, path });
+    else additional.push(r);
+  }
+  tests.apply(testReportEvents(additional));
+  for (const { report, path } of reported) {
+    const printed = printedLines(report);
+    const node = tests.node(path);
+    // Printed output long enough to be cut is there already; the report would repeat it.
+    if (node.omittedLines) continue;
+    const shown = new Set(node.output);
     if (printed.length && !printed.every((l) => shown.has(l))) tests.prependOutput(path, printed);
   }
 }
 
-const printedLines = (r: TestCaseReport) => (r.stdout ? r.stdout.split("\n").slice(0, 200) : []);
+const printedLines = (r: TestCaseReport) => (r.stdout ? r.stdout.split("\n") : []);
 
 /** JUnit XML report cases → test tree events (`[class, method]`, printed and failure output, source line). */
 export function testReportEvents(reports: readonly TestCaseReport[]): TestEvent[] {
@@ -1505,7 +1954,7 @@ export function testReportEvents(reports: readonly TestCaseReport[]): TestEvent[
     for (const line of printedLines(r)) events.push({ type: "output", path, line });
     if (r.status !== "failed") continue;
     const text = [r.message, r.output].filter(Boolean).join("\n");
-    for (const line of text.split("\n").slice(0, 200)) events.push({ type: "output", path, line });
+    for (const line of text.split("\n")) events.push({ type: "output", path, line, failure: true });
     const outer = r.className.split("$")[0]!;
     const frame = new RegExp(
       `at (?:\\S*/)?(${outer.replace(/[.$]/g, "\\$&")}(?:\\$[\\w$]+)?)\\.[^()\\n]+\\(([\\w$-]+\\.(?:java|kt|groovy|scala)):(\\d+)\\)`,
@@ -1529,7 +1978,7 @@ function notifyExit(sessionId: string, code: number | null) {
       key: `run-exit-${sessionId}`,
       title: tx("Choose a Go SDK"),
       body: tx("The Go version manager has no SDK selected. Choose an installed SDK in Go settings and run again."),
-      actions: [{ label: tx("Go Settings…"), run: () => void executeAction("file.settings", "languages.go") }],
+      actions: [goSettingsAction()],
     });
     return;
   }
@@ -1609,14 +2058,50 @@ async function runBeforeStop(hook: (runId: RunId) => Promise<void>, runId: RunId
   }
 }
 
+const STOP_CHECK_MS = 2000;
+const watchedStops = new Set<RunId>();
+
+/**
+ * Asks the backend whether a stopping process is still there. Its exit is an event sent once, which
+ * a remote connection that drops at that moment loses: the session would stay "stopping" for ever.
+ */
+async function watchStopping(sessionId: string, runId: RunId): Promise<void> {
+  if (watchedStops.has(runId)) return;
+  watchedStops.add(runId);
+  try {
+    // The exit event may be right behind the first answer that says the process is gone.
+    for (let gone = 0; gone < 2;) {
+      // oxlint-disable-next-line no-await-in-loop -- polls until the process is gone
+      await new Promise((resolve) => setTimeout(resolve, STOP_CHECK_MS));
+      const session = getSession(sessionId);
+      if (session?.runId !== runId || session.status !== "stopping" || runtimes.get(sessionId)?.exiting) return;
+      // oxlint-disable-next-line no-await-in-loop -- as above
+      const runs = await commands.runList().catch(() => null);
+      gone = runs && !runs.some((run) => run.id === runId && run.running) ? gone + 1 : 0;
+    }
+    if (getSession(sessionId)?.runId === runId) finishSession(sessionId, null);
+  } finally {
+    watchedStops.delete(runId);
+  }
+}
+
 export async function stopSession(sessionId: string): Promise<void> {
   const session = getSession(sessionId);
   if (!session) return;
+  if (isLive(session) && runtimes.get(sessionId)?.stopHandler) {
+    runtimes.get(sessionId)!.stopHandler!();
+    return;
+  }
   const request = runtimes.get(sessionId)?.resolveRequest;
-  if (session.status === "starting" && request) {
+  if (session.runId === null && request && isLive(session)) {
+    if (session.status === "stopping") return;
     request.controller.abort();
-    patchSession(sessionId, { stopped: true, status: "finished", endedAt: Date.now() });
-    await commands.cancelRequest(request.id);
+    if (session.status === "starting") {
+      patchSession(sessionId, { stopped: true, status: "finished", endedAt: Date.now() });
+    } else {
+      patchSession(sessionId, { stopped: true, status: "stopping" });
+    }
+    await commands.cancelRequest(request.id).catch(() => undefined);
     return;
   }
   if (session.runId === null || !isLive(session)) return;
@@ -1624,11 +2109,15 @@ export async function stopSession(sessionId: string): Promise<void> {
   // a second Stop meanwhile skips the grace period and kills it.
   patchSession(sessionId, { stopped: true, status: "stopping" });
   const runId = session.runId;
-  // Xcode Debug: lldb-dap holds the app, which loses the SIGTERM the run's Stop sends it, and
-  // simctl then waits for it forever. Ending the debug session ends the app through the debugger.
-  if (session.config.kind === "xcode")
-    for (const d of useDebugRunSessions.getState().serviceSessions)
-      if (d.processId === runId && d.status !== "terminated") void d.stop({ stopProcess: false });
+  // Xcode and .NET test debug runs attach to a child process: stopping the run also disconnects
+  // the linked debug session so a breakpoint-paused process can exit cleanly.
+  if (session.config.kind === "xcode" || session.config.kind === "dotnet-test") {
+    const disconnects = useDebugRunSessions
+      .getState()
+      .serviceSessions.filter((d) => d.processId === runId && d.status !== "terminated" && d.status !== "stopping")
+      .map((d) => d.stop({ stopProcess: false }));
+    if (disconnects.length) await Promise.allSettled(disconnects);
+  }
   const rt = runtimes.get(sessionId);
   if (rt) {
     if (rt.beforeStop && !rt.hookPending && !rt.stopSent) {
@@ -1648,6 +2137,7 @@ export async function stopSession(sessionId: string): Promise<void> {
   }
   try {
     await call(commands.runStop(runId));
+    void watchStopping(sessionId, runId);
   } catch (e) {
     const current = getSession(sessionId);
     if (current && isLive(current) && current.runId === runId) patchSession(sessionId, { status: "running" });
@@ -1661,10 +2151,13 @@ export async function stopSession(sessionId: string): Promise<void> {
 }
 
 /** The debugger's live sessions of the configuration `configId`. */
-function liveDebugSessions(configId: string) {
+export function liveDebugSessions(configId: string, instance?: RunConfig) {
   return useDebugRunSessions
     .getState()
-    .serviceSessions.filter((d) => d.config.id === configId && d.status !== "terminated");
+    .serviceSessions.filter(
+      (d) =>
+        d.config.id === configId && d.status !== "terminated" && (!instance || sameRunInstance(d.config, instance)),
+    );
 }
 
 /**
@@ -1674,8 +2167,8 @@ function liveDebugSessions(configId: string) {
  */
 export async function stopRunningInstances(config: RunConfig): Promise<boolean> {
   if (config.allowParallel) return true;
-  const runs = useRun.getState().sessions.filter((s) => s.config.id === config.id && isLive(s));
-  const debugging = liveDebugSessions(config.id);
+  const runs = useRun.getState().sessions.filter((s) => sameRunInstance(s.config, config) && isLive(s));
+  const debugging = liveDebugSessions(config.id, config);
   if (!runs.length && !debugging.length) return true;
   if (workflowSettings().run.confirmRerun && !(await confirmRerun(config.name, runs.length + debugging.length)))
     return false;
@@ -1723,7 +2216,7 @@ export function waitForExit(sessionIds: readonly string[], timeoutMs: number | n
   const live = () =>
     sessionIds.some((id) => {
       const s = getSession(id);
-      return !!s && s.runId !== null && isLive(s);
+      return !!s && isLive(s) && (s.runId !== null || runtimes.get(id)?.resolveRequest !== undefined);
     });
   if (!live()) return Promise.resolve();
   return new Promise((resolve) => {
@@ -1739,13 +2232,13 @@ export function waitForExit(sessionIds: readonly string[], timeoutMs: number | n
   });
 }
 
-/**
- * What rerunning a session launches: its configuration as saved now (edited since, as IDEA), or
- * the one it ran with when that was deleted or never saved. A derived run (Rerun Failed Tests) keeps its tests.
+/** Rerun a Maven goal with the arguments its session launched with. A derived test run keeps its
+ * tests. Other runs use the saved configuration, or their original launch if it has been deleted.
  */
 export function rerunConfig(session: Pick<RunSession, "config" | "baseConfig">): RunConfig {
-  if (session.baseConfig) return session.config;
-  return useRun.getState().configs.find((c) => c.id === session.config.id) ?? session.config;
+  if (session.baseConfig || session.config.kind === "maven") return session.config;
+  const saved = useRun.getState().configs.find((c) => c.id === session.config.id);
+  return saved ? onFlutterDevice(saved, session.config) : session.config;
 }
 
 /** The session's original configuration, as saved now (see {@link rerunConfig}). */
@@ -1814,12 +2307,14 @@ export async function rerunFailed(sessionId: string): Promise<boolean> {
 
 /**
  * Run / Debug the tests selected in a session's test tree (IDEA: a temporary
- * configuration for them). False when the framework can't filter tests.
+ * configuration for them), or hand that configuration and the session's original one to
+ * `launch` (Run with Coverage, Profile…). False when the framework can't filter tests.
  */
 export async function runSelectedTests(
   sessionId: string,
   nodeIds: readonly string[],
   debug: boolean,
+  launch?: (config: RunConfig, base: RunConfig) => Promise<void>,
 ): Promise<boolean> {
   const session = getSession(sessionId);
   const tests = runtimes.get(sessionId)?.tests;
@@ -1842,7 +2337,10 @@ export async function runSelectedTests(
             ...next,
             id: `context:tests:${base.id}:${index}:${paths.map((p) => p.join("/")).join("|")}`,
           });
-    if (debug) {
+    if (launch) {
+      // oxlint-disable-next-line no-await-in-loop -- derived tests launch in order to keep tab order and shared run state consistent
+      await launch(config, base);
+    } else if (debug) {
       // oxlint-disable-next-line no-await-in-loop -- derived tests launch in order to keep tab order and shared run state consistent
       await executeAction("run.debugConfig", config);
     } else {
@@ -1988,10 +2486,14 @@ export async function closeStdin(sessionId: string): Promise<void> {
 
 export function clearConsole(sessionId: string) {
   const rt = runtimes.get(sessionId);
-  rt?.console.clear();
-  rt?.terminal?.clear();
+  if (!rt) return;
+  // Drain queued echoes before clearing so the next animation frame cannot restore them.
+  flush(sessionId);
+  rt.input = "";
+  rt.console.clear();
+  rt.terminal?.clear();
   // A selected test shows its own captured output, so that goes too (as in IDEA).
-  rt?.tests?.clearOutput();
+  rt.tests?.clearOutput();
   bump(sessionId);
 }
 
@@ -2018,7 +2520,10 @@ export function closeSession(sessionId: string, options: { agentTabClosed?: bool
   if (agent !== null && options.agentTabClosed !== false && isTauri())
     void call(commands.mcpAgentRunClosed(agent)).catch(() => {});
   const rt = runtimes.get(sessionId);
-  if (rt) cancelFlush(rt);
+  if (rt) {
+    cancelFlush(rt);
+    rt.dispose?.();
+  }
   runtimes.delete(sessionId);
   disposeTomcatSession(sessionId);
   useRun.setState((s) => {
@@ -2039,9 +2544,14 @@ export function runningSessions(): RunSession[] {
 /** Stops everything (unless detaching from a persistent remote backend) and forgets sessions. */
 export function resetRuns(stopBackend = true) {
   if (stopBackend) for (const s of runningSessions()) void stopSession(s.id);
-  for (const rt of runtimes.values()) cancelFlush(rt);
+  for (const rt of runtimes.values()) {
+    cancelFlush(rt);
+    rt.dispose?.();
+  }
   runtimes.clear();
+  activeUnityRun = null;
   pendingExits.clear();
+  reattached = false;
   resetTomcatSessions();
   useRun.setState({
     configs: [],
@@ -2052,6 +2562,7 @@ export function resetRuns(stopBackend = true) {
     pinned: [],
     recent: [],
     allExpanded: false,
+    collapsedGroups: [],
     sessions: [],
     activeSession: null,
     versions: {},

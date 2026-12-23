@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EditorView } from "@codemirror/view";
 import { iconAreaExtension } from "@/editor/core/cm/iconArea";
+import * as actions from "@/platform/actions";
 import { commands, type RunConfig } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
 import {
@@ -12,6 +13,7 @@ import {
   scriptPackageManager,
 } from "./npmGutter";
 import * as ui from "@/ui";
+import type { MenuItem } from "@/ui";
 import * as store from "./store";
 
 function cfg(over: Partial<RunConfig>): RunConfig {
@@ -179,12 +181,18 @@ describe("scriptPackageManager", () => {
     expect(scriptPackageManager(null, ["bun.lock", "yarn.lock"])).toBe("yarn");
     expect(scriptPackageManager(null, [])).toBe("npm");
   });
+
+  it("prefers an explicit configured package manager over declarations and lockfiles", () => {
+    expect(scriptPackageManager({ packageManager: "pnpm@9" }, ["yarn.lock"], "npm")).toBe("npm");
+    expect(scriptPackageManager({ packageManager: "pnpm@9" }, ["yarn.lock"], "")).toBe("pnpm");
+    expect(scriptPackageManager({ packageManager: "pnpm@9" }, ["yarn.lock"], "unknown")).toBe("pnpm");
+  });
 });
 
 describe("scriptMenuItems", () => {
   beforeEach(() => {
     vi.spyOn(store, "loadConfigs").mockResolvedValue();
-    useProject.setState({ project: { root: "/project" } as never });
+    useProject.setState({ project: { root: "/project" } as never, settings: null });
     store.useRun.setState({ configs: [] });
     vi.spyOn(commands, "fsReadDir").mockResolvedValue({
       status: "ok",
@@ -194,7 +202,7 @@ describe("scriptMenuItems", () => {
   });
   afterEach(() => {
     vi.restoreAllMocks();
-    useProject.setState({ project: null });
+    useProject.setState({ project: null, settings: null });
     store.useRun.setState({ configs: [] });
   });
 
@@ -202,6 +210,28 @@ describe("scriptMenuItems", () => {
     const items = await scriptMenuItems({ name: "new", line: 0 }, "/project/package.json", "{}");
     expect(items).toMatchObject([{ label: "Run 'pnpm run new'" }, { label: "Debug 'pnpm run new'" }]);
     expect(commands.fsReadDir).toHaveBeenCalledWith("/project/");
+  });
+
+  it("uses the configured Node.js package manager for an undetected script", async () => {
+    useProject.setState({ settings: { languages: { node: { packageManager: "npm" } } } as never });
+    const items = await scriptMenuItems({ name: "new", line: 0 }, "/project/package.json", "{}");
+    expect(items).toMatchObject([{ label: "Run 'npm run new'" }, { label: "Debug 'npm run new'" }]);
+  });
+
+  it("runs an undetected script in a terminal so the script can prompt", async () => {
+    const run = vi.spyOn(actions, "executeAction").mockResolvedValue(undefined as never);
+    const items = await scriptMenuItems({ name: "new", line: 0 }, "/project/package.json", "{}");
+    const item = items.find((entry) => "run" in entry) as MenuItem & { run: () => void };
+    item.run();
+    await vi.waitFor(() =>
+      expect(run).toHaveBeenCalledWith(
+        "run.runConfig",
+        expect.objectContaining({
+          temporary: true,
+          config: expect.objectContaining({ emulateTerminal: true }),
+        }),
+      ),
+    );
   });
 
   it("inherits the backend's workspace manager from a sibling script", async () => {
@@ -241,6 +271,28 @@ describe("scriptMenuItems", () => {
     const items = await scriptMenuItems({ name: "new", line: 0 }, "/project/package.json", "{}");
     expect(items).toMatchObject([{ label: "Run 'Custom new'" }, { label: "Debug 'Custom new'" }]);
     expect(commands.fsReadDir).not.toHaveBeenCalled();
+  });
+
+  it("enables terminal emulation for undetected non-test scripts, not test scripts", async () => {
+    const exec = vi.spyOn(actions, "executeAction").mockResolvedValue(true);
+    const releaseItems = await scriptMenuItems({ name: "release", line: 0 }, "/project/package.json", "{}");
+    const runRelease = releaseItems[0];
+    if (runRelease && "run" in runRelease) runRelease.run?.();
+    expect(exec).toHaveBeenCalledWith("run.runConfig", {
+      config: expect.objectContaining({ kind: "npm", args: ["run", "release"], isTest: false, emulateTerminal: true }),
+      temporary: true,
+    });
+
+    exec.mockClear();
+    const testItems = await scriptMenuItems({ name: "test", line: 0 }, "/project/package.json", "{}");
+    const runTest = testItems[0];
+    if (runTest && "run" in runTest) runTest.run?.();
+    expect(exec).toHaveBeenCalledWith("run.runConfig", {
+      config: expect.objectContaining({ kind: "npm", args: ["run", "test"], isTest: true }),
+      temporary: true,
+    });
+    const testArg = exec.mock.calls[0]![1] as { config: RunConfig };
+    expect(testArg.config.emulateTerminal).toBeFalsy();
   });
 
   it("renders a native button and opens its menu on keyboard-style activation after Unicode text", async () => {

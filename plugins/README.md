@@ -11,32 +11,17 @@ editors, and contribute menus, shortcuts, settings, themes, file icon themes
 and languages. Plugins that only contribute data (themes, icons, languages,
 menus, settings) need no code at all.
 
-> **Preview.** The plugin system ships as a preview and the official plugins
-> are versioned `0.x`. Released API versions only grow: a plugin built for
+> **Preview.** The plugin system ships as a preview. Released API versions only grow: a plugin built for
 > `openidea:plugin@1.0` keeps loading in later 1.x IDEs. See _Evolving the
 > plugin API_ below.
 
 ```
-plugins/
-└─ official/
-   ├─ harbor-night/           # data only: a colour theme (UI and editor scheme)
-   ├─ material-icons/         # data only: a file icon theme
-   ├─ solidity/               # language + syntax provider + run configurations
-   ├─ string-tools/           # 26 text commands, versioned multi-cursor edits
-   ├─ key-promoter/           # action events, storage
-   ├─ git-toolbox/            # on-schedule fetch, tasks, VCS, status bar item
-   ├─ checkstyle/             # one-shot process, diagnostics, quick fixes
-   ├─ ai-completion/          # inline completion over the network, secrets
-   ├─ mybatis/                # navigation, gutter markers, completion across files
-   ├─ csv-editor/             # custom editor sharing the text document
-   ├─ graphviz/               # web view with code: live preview, problems from the page, a language
-   ├─ regex-tester/           # html view talking to its code, settings, the editor's selection
-   └─ license-header/         # file-opened events, quick fix, project scan in a task
 sdk/rust/openidea-plugin/     # the Rust SDK (host API, Plugin trait, mock host)
-crates/ide-plugin/tests/fixtures/  # test plugins: hello, jobs, language-toy, misbehave, semantic-tokens, hover, commit, inlay-hints, decorations, syntax-decorations
+crates/ide-plugin/tests/fixtures/  # test plugins: hello, jobs, language-toy, misbehave, semantic-tokens, hover, commit, inlay-hints, decorations, syntax-decorations, …
+crates/ide-host/src/bin/openidea-plugin/theme-template/  # the theme new themes start from
 ```
 
-The plugin API is defined in [`wit/`](../wit/) (`openidea:plugin@1.20.0`, world
+The plugin API is defined in [`wit/`](../wit/) (`openidea:plugin@1.26.0`, world
 `plugin`).
 
 ## 1. Quick start
@@ -136,35 +121,46 @@ work), but 0.1 code no longer runs: rebuild it against the 1.0 SDK.
 
 ### Contribution points
 
-| Point               | Declaration                                                                                                                                                                                                                                                                                                  | Code needed   |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------- |
-| `commands`          | `id`, `title`, `category?`, `when?`                                                                                                                                                                                                                                                                          | to run them   |
-| `themes`            | `path` (theme JSON), `editor-scheme?`                                                                                                                                                                                                                                                                        | no            |
-| `iconThemes`        | `id`, `label`, `path` (icon theme JSON, see §5)                                                                                                                                                                                                                                                              | no            |
-| `languages`         | `path` (`languages/<id>.toml` format, see §6)                                                                                                                                                                                                                                                                | no            |
-| `runDetectors`      | `id`, `name`, `files`, `command`, `args?`, `test?`, `framework?` (API 1.4; §6.2)                                                                                                                                                                                                                             | no            |
-| `runConfigurations` | `files`: marker files for the optional `run-configurations` export (API 1.4)                                                                                                                                                                                                                                 | yes           |
-| `javaAgents`        | `path` (a jar in the package), `args?`, `vmOptions?`, `jdk?`, `executor?` — a Java agent for Java run configurations, behind `java.agent` (API 1.10; `vmOptions`/`jdk` in 1.14; `executor` in 1.18; _Java agents_)                                                                                           | no            |
-| `skills`            | `path` (`skills/<name>/SKILL.md` in the package) — agent skill folder staged into coding-agent sessions (API 1.15)                                                                                                                                                                                           | no            |
-| `mcpTools`          | `name`, `description`, `inputSchema` (package JSON Schema path), `readOnly`, `destructive` (API 1.4; see _Plugin MCP tools_)                                                                                                                                                                                 | yes           |
-| `snippets`          | `language`, `path` (named JSON snippets; API 1.4)                                                                                                                                                                                                                                                            | no            |
-| `providers`         | `kinds`, `languages` (editor providers, see _Providers_)                                                                                                                                                                                                                                                     | yes           |
-| `secrets`           | `name`, `label`, `description?` (see _Network_)                                                                                                                                                                                                                                                              | to use them   |
-| `menus`             | `menu` (`editor.context`, `projectView.context`, `editorTab.context`, `viewItem.context`, `tools`, `commit.message`; API 1.4: `editor.title`, `mainToolbar`, `problems.context`, `searchResults.context`; API 1.18: `services.context`, `services.toolbar`; API 1.19: `openIn`), `view?`, `command`, `when?` | no            |
-| `keymaps`           | `command`, `key`, `mac?` (`Ctrl+Alt+C`; a chord: `Meta+K Meta+C`); `key = "Escape"` with a required `when` (API 1.10) runs after the editor's own Escape handling                                                                                                                                            | no            |
-| `statusBar`         | `id`, `text`, `tooltip?`, `command?`, `align?`, `priority?`                                                                                                                                                                                                                                                  | no            |
-| `settings`          | `schema` (JSON file) or `pages` (API 1.3), `title?` — see _Settings_                                                                                                                                                                                                                                         | no            |
-| `views`             | `id`, `title`, `icon?` (an icon name or a package SVG), `location` (`left`, `right`, `bottom`, `services`), `web?` (_Web views_), `frames?` (API 1.16), `group?`, `when?` (API 1.3)                                                                                                                          | without `web` |
-| `customEditors`     | `id`, `title`, `patterns` (file names), `priority` (`default`, `option`), `layout?`, `web?`, `frames?`, `binary?` (API 1.16)                                                                                                                                                                                 | without `web` |
-| `editorPanels`      | `id`, `web`, `width` (pixels, 40–400), `when?`, `frames?` (API 1.16) — needs `editor.read` (API 1.9; _Editor panels_)                                                                                                                                                                                        | no            |
-| `overlays`          | `id`, `web`, `width`, `height` (pixels, 40–800), `anchor?`, `when?`, `interactive?` — floats over the workbench, never takes the focus (API 1.18; _Overlays_)                                                                                                                                                | no            |
-| `runAnything`       | `prefix`, `title?` — Run Anything lines starting with `prefix`, answered by the `run-anything-provider` export (API 1.18; _Run Anything entries_)                                                                                                                                                            | no            |
-| `dialogs`           | `id`, `title`, `web`, `width` (320–1600), `height` (200–1200) — a modal, resizable dialog opened by `views::reveal(id)` (API 1.18; _Dialogs_)                                                                                                                                                                | no            |
-| `runConfigTypes`    | `id`, `label`, `web`, `layout?` (`embedded` / `full`), `height?`, `icon?`, `iconDark?`, `group?`, `command?`, `args?`, `prepareCommand?`, `matchConfigPrefix?`, `defaults?` — a custom Run/Debug Configurations form (`openidea.runConfig`; API 1.20; _Custom run configuration forms_)                      | no            |
-| `fileIcons`         | `id`, `patterns` (file names), `icon` (SVG), `iconDark?` — whatever icon theme is in use                                                                                                                                                                                                                     | no            |
-| `fileTemplates`     | `id`, `name`, `extension`, `path`; API 1.3: `fileName`, `variables = [{ name, prompt }]` — New menu                                                                                                                                                                                                          | no            |
-| `commitChecks`      | `id`, `title` — a before-commit check in Commit Options (see _Commits_)                                                                                                                                                                                                                                      | yes           |
-| `serverCommands`    | `server`, `command`, `run` — a language server's client command run by this plugin's command (API 1.9; see _Commands a server hands to the client_)                                                                                                                                                          |
+| Point               | Declaration                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | Code needed   |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------- |
+| `commands`          | `id`, `title`, `category?`, `when?`                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | to run them   |
+| `themes`            | `path` (theme JSON), `editor-scheme?`                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | no            |
+| `iconThemes`        | `id`, `label`, `path` (icon theme JSON, see §5)                                                                                                                                                                                                                                                                                                                                                                                                                                                        | no            |
+| `languages`         | `path` (`languages/<id>.toml` format, see §6)                                                                                                                                                                                                                                                                                                                                                                                                                                                          | no            |
+| `languageServers`   | a `[[language-servers]]` entry plus `languages` (1–64 ids it serves; API 1.24; §6.3) — a server for languages the plugin doesn't define, its `command` runs behind a `process:` grant, appended after the definition's own servers (same-name ones win)                                                                                                                                                                                                                                                | no            |
+| `runDetectors`      | `id`, `name`, `files`, `command`, `args?`, `test?`, `framework?` (API 1.4; §6.2)                                                                                                                                                                                                                                                                                                                                                                                                                       | no            |
+| `runConfigurations` | `files`: marker files for the optional `run-configurations` export (API 1.4)                                                                                                                                                                                                                                                                                                                                                                                                                           | yes           |
+| `javaAgents`        | `path` (a jar in the package), `args?`, `vmOptions?`, `jdk?`, `executor?` — a Java agent for Java run configurations, behind `java.agent` (API 1.10; `vmOptions`/`jdk` in 1.14; `executor` in 1.18; _Java agents_)                                                                                                                                                                                                                                                                                     | no            |
+| `devices`           | `id`, `name`, `command`, `args?`, `appliesTo`, `runArgs?`, `env?`, `prepare?` — run devices (emulators, simulators, phones) offered in a title bar chooser for the run configurations `appliesTo` matches (API 1.21; _Run devices_)                                                                                                                                                                                                                                                                    | no            |
+| `skills`            | `path` (`skills/<name>/SKILL.md` in the package) — agent skill folder staged into coding-agent sessions (API 1.15)                                                                                                                                                                                                                                                                                                                                                                                     | no            |
+| `mcpTools`          | `name`, `description`, `inputSchema` (package JSON Schema path), `readOnly`, `destructive` (API 1.4; see _Plugin MCP tools_)                                                                                                                                                                                                                                                                                                                                                                           | yes           |
+| `snippets`          | `language`, `path` (named JSON snippets; API 1.4)                                                                                                                                                                                                                                                                                                                                                                                                                                                      | no            |
+| `providers`         | `kinds`, `languages` (editor providers, see _Providers_)                                                                                                                                                                                                                                                                                                                                                                                                                                               | yes           |
+| `secrets`           | `name`, `label`, `description?` (see _Network_)                                                                                                                                                                                                                                                                                                                                                                                                                                                        | to use them   |
+| `secretGroups`      | `name`, `label`, `description?` (API 1.26; see _Secret groups_)                                                                                                                                                                                                                                                                                                                                                                                                                                        | to use them   |
+| `menus`             | `menu` (`editor.context`, `projectView.context`, `editorTab.context`, `viewItem.context`, `tools`, `commit.message`; API 1.4: `editor.title`, `mainToolbar`, `problems.context`, `searchResults.context`; API 1.18: `services.context`, `services.toolbar`; API 1.19: `openIn`; API 1.21: `git.branches.popup`, `git.branch.context`, `customEditor.toolbar`; API 1.25: `renderedDoc.context`; API 1.26: `git.log.context`, `changes.context`, `git.log.changes.context`), `view?`, `command`, `when?` | no            |
+| `keymaps`           | `command`, `key`, `mac?` (`Ctrl+Alt+C`; a chord: `Meta+K Meta+C`); `key = "Escape"` with a required `when` (API 1.10) runs after the editor's own Escape handling                                                                                                                                                                                                                                                                                                                                      | no            |
+| `statusBar`         | `id`, `text?`, `icon?`, `iconDark?` (API 1.21; at least `text` or `icon` is required), `tooltip?`, `command?`, `align?`, `priority?`, `when?` (API 1.26)                                                                                                                                                                                                                                                                                                                                               | no            |
+| `settings`          | `schema` (JSON file) or `pages` (API 1.3), `title?` — see _Settings_                                                                                                                                                                                                                                                                                                                                                                                                                                   | no            |
+| `views`             | `id`, `title`, `icon?` (an icon name or a package SVG), `location` (`left`, `right`, `bottom`, `services`), `web?` (_Web views_), `frames?` (API 1.16), `group?`, `when?` (API 1.3)                                                                                                                                                                                                                                                                                                                    | without `web` |
+| `projectViewPanes`  | `id`, `title`, `weight?` (API 1.21, see [Project view panes](#project-view-panes))                                                                                                                                                                                                                                                                                                                                                                                                                     | yes           |
+| `customEditors`     | `id`, `title`, `patterns` (file names), `priority` (`default`, `option`), `layout?`, `web?`, `frames?`, `binary?` (API 1.16)                                                                                                                                                                                                                                                                                                                                                                           | without `web` |
+| `editorPanels`      | `id`, `web`, `width` (pixels, 40–400), `when?`, `frames?` (API 1.16) — needs `editor.read` (API 1.9; _Editor panels_)                                                                                                                                                                                                                                                                                                                                                                                  | no            |
+| `overlays`          | `id`, `web`, `width`, `height` (pixels, 40–800), `anchor?`, `when?`, `interactive?` — floats over the workbench, never takes the focus (API 1.18; _Overlays_)                                                                                                                                                                                                                                                                                                                                          | no            |
+| `caretEffects`      | `id`, `web`, `when?` — draw carets in a transparent, sandboxed page per text editor (API 1.26, [Caret effects](#caret-effects))                                                                                                                                                                                                                                                                                                                                                                        | no            |
+| `progressBar`       | `id`, `web`, `width` (40–400 px), `height` (4–32 px), `when?`, `surfaces?` — skins the status-bar task progress indicator (API 1.23; [Progress bar skins](#progress-bar-skins))                                                                                                                                                                                                                                                                                                                        | no            |
+| `runAnything`       | `prefix`, `title?` — Run Anything lines starting with `prefix`, answered by the `run-anything-provider` export (API 1.18; _Run Anything entries_)                                                                                                                                                                                                                                                                                                                                                      | no            |
+| `dialogs`           | `id`, `title`, `web`, `width` (320–1600), `height` (200–1200) — a modal, resizable dialog opened by `views::reveal(id)` (API 1.18; _Dialogs_)                                                                                                                                                                                                                                                                                                                                                          | no            |
+| `webTabs`           | `id`, `title`, `icon?`, `iconDark?`, `web`, `frames?`, `keepAlive?`, `restorable?`, `review?` — keyed web editor tabs opened via `views.open-web-tab` (API 1.23; _Web tabs_)                                                                                                                                                                                                                                                                                                                           | to open them  |
+| `runConfigTypes`    | `id`, `label`, `web`, `layout?` (`embedded` / `full`), `height?`, `icon?`, `iconDark?`, `group?`, `command?`, `args?`, `prepareCommand?`, `matchConfigPrefix?`, `defaults?` — a custom Run/Debug Configurations form (`openidea.runConfig`; API 1.20; _Custom run configuration forms_)                                                                                                                                                                                                                | no            |
+| `cloneSources`      | `id`, `label`, `icon?` (icon name or package SVG), `web` — an entry of the Clone Repository dialog whose page posts the chosen URL (API 1.21; _Clone sources_)                                                                                                                                                                                                                                                                                                                                         | no            |
+| `fileIcons`         | `id`, `patterns` (file names), `icon` (SVG), `iconDark?` — whatever icon theme is in use                                                                                                                                                                                                                                                                                                                                                                                                               | no            |
+| `fileTemplates`     | `id`, `name`, `extension`, `path`; API 1.3: `fileName`, `variables = [{ name, prompt }]` — New menu                                                                                                                                                                                                                                                                                                                                                                                                    | no            |
+| `projectGenerators` | `path` (`generators/<id>.toml` format; optional `icon = "<file>.svg"` and `[[remote-fields]]`) — Welcome / File › New Project (API 1.24)                                                                                                                                                                                                                                                                                                                                                               | no            |
+| `commitChecks`      | `id`, `title` — a before-commit check in Commit Options (see _Commits_)                                                                                                                                                                                                                                                                                                                                                                                                                                | yes           |
+| `serverCommands`    | `server`, `command`, `run` — a language server's client command run by this plugin's command (API 1.9; see _Commands a server hands to the client_)                                                                                                                                                                                                                                                                                                                                                    |
+| `mergeEditor`       | `command`, `when?` — a merge editor the user can choose in Settings › Version Control › Confirmation; resolving a conflict then runs `command` with the file (API 1.26; [Merge editors](#merge-editors-api-126))                                                                                                                                                                                                                                                                                       | yes           |
+| `urlHandlers`       | `hosts`, `pathPrefixes?`, `command`, `when?` — routes clicks on matching `http:`/`https:` URLs to `command` with the clicked URL instead of launching the browser; returning `"unhandled"` falls back to the browser (API 1.26; [URL handlers](#url-handlers-api-126))                                                                                                                                                                                                                                 | yes           |
 
 A `viewItem.context` menu needs `view`, the id of one of the plugin's own
 views. It adds the commands to the right-click menu of the items in that
@@ -206,6 +202,20 @@ through the plugin's translations. It is new in API 1.3
 menu = "editor.context"
 command = "arthas.watch"
 submenu = "Arthas"
+```
+
+To expand a Tools command into a submenu, list its children in display order.
+All commands must belong to the same plugin. Hosts without `toolsSubmenus`
+support still run the parent command, which can open a command picker.
+
+```toml
+[[contributes.menus]]
+menu = "tools"
+command = "notes"
+
+[[contributes.toolsSubmenus]]
+command = "notes"
+commands = ["new-note", "find-note"]
 ```
 
 Declared contributions are live as soon as the plugin is enabled — commands
@@ -260,7 +270,8 @@ its component with `plugins/build.sh crates/ide-plugin/tests/fixtures/file-templ
 
 ### Background associations
 
-`[[contributes.documentIndexers]]` declares file `extensions` and requires the optional
+`[[contributes.documentIndexers]]` declares file `extensions`, and since API 1.24 file
+`filenames` (exact or with `*` / `?`, e.g. `BUILD`, `.bazelrc`), and requires the optional
 `document-indexer` export. It publishes cross-file associations (definitions, references,
 aliases and gutter markers) in background batches, not on the editing path. See
 [Background document indexers](indexing.md).
@@ -352,35 +363,40 @@ installing (or when a new version asks for more). Low-risk capabilities are
 listed; high-risk ones are called out as equivalent to running code on the
 machine. Users can revoke optional capabilities in Settings › Plugins.
 
-| Capability               | Risk   | Unlocks today                                                                                                                                                           |
-| ------------------------ | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ide.commands`           | high   | Run any IDE action or other plugins' commands as if you chose them, including running programs, committing and pushing. API 1.4; declared own commands are exempt.      |
-| `database.sources`       | medium | API 1.4: manage only the plugin's own project database sources, write their secure credentials and request connection; trusted projects only.                           |
-| `project.read`           | low    | `Project::root`, `read_file`, `read_bytes`, `find_files`, `symbols`, `search_text`, `host::projects`, `publish_diagnostics`, `problems`, editor opening and decorations |
-| `project.write`          | high   | `Project::write_file` — creates and replaces text files inside the open projects, the settings and build scripts a trusted project runs included                        |
-| `fs.read:<path>`         | high   | `host::fs::read_file`, `read_bytes`, `stat`, `read_dir` — files outside the projects, under the grant's directory                                                       |
-| `fs.write:<path>`        | high   | `host::fs::write_file`, `write_bytes` — files under that path; doesn't imply reading                                                                                    |
-| `editor.read`            | low    | `TextEditor::document`, `selections`, `host::open_editors`                                                                                                              |
-| `editor.write`           | medium | `TextEditor::apply_edits`                                                                                                                                               |
-| `vcs.read`               | low    | `Project::vcs_status`, `vcs_remotes`, `vcs_log`, `vcs_blame`, `vcs_diff` (new reads require trust), `host::pending_commit`, before-commit checks                        |
-| `vcs.write`              | medium | `Project::vcs_fetch` (trusted projects only), `host::set_commit_message`                                                                                                |
-| `build.read`             | low    | API 1.10: `Project::build_dependencies`, the Maven / Gradle dependency graph the IDE resolved; trusted projects only                                                    |
-| `storage`                | low    | `host::storage` (64 MiB per plugin, counting UTF-8 bytes of keys and values)                                                                                            |
-| `events`                 | low    | file opened/saved, editor focused, repository changed events                                                                                                            |
-| `events.input`           | medium | `action-performed` and `input-mode-changed` events                                                                                                                      |
-| `process:<program>`      | high   | `Project::run_process`, language servers, debug adapters, runs                                                                                                          |
-| `lsp:<server>`           | high   | API 1.9: `Project::language_server_request` / `language_server_notify` to that running language server (its name in the language definition); trusted projects only     |
-| `java.agent`             | high   | API 1.10: the `[[contributes.javaAgents]]` jar runs inside the Java applications you start; derived from that declaration, never listed                                 |
-| `net:<host>`             | medium | `host::fetch` over HTTPS (also loopback HTTP); `*.example.com` matches subdomains                                                                                       |
-| `net:ask`                | medium | Ask the user at the first request to an HTTPS (or loopback) host that is not declared; one answer per host, revocable; API 1.5                                          |
-| `net.http:<host>`        | medium | Unencrypted HTTP to that host; API 1.4, same wildcard rules as `net:`                                                                                                   |
-| `net:setting:<key>`      | medium | API 1.18: the host of the plugin's `string` setting `<key>` over HTTPS (also loopback HTTP), approved when the user applies the value in Settings; bare host or URL     |
-| `net.http:setting:<key>` | medium | API 1.18: the same setting's host over unencrypted HTTP, approved the same way                                                                                          |
-| `ipc:<path>`             | high   | Local Unix sockets or Windows named pipes on the project machine; API 1.4                                                                                               |
-| `secrets`                | medium | `{{secret:<name>}}` in request headers, `host::secret_is_set`, `secret_set`, `secret_delete`                                                                            |
-| `clipboard`              | medium | `host::copy_to_clipboard` and the clipboard API in the plugin's web views                                                                                               |
-| `clipboard.read`         | medium | API 1.11: `host::read_clipboard`, the clipboard's text and image, only in commands and view actions the user ran                                                        |
-| `agents`                 | medium | API 1.18: `host::fork_agent_session`, fork a recorded native agent session into a new task in the project; trusted projects only                                        |
+| Capability               | Risk   | Unlocks today                                                                                                                                                                                                                          |
+| ------------------------ | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ide.commands`           | high   | Run any IDE action or other plugins' commands as if you chose them, including running programs, committing and pushing. API 1.4; declared own commands are exempt.                                                                     |
+| `database.sources`       | medium | API 1.4: manage only the plugin's own project database sources, write their secure credentials and request connection; trusted projects only.                                                                                          |
+| `project.read`           | low    | `Project::root`, `read_file`, `read_bytes`, `find_files`, `symbols`, `search_text`, `host::projects`, `publish_diagnostics`, `problems`, editor opening and decorations                                                                |
+| `project.write`          | high   | `Project::write_file` — creates and replaces text files inside the open projects, the settings and build scripts a trusted project runs included                                                                                       |
+| `fs.read:<path>`         | high   | `host::fs::read_file`, `read_bytes`, `read_range`, `stat`, `read_dir` — files outside the projects, under the grant's directory                                                                                                        |
+| `fs.write:<path>`        | high   | `host::fs::write_file`, `write_bytes` — files under that path; doesn't imply reading                                                                                                                                                   |
+| `editor.read`            | low    | `TextEditor::document`, `selections`, `host::open_editors`                                                                                                                                                                             |
+| `editor.write`           | medium | `TextEditor::apply_edits`                                                                                                                                                                                                              |
+| `vcs.read`               | low    | `Project::vcs_status`, `vcs_remotes`, `vcs_log`, `vcs_blame`, `vcs_diff` (new reads require trust), `host::pending_commit`, before-commit checks                                                                                       |
+| `vcs.write`              | medium | `Project::vcs_fetch`, `vcs_mark_resolved` (trusted projects only), `host::set_commit_message`                                                                                                                                          |
+| `build.read`             | low    | API 1.10 (`build_dependencies`), API 1.21 (`sdks`, `artifacts`), API 1.23 (`maven_projects`, `maven_dependencies`): Maven / Gradle dependency graph, installed SDKs/toolchains, and Project Structure artifacts; trusted projects only |
+| `project.structure`      | high   | API 1.24 (`Project::set_structure`), API 1.26 (`Project::set_script_libraries`): contribute folders, libraries, module JDKs and dependencies, and `.d.ts` / `.js` libraries, under the user's own; trusted projects only               |
+| `build.run`              | high   | API 1.23 (`reload_maven`, `run_maven`): reload Maven projects and run, debug, or save Maven goal configurations through the IDE's Maven runner; trusted projects only                                                                  |
+| `storage`                | low    | `host::storage` (64 MiB per plugin, counting UTF-8 bytes of keys and values)                                                                                                                                                           |
+| `events`                 | low    | file opened/saved, editor focused, repository changed events                                                                                                                                                                           |
+| `events.input`           | medium | `action-performed`, `input-mode-changed` and `input-method-changed` (API 1.25) events                                                                                                                                                  |
+| `process:<program>`      | high   | `Project::run_process`, language servers, debug adapters, runs                                                                                                                                                                         |
+| `lsp:<server>`           | high   | API 1.9: `Project::language_server_request` / `language_server_notify` to that running language server (its name in the language definition); trusted projects only                                                                    |
+| `java.agent`             | high   | API 1.10: the `[[contributes.javaAgents]]` jar runs inside the Java applications you start; derived from that declaration, never listed                                                                                                |
+| `net:<host>`             | medium | `host::fetch` over HTTPS (also loopback HTTP); `*.example.com` matches subdomains                                                                                                                                                      |
+| `net:ask`                | medium | Ask the user at the first request to an HTTPS (or loopback) host that is not declared; one answer per host, revocable; API 1.5                                                                                                         |
+| `net.http:<host>`        | medium | Unencrypted HTTP to that host; API 1.4, same wildcard rules as `net:`                                                                                                                                                                  |
+| `net:setting:<key>`      | medium | API 1.18: the host of the plugin's `string` setting `<key>` over HTTPS (also loopback HTTP), approved when the user applies the value in Settings; bare host or URL                                                                    |
+| `net.http:setting:<key>` | medium | API 1.18: the same setting's host over unencrypted HTTP, approved the same way                                                                                                                                                         |
+| `ipc:<path>`             | high   | Local Unix sockets or Windows named pipes on the project machine; API 1.4                                                                                                                                                              |
+| `secrets`                | medium | `{{secret:<name>}}` in request headers, `host::secret_is_set`, `secret_set`, `secret_delete`                                                                                                                                           |
+| `clipboard`              | medium | `host::copy_to_clipboard` and the clipboard API in the plugin's web views                                                                                                                                                              |
+| `clipboard.read`         | medium | API 1.11: `host::read_clipboard`, the clipboard's text and image, only in commands and view actions the user ran                                                                                                                       |
+| `agents`                 | medium | API 1.18: `host::fork_agent_session`, fork a recorded native agent session into a new task in the project; API 1.21: `host::start_agent_task`, create an unsent task the user reviews and sends; trusted projects only                 |
+| `agents.limits`          | low    | API 1.24: `host::agent_usage_limits` and `agent-limits-changed` events, read the latest usage-limit windows reported by configured agents                                                                                              |
+| `code.semantics`         | low    | API 1.21: `Project::lsp_definition`, `lsp_type_definition`, `lsp_implementations`, `lsp_references`, `lsp_hover_info`, `lsp_document_symbols`; trusted projects only                                                                   |
+| `run.output`             | medium | API 1.21: `run-output` events with the stdout and stderr of runs and debug sessions; trusted projects only                                                                                                                             |
 
 `process:` capabilities are also derived from what the contributions start: a
 language's `language-servers` and `debugger` commands and a run detector's
@@ -438,9 +454,374 @@ are always available. Calling a gated function without its capability returns
 
 ## 3. Writing code (Rust SDK)
 
+### API 1.26
+
+API 1.26.0 is in development on `main`. Use `engines.openidea = "^1.26"` and the
+matching SDK. Plugins for 1.25 and earlier keep working.
+
+**Gated status bar items.** `when` on a `[[contributes.statusBar]]` entry hides the
+declared item while the clause is false (same expressions as `views.when`, including
+`workspaceContains:`), re-evaluated as files and context keys change. Items the code sets
+with `set_status_item` are unaffected.
+
+**Secret groups.** `[[contributes.secretGroups]]` (`name`, `label`, `description?`) lets a plugin store
+secrets it creates at runtime: `host::secret_set("<group>/<id>", value)`, used in requests as
+`{{secret:<group>/<id>}}`. A plugin stores at most 256 secrets, group entries included.
+
+**Incremental problems.** With `events`, subscribe to `problems-changed-paths` (or declare
+`on-event:problems-changed-paths`) to receive `Event::ProblemsChangedPaths` with JSON
+`{paths, full}`. `paths` are up to 256 deduplicated absolute files whose problems changed
+in the invoking window's project; read only those with `host::problems(Some(path))` instead
+of re-reading the whole snapshot. `full` is true when the host cannot name the files — a
+burst above the bound, a path outside the project, a change without an invoking window, or
+an older frontend that only sends `problems-changed` — and the plugin should call
+`problems(None)`. The payload-less `problems-changed` remains available: the host advertises
+both kinds for a path subscriber, turns a legacy event into a `full` paths event, and turns
+a paths payload into a legacy event for legacy subscribers. Queued problems notifications
+coalesce (one bounded paths union plus at most one legacy event), and path subscribers are
+not dropped by the event queue cap.
+
+[`[[contributes.caretEffects]]`](#caret-effects) lets a package web page draw
+the visible carets in each text editor using `openidea.caret.render`.
+
+**Typography overrides.** `host::set_font_decorations` (`decorations.set-fonts`,
+`project.read`) and `host::set_font_labels` (`decorations.set-label-fonts`, `project.read`)
+publish the same editor decorations and inline labels with a `font` override:
+`family` (`editor`, `monospace`, `ui`), `size_percent` (50–200, percentages of the editor
+font size), `weight` (`normal`, `medium`, `semibold`, `bold`) and `style` (`normal`,
+`italic`). Unset dimensions keep the decoration's normal styling; an empty override is
+dropped, and a size outside 50–200 rejects the whole call. An item may leave `style` empty
+when it carries colors or a font. Set ids, limits and `clear_decorations` are shared with
+the other editor decoration functions. See _Decorations_.
+
+Use `host::begin_detached_task("build", "Build")?` (`tasks.begin-detached`)
+in a window command to show progress across calls. Store the `Task` in the
+plugin, call `report` from a timer or event handler, and drop the handle when
+the job finishes. The task stays in its original window. It prevents idle
+reclaim, including cleanup of the plugin's child processes, without extending
+the time or CPU budget of any call.
+
+Cancel sets `is_cancelled()` and sends the plugin an `Event::Other` with kind
+`task-cancelled` and the id as a JSON string. Stop the job and drop the handle.
+Cancellation releases the idle pin immediately. Closing the window or stopping
+the plugin ends the task. No capability is needed. Up to four detached tasks
+may be open per plugin, with distinct ids of 1–128 bytes.
+
+[`host::pick_search`](#searching-beyond-a-fixed-list-api-126) keeps one native
+picker open while the plugin looks up additional pages of candidates.
+
+`WebSocket::send_text` (`net.websocket.send-text`) sends an RFC 6455 text frame,
+for servers that reject binary frames; `send` still sends binary frames.
+
+`host::appearance()` (`ui.appearance`) returns `Appearance::Light` or
+`Appearance::Dark`: the active theme's appearance, the same value HTML views get
+in `data-theme`. No capability; a plugin declaring an older API gets `Light`.
+
+[`Project::set_script_libraries`](#script-libraries-api-126) gives JavaScript and
+TypeScript code declarations from outside the project.
+
+Before starting a blocking operation, `host::call_budget()` gives a snapshot
+of the time left in the current call. `answer_ms` already accounts for time
+spent in the queue. It is `None` when the caller waits for completion. A soft
+deadline can expire while the plugin is still running. `interrupt_ms` includes
+any time added by prompts or task reports, up to the caller's hard deadline.
+Both values round down to whole milliseconds and stop at zero.
+
+For example, before an IPC read, reserve time to return the result and skip
+the read if the wait would be zero:
+
+```rust
+let budget = host::call_budget();
+let answer = budget.answer_ms.unwrap_or(budget.interrupt_ms);
+let wait_ms = answer.min(budget.interrupt_ms).saturating_sub(2);
+```
+
+Use `MockHost::set_call_budget(answer_ms, interrupt_ms)` to test this decision
+without sleeping.
+
+A [web tab can embed a native change review](#native-review-in-a-web-tab)
+with `review = true`. Existing tabs and tool windows keep their current behavior.
+
+`[[contributes.mergeEditor]]` offers the plugin's merge editor in Settings ›
+Version Control › Confirmation › Merge editor. Once the user picks it there,
+Resolve Conflicts (the Conflicts dialog's Merge…, the editor's conflict banner)
+runs its command with the conflicted file instead of opening the built-in merge
+editor. `Project::vcs_mark_resolved` (`vcs.mark-resolved`, `vcs.write`) marks
+the file resolved when the user is done. See [Merge editors](#merge-editors-api-126).
+
+`[contributes.settings]` accepts `group = "plugins" | "languages" | "tools"` to
+place a plugin's settings node under **Settings › Plugins** (default),
+**Settings › Languages & Frameworks**, or **Settings › Tools** (see
+[Settings](#settings)).
+
+The `git.log.context` menu adds commands (with `when` clauses and `submenu`
+grouping) to the Git commit context menu in Git Log and File History. Under
+`vcs.read`, `Invocation::git_action_commits()` (`invocation.git-action-commits`)
+returns the selected commits (`repository`, full lowercase `hash`, and
+`subject`) in display order (newest first), and `Invocation::git_action_context()`
+returns their deduplicated repository roots with `branch: None`. See
+[Git branch menus and revision comparisons](#git-branch-menus-and-revision-comparisons).
+
+The `changes.context` and `git.log.changes.context` menus (API 1.26) add
+commands (with `when` clauses, `submenu` grouping and the resource `when` keys)
+to changed-file context menus: `changes.context` in the Commit tool window,
+Commit dialog and Local Changes, and `git.log.changes.context` on the
+changed-files list in Git Log and File History. The command receives the
+absolute paths of the files under the clicked node (a directory expands to its
+files, a multi-selection unions the selected nodes, duplicates are removed and
+deleted files are omitted) as `ctx.selected_paths()`, with the first path as
+its argument. No capability is needed.
+
+### API 1.25
+
+API 1.25.0 shipped with OpenIDEA 0.1.62. New in 1.25:
+
+Add a `rendered-doc` provider to supply alternate HTML for documentation comments
+rendered in the editor (Render Documentation Comments) — for example, a translation
+shown in place, toggled from the `renderedDoc.context` right-click menu. The menu's
+`when` clauses see `editorRenderedDoc` and `editorRenderedDocTranslated`; commands
+there receive the clicked comment as a JSON argument (`path`, `language`, `style`,
+`start`, `end`, `text`, `html`, `translated`). After changing an answer, call
+`Project::refresh_rendered_docs(path)` (`editor.refresh-rendered-docs`) to ask the
+editors to render again. See _Rendered documentation_.
+
+With `events.input`, subscribe to `input-method-changed` (or declare
+`on-event:input-method-changed`) to follow the OS keyboard layout and IME state on
+Windows. The event is JSON `{language, hkl, imeOpen}`: `language` is `CN` while a
+Chinese layout's IME is open and `EN` otherwise, `hkl` is the active layout's
+8-digit hex HKL value, and `imeOpen` says whether the IME is open. It fires when the
+layout or IME changes, including switches made with the IDE's `inputMethod.*`
+actions and Windows shortcuts, and once with the current state when a plugin
+subscribes. Other platforms never fire it, and a plugin does not need to be
+focusing a document to receive it.
+
+`host::set_inline_labels` (`decorations.set-labels`, `project.read`) draws short labels at
+positions over the text without moving it, for jump labels such as EasyMotion's. See
+_Decorations_.
+
+`host::open_review_diff_at` (`views.open-review-diff-at`) opens an immutable reviewable diff
+scrolled to a zero-based line of a side (clamped to that side's last line), combining inline
+discussions with the positioning of `views.open-file-diff-at`. See _Reviewable diffs_.
+
+### API 1.24
+
+API 1.24.0 shipped with OpenIDEA 0.1.61. New in 1.24:
+
+`[[contributes.projectGenerators]]` adds New Project generators in the format of the
+built-in `generators/<id>.toml`, with an optional package SVG `icon` and
+`[[remote-fields]]` (choices from an HTTPS JSON endpoint, with offline `fallback`
+options). A program a generator runs derives a `process:<program>` capability and a
+remote field's host a `net:<host>` capability.
+
+`[[contributes.languageServers]]` (§6.3) gives a language the plugin doesn't
+define a server: one `[[language-servers]]` entry plus `languages`, the ids it
+serves. The entry's `command` derives a `process:<command>` capability.
+
+Declare `modeless = true` on a `[[contributes.dialogs]]` entry to keep the
+workbench interactive while the dialog is open, and to reveal it from a
+background event: the desktop opens it in the last focused window whose project
+has the plugin enabled, waiting for a window when none is open yet.
+
+With `agents.limits`, call `host::agent_usage_limits(provider)` to read the last
+usage windows reported by that agent. Each window has a name, a percentage used
+and an optional reset time. Subscribe to `agent-limits-changed` to read them
+again when the cache changes or clears. The event carries only the provider ID.
+
+A line marker provider can call `Project::refresh_line_markers` when a background
+index is ready. Pass a relative file path or `None` for the whole project.
+
+Call `host::set_web_tab_badge(tab_id, key, tone, text, tooltip)`
+(`views.set-web-tab-badge`) to display a compact count or short label pill
+(`1`–`99+`, up to 4 characters) or status dot on a keyed web editor tab.
+
+Call `host::refresh_run_configurations(project)` (`run.refresh-configurations`,
+requiring `[[contributes.runConfigurations]]` and no extra capability) to ask the
+IDE to asynchronously re-list this plugin's dynamic run configurations after a
+background sync or out-of-band state update without needing `ide.commands`.
+
+- **Document indexers by file name.** `[[contributes.documentIndexers]]` takes
+  `filenames` next to `extensions`: exact names or `*` / `?` patterns, matched as a
+  language's `filenames` (`["BUILD", "WORKSPACE", ".bazelrc", "*.bzl.template"]`). A file is
+  indexed when its extension or its name matches; extensionless build files and dotfiles
+  can now be indexed, and Go to Declaration, Find Usages and Rename through the graph
+  reach them. Entries are names, not paths (no `/`); at most 32. Either list may be empty,
+  not both.
+
+Use the [change-review provider](#read-only-change-reviews) to display a native
+file tree, diff preview and read-only snapshots. For inline discussions, see
+[reviewable diffs](#reviewable-diffs).
+
+- **Native input-method actions (`ide.commands`).** A plugin with the `ide.commands`
+  capability can call these **hidden stable actions** through
+  `host::execute_command(id, arg)` to switch the local operating system's input language
+  (Windows only):
+
+  | Action id                     | `arg`               | Effect                                              |
+  | ----------------------------- | ------------------- | --------------------------------------------------- |
+  | `inputMethod.switchToEnglish` | `EN=<hkl>,CN=<hkl>` | Switch to an English layout.                        |
+  | `inputMethod.switchToChinese` | `EN=<hkl>,CN=<hkl>` | Switch to a Chinese layout or open the Chinese IME. |
+  | `inputMethod.toggle`          | `EN=<hkl>,CN=<hkl>` | Toggle between English and Chinese.                 |
+
+  `EN` and `CN` are optional Win32 HKL handles in hex (for example `EN=0409,CN=08040804`).
+  An omitted value is discovered from the installed layouts; `CN` can be omitted when
+  no Chinese layout is installed. The switch is performed in the desktop process on
+  the UI thread, including from a remote project window, because the OS input state
+  is local to that desktop. These actions have no default shortcut and are hidden
+  from Find Action. On macOS/Linux the underlying commands return `unavailable`;
+  a plugin should treat that as "switching not supported here" and keep any
+  reminder or status display it already shows.
+
+  An IDE action that is registered but currently disabled returns `Error::Failed`
+  (`Action unavailable: <id>`) to the plugin; an unknown action id stays not-found.
+
+- **Project Structure from a plugin (`project.structure`).** A build-tool plugin (Bazel,
+  Buck, Pants) gives the IDE the project model it knows with
+  `Project::set_structure(&ProjectStructure)` (`project-structure.set`): source, test and
+  resource roots, excluded folders, libraries with their source jars, and a module's JDK,
+  language level and dependencies (`StructureDependency`: `kind` `module` or `library`, a
+  `target` module path or library name, `scope`, `exported`). The host keeps it in memory, never in `.openidea/settings.toml`, merges it
+  under the user's own Project Structure (a folder the user marked keeps the user's mark, an
+  unmarked folder stays unmarked, a user library or module of the same name wins) and applies
+  it without a reopen: roots and the index, External Libraries and the language servers
+  follow. The windows show contributed folders as detected from `plugin:<id>`. Calling it
+  again replaces the contribution, an empty one clears it, and disabling or uninstalling the
+  plugin removes it. A folder outside the project, a duplicate library, an unknown scope, a
+  dependency on a library the contribution doesn't define, or a JDK `Project::sdks(Some("jdk"))` doesn't list is `Error::Invalid`. High risk; trusted
+  projects only.
+
+### API 1.23
+
+API 1.23.0 shipped with OpenIDEA 0.1.60. New in 1.23:
+
+- **Byte ranges in large files.** `host::fs::read_range(path, offset, max)` returns up to
+  16 MiB and the file size using the same grants as `read_bytes`. To follow a growing log,
+  resume at `range.offset + range.data.len() as u64` on the next call.
+
+- **Secrets in HTTP request bodies.** Use `{{secret:<name>}}` in UTF-8 bodies
+  for OAuth token exchange and refresh. See [Network and secrets](#network-and-secrets).
+
+- **Message dialogs (`ui.message`).** `host::message(NotificationLevel::Info, title, body)`
+  shows an info, warning or error dialog with one OK button. OK or Escape completes
+  successfully; cancelling the request or closing its window returns an error. It uses
+  the same window and budget rules as `confirm`, and needs no capability. Use `message`
+  for information in a dialog, `confirm` for an OK / Cancel decision, and `notify` for a
+  non-blocking balloon.
+
+- **Progress bar skins** (`[[contributes.progressBar]]`): draw the status-bar task
+  progress indicator with a package web page. See [Progress bar skins](#progress-bar-skins).
+
+- **Maven build models & runners (`build.read` / `build.run`).** `Project::maven_projects`
+  returns resolved modules, parent/aggregator relationships, declared plugins/mojos, and
+  sync state; `Project::maven_dependencies(pom)` returns the module dependency tree with
+  classifiers, types, optional flags, conflict winners, and local JAR sizes. Under the
+  high-risk `build.run` capability, `host::reload_maven` and `host::run_maven(&MavenRunRequest)`
+  trigger Maven reimport, run/debug goals, or save Maven goal configurations through the
+  IDE's Maven runner, and plugins can subscribe to `"build-synced"` (`EventKind::BuildSynced`)
+  to refresh after sync.
+- **Keyed web editor tabs (`[[contributes.webTabs]]`).** A plugin can declare
+  reusable package web pages under `[[contributes.webTabs]]` (`id`, `title`,
+  optional `icon`/`iconDark`, `web`, optional `frames`, `keepAlive`, `restorable`)
+  and open any number of keyed editor tabs via `host::open_web_tab(&WebTab)`
+  (`views.open-web-tab`) with focus control, split placement (`active`,
+  `split-left`, `split-right`, `split-bottom`, and adjacent-group `beside-left`,
+  `beside-right`, `beside-bottom`), optional JSON `params`, and trailing status
+  dots (`TabBadge`). `host::update_web_tab` updates live tabs (including from
+  background timers/WebSockets), `host::set_web_tab_badge` (API 1.24) renders a
+  compact count/label pill (`1`–`99+` or up to 4 characters) or status dot on
+  the tab strip, `host::close_web_tab` closes a tab by key, and
+  `host::post_tab_message` routes messages to one specific tab instance. Inside
+  the tab page (`?openidea=web-tab`), `openidea.tab` exposes `get()`,
+  `onChange(fn)`, and `close()`, while `ViewEvent::{tab_message, tab_visibility,
+  tab_closed}` deliver per-tab events back to `Views::handle`. See _Web tabs_.
+- **Fixed-port OAuth loopback (`auth.begin-loopback-port`).**
+  `host::begin_loopback_port(path, port)` binds an explicit unprivileged loopback
+  port (`1024..=65535`) on `127.0.0.1` and (best-effort) `[::1]` and returns
+  `http://localhost:<port>/<path>`, for OAuth providers whose registered
+  localhost redirect URI requires a fixed port. Passing `port = 0` chooses an
+  ephemeral port on `127.0.0.1` like `begin_loopback`. On callback arrival,
+  OpenIDEA serves an HTML completion page and brings the invoking window back
+  to focus.
+
+### API 1.22
+
+API 1.22.0 shipped with OpenIDEA 0.1.59. Use `engines.openidea = "^1.22"` and the
+matching SDK. Plugins for 1.21 and earlier keep working. New in 1.22:
+
+- **Hidden commands.** `hidden = true` on a `[[contributes.commands]]` entry keeps
+  the command out of Search Everywhere, the Keymap, the Keymap Reference and the
+  toolbar picker. It stays runnable from everything that names it: gutter, hover
+  and code-lens actions, console links, notification actions, status bar items,
+  `[[contributes.menus]]`, `[[contributes.keymaps]]`, `prepareCommand` and
+  `host::execute_command`. Use it for plumbing commands that need an argument.
+- **`host::pick_at(title, path, line, items)`** (`ui.pick-at`) is `pick` shown
+  as the IDE's native list popup at 0-based `line` of `path` when that file's
+  editor is visible in the calling window; elsewhere it falls back to the centred
+  `pick`. It takes the same `PickItem { key, label, description? }` list and
+  returns the chosen `key` (or `None` when dismissed), which the plugin handles
+  itself — no command declaration is needed. Same rules as `pick`: no capability,
+  the wait is outside the call's budget, and it fails with `invalid` outside a
+  window. An out-of-range line falls back to the centred `pick`.
+
+### API 1.21
+
+API 1.21.0 shipped with OpenIDEA 0.1.58. Use `engines.openidea = "^1.21"` and the
+matching SDK. Plugins for 1.20 and earlier keep working. New in 1.21:
+
+- **Clone sources (`[[contributes.cloneSources]]`).** An entry in the Clone
+  Repository dialog's source list: `id`, `label`, `icon?` (an icon name or a
+  package SVG) and a required `web` page, served and messaged like a web view
+  under the key `cloneSources/<id>`. The page lists the service's repositories
+  and posts `{ "op": "clone-url", "url": … }` when one is picked; the dialog
+  fills its URL field and switches to its normal form, so git runs only when the
+  user confirms. See _Clone sources_.
+- **File-level context `when` keys for `projectView.context`,
+  `editorTab.context`, and `openIn`.** Expressions in those menus receive
+  `resourcePath`, `resourceFilename`, `resourceExtname`, `resourceDir`,
+  `resourceIsDir`, and `resourceSelectionCount`.
+- **Cross-language rename (`rename-provider`).** Declare `"rename"` in
+  `[[contributes.providers]]` and implement `RenameProvider`
+  (`register_plugin!(MyPlugin, rename)`) to participate in `prepare-rename` and
+  cross-file `rename` edits (confined to writable project roots).
+- **Read-only code semantics (`code.semantics`).** In trusted projects,
+  `Project::lsp_definition`, `lsp_type_definition`, `lsp_implementations`,
+  `lsp_references` (capped by `limit`), `lsp_hover_info` and
+  `lsp_document_symbols` ask the running language servers, also for read-only
+  `jdt://` documents. Results outside the project's roots are dropped.
+- **Console links and run output.** `host::set_console_links` makes regex
+  matches in Run and Debug console output clickable; a click runs one of the
+  plugin's declared commands. With the `run.output` capability, plugins
+  subscribed to `run-output` receive the program's output in trusted projects.
+  See _Console links and run output_.
+- **Lazy completion item resolution (`completion-resolve-provider`).** Register
+  `CompletionResolveProvider` (`register_plugin!(MyPlugin, completion_resolve)`)
+  so `completion` returns items with an opaque `data` token and `resolve`
+  fills `detail`, `documentation`, or `additional_edits` lazily when focused;
+  the label and what the item inserts stay as listed, as with LSP
+  `completionItem/resolve`.
+- **Database menus and opening.** Plugins can add items to the context menus
+  of data sources (`database.source.context`), schemas and databases
+  (`database.schema.context`) and columns (`database.column.context`), next to
+  `database.table.context`; each item receives the selected nodes.
+  `Project::database_open_console(source_id, sql, schema)` (`database.schema`)
+  opens the IDE's Query Console with `sql` filled in, not run, and
+  `Project::database_open_table_data(&table)` (`database.query`) opens a
+  table's data grid; both only from a command the user invoked.
+- **Hover-card actions (`decorations.set-actionable`).**
+  `host::set_actionable_decorations` draws the same items as
+  `set_styled_decorations` with up to 4 `actions` on each Markdown hover card.
+  An action runs one of the plugin's declared commands as if from Find Action
+  (the same budget and grants, no new capability) and closes the card.
+  Requires `project.read`. See [Editor decorations](#editor-and-project-snapshots-api-14).
+- **Starting agent tasks (`agents.start-task`).**
+  `host::start_agent_task` creates a new task in the invoking window's project
+  and returns its id, unsent: it opens in the Agents window with the prompt
+  prefilled, focused, for the user to review and send. An optional `fork`
+  continues a recorded native session exactly like `fork_agent_session`.
+  Requires the `agents` capability and a trusted project. See _Forking agent sessions_.
+
 ### API 1.19
 
-API 1.19.0 is in development on `main`. Use `engines.openidea = "^1.19"` and the
+API 1.19.0 shipped with OpenIDEA 0.1.56. Use `engines.openidea = "^1.19"` and the
 matching SDK. Plugins for 1.18 and earlier keep working. New in 1.19:
 
 - **`[capabilities.reasons]`.** One sentence per declared capability on why the
@@ -558,6 +939,17 @@ matching SDK. Plugins for 1.15 and earlier keep working. New in 1.16:
   incomplete again, with the new text, and keeps the language server's list
   (when it was complete) and the other plugins' items. Plugins without the
   export keep one request, then filtering.
+- **Several ghost text variants (API 1.26).** The optional
+  `inline-suggestions-provider` export (world `plugin-inline-suggestions`, SDK
+  `Providers::inline_completions`, registration
+  `register_plugin!(Plugin, providers, inline_completions)`) returns a list of
+  suggestions, best first, cycled with Show Next/Previous Inline Proposal
+  (`⌥]` / `⌥[`). A plugin exporting it is called instead of
+  `providers.inline-completion` for its `inline-completion` kind; the host keeps
+  its first 8. Inline completion lists the language servers' variants first,
+  then every plugin's, without repeats. Plugins are asked alongside the servers;
+  once the servers have variants, plugins still running 500 ms later are
+  cancelled.
 - [Web views](#web-views) can embed other sites: `frames = ["https://…"]` on a
   view, custom editor or editor panel lists the origins, each covered by a
   `net:<host>` capability; the page's `frame-src` holds the ones the user
@@ -836,11 +1228,6 @@ working. New in 1.4:
 - [MCP tools](#plugin-mcp-tools-api-14): manifest schemas, optional
   `mcp-provider` export, trust/confirmation rules and `mcp.stdio-command`.
 
-Small runnable API examples: [blame annotations](official/blame-annotations/),
-[container wrapper](official/container-runner/), [test runner](official/test-runner/)
-and [TODO finder](official/todo-finder/). These demonstrate extension points;
-see [official and community plugins](#81-official-and-community-plugins).
-
 `openidea-plugin new` writes this for you. `Cargo.toml`:
 
 ```toml
@@ -928,16 +1315,22 @@ then run `openidea-plugin check`.
 | `Plugin::activate` / `deactivate`                                                                              | export `lifecycle`                           | Per instance: after a crash or idle reclaim a new one is activated.                                                                                                                                                                                                                                                                                                                                                                         |
 | `TextEditor::document()` → `{version, text}`                                                                   | `editor.text-editor.document`                | `selections()` are those when the command ran (0-based lines, UTF-16 columns).                                                                                                                                                                                                                                                                                                                                                              |
 | `Project::document`, `apply_document_edits`                                                                    | `editor.{document,apply-edits}-at`           | API 1.6: versioned access to an explicitly named open project document from background events. Requires `project.read` and `editor.read`/`editor.write`; stale edits change nothing.                                                                                                                                                                                                                                                        |
-| `WebSocket::{connect,send,drain,close}`                                                                        | `net.websocket-*`                            | API 1.6: project-bound, bounded host-owned WSS transport with secret-filled headers, close state and event-driven wakeups.                                                                                                                                                                                                                                                                                                                  |
+| `WebSocket::{connect,send,send_text,drain,close}`                                                              | `net.websocket-*`                            | API 1.6: project-bound, bounded host-owned WSS transport with secret-filled headers, close state and event-driven wakeups. `send` sends binary frames; `send_text` (API 1.26) sends text frames.                                                                                                                                                                                                                                            |
 | `Project::{upsert_data_source,remove_data_source,data_sources,set_data_source_credential,connect_data_source}` | `database`                                   | API 1.4: owned project sources; requires `database.sources` and trust. See _Database sources_.                                                                                                                                                                                                                                                                                                                                              |
 | `host::mcp_stdio_command()`                                                                                    | `mcp.stdio-command`                          | API 1.4: invoking project bridge argv, `None` while off. No URL/token.                                                                                                                                                                                                                                                                                                                                                                      |
 | `McpProvider::call(tool, arguments, ctx)`                                                                      | export `mcp-provider.call`                   | API 1.4: declared tools under plugin grants and command budget. See _Plugin MCP tools_.                                                                                                                                                                                                                                                                                                                                                     |
 | `host::open_editors()`                                                                                         | `editor.open-editors`                        | API 1.4: invoking window's path/language/dirty/active snapshots; requires `editor.read`. Commands/events of a window only.                                                                                                                                                                                                                                                                                                                  |
 | `host::open_editor(path, selection)`                                                                           | `editor.open`                                | API 1.4: open/select a project file (`project.read`), plugin-dir file, or install-directory file (read-only); same path rules as `views.open-location`. Commands/events of a window only.                                                                                                                                                                                                                                                   |
+| `Project::refresh_line_markers(path)`                                                                          | `editor.refresh-line-markers`                | API 1.24: ask again for line markers in a trusted project, for a project-relative file or all declared languages (`None`). No extra capability.                                                                                                                                                                                                                                                                                             |
+| `Project::refresh_rendered_docs(path)`                                                                         | `editor.refresh-rendered-docs`               | API 1.25: ask again for rendered documentation in a trusted project, for a project-relative file or all open editors of the declared languages (`None`). No extra capability; requires a `rendered-doc` provider declaration.                                                                                                                                                                                                               |
 | `TextEditor::set_selections(ranges)`, `reveal(range)`                                                          | `editor.text-editor`                         | API 1.4: selections or scrolling in this window's already open editor; no capability. Commands/events only, UTF-16 coordinates.                                                                                                                                                                                                                                                                                                             |
 | `host::set_decorations`, `clear_decorations`                                                                   | `decorations.{set,clear}`                    | API 1.4: project-scoped editor annotations cleared on plugin stop. Requires `project.read`.                                                                                                                                                                                                                                                                                                                                                 |
 | `host::set_markdown_decorations`                                                                               | `decorations.set-markdown`                   | API 1.16: the same sets with `markdown_hover` cards; shares set ids and limits with `set_decorations`. Requires `project.read`.                                                                                                                                                                                                                                                                                                             |
 | `host::set_styled_decorations`                                                                                 | `decorations.set-styled`                     | API 1.17: those items with their own `#rrggbb` / `#rrggbbaa` `colors`; `style` may be empty when colors are set; shares set ids and limits with `set_decorations`. Requires `project.read`.                                                                                                                                                                                                                                                 |
+| `host::set_actionable_decorations`                                                                             | `decorations.set-actionable`                 | API 1.21: those items with up to 4 hover-card `actions` per item; each runs one of the plugin's declared commands as if from Find Action and closes the card. Shares set ids and limits with `set_decorations`. Requires `project.read`.                                                                                                                                                                                                    |
+| `host::set_inline_labels`                                                                                      | `decorations.set-labels`                     | API 1.25: short labels (1–8 characters) drawn at a position over the text without moving it, such as jump labels; optional `colors`. Shares set ids and limits with `set_decorations`. Requires `project.read`.                                                                                                                                                                                                                             |
+| `host::set_font_decorations`                                                                                   | `decorations.set-fonts`                      | API 1.26: editor decorations with a `font` override (`family`, `size_percent` 50–200, `weight`, `style`); unset dimensions keep normal styling, empty overrides are dropped, and an out-of-range size fails the call. Shares set ids and limits with `set_decorations`. Requires `project.read`.                                                                                                                                            |
+| `host::set_font_labels`                                                                                        | `decorations.set-label-fonts`                | API 1.26: inline labels with a `font` override for the label text; the characters under it are unchanged. Shares set ids and limits with `set_decorations`. Requires `project.read`.                                                                                                                                                                                                                                                        |
 | `host::set_file_decoration`, `clear_file_decorations`                                                          | `decorations.{set-file,clear-file}`          | API 1.4: project-tree badges/styles. Requires `project.read`.                                                                                                                                                                                                                                                                                                                                                                               |
 | `host::set_file_note`                                                                                          | `decorations.set-file-note`                  | API 1.7: a note after the name in the project tree (one line, at most 200 characters). Requires `project.read`.                                                                                                                                                                                                                                                                                                                             |
 | `host::set_file_icon`, `set_file_icons`                                                                        | `decorations.{set-file-icon,set-file-icons}` | API 1.8: assign one of the plugin's declared `[[contributes.fileIcons]]` icons to a file or plain folder by path (individually or up to 10,000 entries per set). Requires `project.read`.                                                                                                                                                                                                                                                   |
@@ -946,6 +1339,10 @@ then run `openidea-plugin check`.
 | `Project::vcs_log(path, limit)`                                                                                | `vcs.log`                                    | API 1.4: newest first, at most 1000 commits, optional file history. Requires `vcs.read` and trust.                                                                                                                                                                                                                                                                                                                                          |
 | `Project::vcs_blame(path)`                                                                                     | `vcs.blame`                                  | API 1.4: attribution including unsaved editor text. Requires `vcs.read` and trust.                                                                                                                                                                                                                                                                                                                                                          |
 | `Project::build_dependencies(module)`                                                                          | `build.dependencies`                         | API 1.10: the Maven / Gradle dependency graph the IDE resolved, flat, each module a root; nothing is resolved for the call. Requires `build.read` and trust.                                                                                                                                                                                                                                                                                |
+| `Project::sdks(kind)`                                                                                          | `build.sdks`                                 | API 1.21: installed interpreters, JDKs, and toolchains visible to the IDE (optional `kind` filter, `active = true` for the project selection). Requires `build.read` and trust.                                                                                                                                                                                                                                                             |
+| `Project::set_structure(structure)`                                                                            | `project-structure.set`                      | API 1.24: replaces the Project Structure the plugin contributes (roots, excluded folders, libraries, module JDKs) and applies it without a reopen; never written to the settings file. Requires `project.structure` and trust.                                                                                                                                                                                                              |
+| `Project::set_script_libraries(libraries)`                                                                     | `project-structure.set-script-libraries`     | API 1.26: replaces the `.d.ts` / `.js` files, `lib` and global scope the plugin gives JavaScript and TypeScript code without a `tsconfig.json` / `jsconfig.json`; see [Script libraries](#script-libraries-api-126). Requires `project.structure` and trust.                                                                                                                                                                                |
+| `Project::artifacts()`                                                                                         | `build.artifacts`                            | API 1.21: deployable Maven/Gradle WAR artifacts from the build model and Project Structure › Artifacts entries (`id`, `origin`, `tool`). Requires `build.read` and trust.                                                                                                                                                                                                                                                                   |
 | `Project::vcs_diff(path, against)`                                                                             | `vcs.diff`                                   | API 1.4: disk working tree against HEAD/revision, optionally one file. None outside Git; fails above 4 MiB. Requires `vcs.read` and trust.                                                                                                                                                                                                                                                                                                  |
 | `TextEditor::apply_edits(version, edits)`                                                                      | `editor.text-editor.apply-edits`             | One undoable change, only if the document is still at `version` — else `Error::Stale` and nothing changes. `transform_selections` retries once.                                                                                                                                                                                                                                                                                             |
 | `Project::root()`, `read_file(path)`                                                                           | `workspace.project`                          | Absolute or project-relative; `..`/symlinks escaping the root are rejected; UTF-8 only, ≤ 16 MiB; unsaved editor contents win; a missing path is `Error::NotFound`.                                                                                                                                                                                                                                                                         |
@@ -953,9 +1350,12 @@ then run `openidea-plugin check`.
 | `Project::exists(path)`, `stat(path)`                                                                          | `workspace.project`                          | `exists` covers files and directories, hidden and ignored included, without reading content; `stat` gives kind, size and modified time (`Error::NotFound` for a missing path).                                                                                                                                                                                                                                                              |
 | `host::projects()`                                                                                             | `workspace.projects`                         | Every open project (for scheduled work without a window).                                                                                                                                                                                                                                                                                                                                                                                   |
 | `Project::vcs_status()`, `vcs_remotes()`, `vcs_fetch()`                                                        | `vcs`                                        | `vcs_remotes` returns `(name, url)` pairs; fetch runs git, so only in trusted projects (call it inside a task).                                                                                                                                                                                                                                                                                                                             |
+| `Project::vcs_mark_resolved(path)`                                                                             | `vcs.mark-resolved`                          | API 1.26: marks a conflicted file of the project resolved with its content on disk, as the built-in merge editor's Apply does, and refreshes the window. Requires `vcs.write` and trust; see _Merge editors_.                                                                                                                                                                                                                               |
 | `host::pending_commit()`, `host::set_commit_message(revision, text)`                                           | `commit`                                     | The commit being prepared in the calling window and its message; see _Commits_.                                                                                                                                                                                                                                                                                                                                                             |
 | `host::subscribe(kind)`                                                                                        | `events.subscribe`                           | For the session, across idle reclaim (an event activates the plugin). Or declare `on-event:<kind>`.                                                                                                                                                                                                                                                                                                                                         |
+| `host::call_budget()` → `CallBudget`                                                                           | `call-budget.remaining`                      | API 1.26. Whole milliseconds left for the answer and for execution. Reading the clock never extends a deadline. No capability required.                                                                                                                                                                                                                                                                                                     |
 | `host::begin_task(title, cancellable)` → `Task`                                                                | `tasks.begin`                                | Shown with the background tasks; `report`, `is_cancelled`; the call may run 60 s instead of 5 s while it is open; dropping it ends it.                                                                                                                                                                                                                                                                                                      |
+| `host::begin_detached_task(id, title)` → `Result<Task, Error>`                                                 | `tasks.begin-detached`                       | API 1.26. Cancellable progress across calls in the original window.                                                                                                                                                                                                                                                                                                                                                                         |
 | `host::storage::{get, set, delete, keys}`                                                                      | `storage`                                    | Survives restarts; the instance's memory does not. Deleted on uninstall.                                                                                                                                                                                                                                                                                                                                                                    |
 | `host::set_status_item(id, item)`, `remove_status_item`                                                        | `ui`                                         | `text`, `tooltip`, `command` (one of yours, run on click); at most 8; kept while the plugin is idle.                                                                                                                                                                                                                                                                                                                                        |
 | `host::set_window_status_item(id, item)`, `remove_window_status_item(id)`                                      | `ui.{set,remove}-window-status-item`         | API 1.4: window-only override; removed on window close or plugin stop; removing falls back to the global item. Click runs its command in that window.                                                                                                                                                                                                                                                                                       |
@@ -973,26 +1373,35 @@ then run `openidea-plugin check`.
 | `host::read_clipboard()` → `ClipboardContent`                                                                  | `ui.read-clipboard`                          | API 1.11: the clipboard's `text` and `image` (PNG bytes), `None` for what it doesn't hold. Needs `clipboard.read`; only in a command the user ran or a view action, else `denied`. See _Reading the clipboard_.                                                                                                                                                                                                                             |
 | `host::open_url(url)`                                                                                          | `ui.open-url`                                | Opens an `http://` or `https://` URL in the user's default browser.                                                                                                                                                                                                                                                                                                                                                                         |
 | `host::pick(title, items)`, `pick_many`                                                                        | `ui.pick`, `ui.pick-many`                    | Picks key(s) from `PickItem`s, or `None` when dismissed. From a command/event or code-action resolution in its editor window (else `invalid`); waiting is excluded from the budget.                                                                                                                                                                                                                                                         |
+| `host::pick_search(title, initial, multiple, search)`                                                          | `ui.pick-search`, `ui.pick-reply`            | API 1.26. Search and page through remote choices in a window command or event. Returns all chosen keys, or `None` on dismissal.                                                                                                                                                                                                                                                                                                             |
 | `host::input(prompt, value)`                                                                                   | `ui.input`                                   | A one-line text box pre-filled with `value`; `None` when dismissed. Same rules as `pick`.                                                                                                                                                                                                                                                                                                                                                   |
 | `host::input_multiline(prompt, value)`                                                                         | `ui.input-multiline`                         | A multi-line text box pre-filled with `value`; `None` when dismissed; Cmd/Ctrl+Enter confirms. Only from a command or event of a window.                                                                                                                                                                                                                                                                                                    |
 | `host::confirm(title, body)`                                                                                   | `ui.confirm`                                 | OK / Cancel; `true` on OK. Same rules as `pick`.                                                                                                                                                                                                                                                                                                                                                                                            |
+| `host::message(kind, title, body)`                                                                             | `ui.message`                                 | API 1.23: info, warning or error dialog with one OK button. OK / Escape succeeds; request or window cancellation returns an error. Same window and budget rules as `confirm`.                                                                                                                                                                                                                                                               |
 | `host::locale()`                                                                                               | `ui.locale`                                  | The IDE's UI language as a BCP 47 tag (`en`, `fr`, `zh-CN`); no capability. See _Translations_.                                                                                                                                                                                                                                                                                                                                             |
+| `host::appearance()`                                                                                           | `ui.appearance`                              | API 1.26: `Light` or `Dark`, the active theme's appearance as HTML views get it in `data-theme` (High Contrast is `Dark`); follows theme and OS changes; no capability.                                                                                                                                                                                                                                                                     |
 | `host::log(level, msg)`                                                                                        | `log`                                        | IDE log, tagged with the plugin id. `eprintln!` output is logged too and shown when the plugin crashes.                                                                                                                                                                                                                                                                                                                                     |
-| `Project::find_files(glob, limit)`                                                                             | `workspace.project.find-files`               | Project-relative glob (`**/*Mapper.xml`); honours `.gitignore`; at most `limit` paths.                                                                                                                                                                                                                                                                                                                                                      |
+| `Project::find_files(glob, limit)`                                                                             | `workspace.project.find-files`               | Project-relative glob (`**/*Mapper.xml`); honours `.gitignore`; at most `limit` paths. Stops before the call deadline and returns an error instead of trapping when cancelled or timed out.                                                                                                                                                                                                                                                 |
 | `Project::symbols(query, limit)`                                                                               | `workspace.symbols`                          | New in 1.3; `project.read`. Fuzzy in-memory search (no LSP): name, camelCase kind, container and UTF-16 location. Queries ≤ 256 UTF-8 bytes; limits capped at 1000. Snapshot notes below.                                                                                                                                                                                                                                                   |
 | `host::publish_diagnostics(path, items)`                                                                       | `diagnostics.publish`                        | Replaces this plugin's problems for the file (editor squiggles and the Problems view); an empty list clears them.                                                                                                                                                                                                                                                                                                                           |
 | `host::fetch(request)` → `{status, headers, body}`                                                             | `net.fetch`                                  | See _Network_.                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `host::start_fetch(request, timer)` → `PendingResponse`                                                        | `net.start`                                  | API 1.26: `id()`, `poll()`, `cancel()`; the plugin keeps serving calls while the request is in flight. See _Network_.                                                                                                                                                                                                                                                                                                                       |
 | `Project::run_process(program, args, stdin)` → `{code, stdout, stderr}`                                        | `process.run`                                | Only the pinned program of a `process:` grant; runs in the project root of a trusted project; up to 16 MiB of stdout (fails if exceeded); killed when the call is cancelled or times out.                                                                                                                                                                                                                                                   |
 | `host::run_command(cmd, project, stdin)` → `{code, stdout, stderr}`                                            | `process.run-command`                        | API 1.3: same limits as `run_process`, with append-only environment variables; needs the pinned `process:<program>` grant.                                                                                                                                                                                                                                                                                                                  |
 | `host::start(cmd, project)` → `Child`                                                                          | `process.start`                              | API 1.3: `poll(max_bytes)`, `write(text)`, `close_stdin()`, `wait(timeout_ms)`, `kill()`; at most 8 handles; dropping one kills its process.                                                                                                                                                                                                                                                                                                |
 | `host::refresh_view(view)`                                                                                     | `views.refresh`                              | The view (or custom editors) render again; call it when the content changed.                                                                                                                                                                                                                                                                                                                                                                |
 | `host::reveal_view(view)`                                                                                      | `views.reveal`                               | Brings one of your declared `[[contributes.views]]` to the front in the calling window.                                                                                                                                                                                                                                                                                                                                                     |
+| `host::set_view_badge(view, badge)`                                                                            | `views.set-badge`                            | API 1.21: sets (`Some`) or clears (`None`, `""`, `"0"`) the stripe badge of one of your declared `[[contributes.views]]` in the invoking window; no capability required. At most 4 characters (longer values fail with `Invalid`); numeric strings above 99 render as `"99+"`. Cleared on disable, reload, or uninstall, and follows _Show tool window badges_.                                                                             |
 | `host::post_view_message(view, text)`                                                                          | `views.post-message`                         | To the script of the view's `html` body.                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `host::open_terminal(title, program, args)`                                                                    | `views.open-terminal`                        | A terminal tab in the invoking window running the approved `process:<program>` in the project root: output that keeps coming, interactive sessions.                                                                                                                                                                                                                                                                                         |
 | `host::register_run_target(project, target)`                                                                   | `run-targets.register`                       | API 1.4: project-scoped, read-only argv wrapper; requires its process grant, executable pin and project trust; remote projects run on the server.                                                                                                                                                                                                                                                                                           |
 | `host::unregister_run_target(project, id)`                                                                     | `run-targets.unregister`                     | Withdraw this plugin's target; remembered prompt answers remain.                                                                                                                                                                                                                                                                                                                                                                            |
-| `host::start_run(config, args, debug)`                                                                         | `run.start`                                  | API 1.4: start an owned configuration in this window's Run tool window; returns an id, followed by `run-exited`. Approved `process:` program; commands/events only.                                                                                                                                                                                                                                                                         |
+| `host::start_run(config, args, debug)`                                                                         | `run.start`                                  | API 1.4: start an owned configuration in this window's Run tool window; returns an id, followed by `run-started` (API 1.21) and `run-exited`. Approved `process:` program; commands/events only.                                                                                                                                                                                                                                            |
 | `host::start_run_with_options(config, args, options)`                                                          | `run.start-with-options`                     | API 1.18: start an owned configuration with `RunStartOptions` (`debug` and optional per-launch `output_mode`); user-saved override wins over `options.output_mode`, which wins over plugin default.                                                                                                                                                                                                                                         |
+| `host::stop_run(id)`                                                                                           | `run.stop`                                   | API 1.21: stop an active run started from one of this plugin's own configurations (by operation id or run id).                                                                                                                                                                                                                                                                                                                              |
+| `host::upsert_run_configuration(draft)`                                                                        | `run.upsert-configuration`                   | API 1.21: create or update a saved configuration of one of this plugin's own `[[contributes.runConfigTypes]]` in the invoking window; returns the saved configuration id.                                                                                                                                                                                                                                                                   |
+| `host::open_edit_configurations(config_id)`                                                                    | `run.open-edit-configurations`               | API 1.21: open the Run/Debug Configurations dialog in the invoking window, optionally selecting `config_id`.                                                                                                                                                                                                                                                                                                                                |
+| `host::refresh_run_configurations(project)`                                                                    | `run.refresh-configurations`                 | API 1.24: ask the IDE to asynchronously re-list this plugin's dynamic run configurations (`Some(&project)` for a specific trusted project, `None` for the invoking window's trusted project or all matching open trusted projects without a window). Requires `[[contributes.runConfigurations]]` (returns `Invalid` otherwise) and no extra capability; rapid repeated calls are coalesced.                                                |
 | `host::open_terminal_session(key, title, cmd)`                                                                 | `views.open-terminal-session`                | API 1.4: keyed, pinned terminal in this window, append-only env; returns its operation id and later `terminal-exited`.                                                                                                                                                                                                                                                                                                                      |
 | `host::open_terminal_session_in(key, title, cmd, cwd)`                                                         | `views.open-terminal-session-in`             | API 1.18: the same, started in `cwd`, a directory of the project relative to its root.                                                                                                                                                                                                                                                                                                                                                      |
 | `host::write_terminal(key, text)`                                                                              | `views.write-terminal`                       | API 1.4: write only to this plugin's still-running terminal in this window; trusted project, commands/events only.                                                                                                                                                                                                                                                                                                                          |
@@ -1000,6 +1409,7 @@ then run `openidea-plugin check`.
 | `host::reply_content_tab(request_id, reply)`                                                                   | `views.reply-content-tab`                    | API 1.4: reply to an owned action in the originating window. No capability; commands/events only.                                                                                                                                                                                                                                                                                                                                           |
 | `host::open_diff(diff, file_name)`                                                                             | `views.open-diff`                            | API 1.7: two texts in the invoking window's diff viewer; `file_name` (at most 256 characters) picks the highlighting. Commands/events only; each side at most 8 MiB (earlier hosts: 1 MiB), a larger side fails with `Invalid("diff too large: …")`.                                                                                                                                                                                        |
 | `host::open_file_diff(diff, file_name)`                                                                        | `views.open-file-diff`                       | API 1.10: `open_diff` where a side may be `None` (the file doesn't exist there: added or deleted); the viewer shows the other side alone. Both `None` fails with `Invalid`.                                                                                                                                                                                                                                                                 |
+| `host::open_file_diff_at(diff, file_name, line, side)`                                                         | `views.open-file-diff-at`                    | API 1.24: `open_file_diff` scrolled to zero-based `line` of `side` (`ReviewSide::Left` / `Right`); a line past the end shows that side's last line.                                                                                                                                                                                                                                                                                         |
 | `RunConfigurations::configurations(root)`                                                                      | export `run-configurations.configurations`   | API 1.4: optional `plugin-run-configurations` world; SDK registration `run_configurations`. Full project list, refreshed on configuration listing.                                                                                                                                                                                                                                                                                          |
 | `LaunchConfigurations::launch_configurations(root)`                                                            | export `launch-configurations`               | API 1.9: optional `plugin-launch-configurations` world; SDK registration `launch_configurations`. The same list with `env` and `debugger`; preferred over `run-configurations`.                                                                                                                                                                                                                                                             |
 | `ExecutionConfigurations::execution_configurations(root)`                                                      | export `execution-configurations`            | API 1.18: optional `plugin-execution-configurations` world; SDK registration `execution_configurations`. Adds a default `output_mode` (`Pipes` or `Pty`); preferred over `launch-configurations` and `run-configurations`.                                                                                                                                                                                                                  |
@@ -1010,6 +1420,8 @@ then run `openidea-plugin check`.
 | `host::setting(key)`, `setting_bool`, `setting_string`, `setting_number`                                       | `settings.get`                               | The user's value (project over global) or the schema's default.                                                                                                                                                                                                                                                                                                                                                                             |
 | `host::open_settings(page)`, `open_permissions()`                                                              | `settings.open`, `settings.open-permissions` | API 1.19: Settings at the plugin's node (`None`) or one of its pages; at its permissions in Settings › Plugins. Commands and events only.                                                                                                                                                                                                                                                                                                   |
 | `host::fork_agent_session(agent, session_id, cwd)` → `String`                                                  | `agents.fork-session`                        | API 1.18: fork a recorded native agent session (`claude`, `codex`, or `copilot`) into a new task in the invoking window's project, returning the new task id. Requires the `agents` capability and project trust; the session must belong to the project and have been recorded in `cwd`. The host builds the fork invocation; Claude forks under a host-chosen id, while Codex and Copilot assign their own. See _Forking agent sessions_. |
+| `host::start_agent_task(task)` → `String`                                                                      | `agents.start-task`                          | API 1.21: create a new task in the invoking window's project, returning its id. The task is unsent: it opens in the Agents window with the provider selected and the prompt prefilled, focused, for the user to review and send. `task.fork` continues a recorded session exactly like `fork-session`. Requires the `agents` capability and project trust. See _Forking agent sessions_.                                                    |
+| `host::agent_usage_limits(provider)` → `Vec<AgentUsageLimit>`                                                  | `agents.usage-limits`                        | API 1.24: read the latest usage-limit windows reported by `provider` in a session for the configured account (without polling upstream endpoints). Returns an empty list when none were reported or after sign-out / account change. Subscribe to `agent-limits-changed` (JSON `{provider}`) to be notified of updates. Requires `agents.limits`.                                                                                           |
 
 `Project::symbols` reads the current in-memory index: results may be partial
 while indexing, and locations can lag unsaved edits. Normal saves and filesystem
@@ -1036,7 +1448,39 @@ and preserves complete characters. Disabling, unloading, reclaiming or stopping 
 plugin ends its children, as does closing the window that started them.
 
 `run-command` receives an optional string argument: `executeAction("plugin.<plugin id>.<command id>", "arg")`
-from another feature, or nothing when run from Search Everywhere / a shortcut. `ctx.selected_paths()` lists the files and folders a Project view or editor tab menu ran the command on (the argument is the first of them); it is empty otherwise. No capability is needed.
+from another feature. `ctx.selected_paths()` lists the files and folders a Project view, editor tab, `changes.context` or `git.log.changes.context` menu ran the command on (the argument is the first of them). A shortcut for a `projectView.context` resource command also receives the selected paths while the Project view has focus. Without a supplied selection, the list is empty. No capability is needed. For Git menus (`git.branches.popup`, `git.branch.context`, and API 1.26 `git.log.context`), `ctx.git_action_context()` returns the captured repository roots and optional branch under `vcs.read`, and `ctx.git_action_commits()` (`invocation.git-action-commits`, API 1.26) returns the selected commits (`repository`, full lowercase `hash`, `subject`) in display order (newest first).
+
+### Searching beyond a fixed list (API 1.26)
+
+Use `host::pick_search` in a window command or event when only the plugin can
+look up more candidates. For a fixed list, keep using `pick` or `pick_many`.
+
+```rust
+let chosen = host::pick_search("Reviewers", &recent, true, |text, cursor| {
+    let page = directory.search(text, cursor)?;
+    Ok(PickPage {
+        items: page.people.iter().map(|p| PickItem::new(&p.id, &p.name)).collect(),
+        next: page.next_cursor,
+    })
+})?;
+if let Some(keys) = chosen {
+    set_reviewers(keys)?;
+}
+```
+
+The initial list contains candidates, not preselected answers. The host
+filters loaded items immediately and requests a page after a pause in typing
+a non-empty query. Return stable keys across queries (up to 5,000 distinct
+keys per session). A continuation is passed back on **Load more**. Errors
+are shown for retry, so use user-facing messages without secrets. In a
+multi-select picker, Enter toggles the active row and Ctrl/Cmd+Enter confirms
+all checked keys, even hidden ones. Escape returns `None`.
+
+The SDK drives `ui.pick-search` and `ui.pick-reply` on the same plugin call.
+Only time waiting for the user is excluded from its budget. Lookups use the
+plugin's existing permissions. Superseding a query cancels its HTTP request
+and discards late results. In SDK tests, queue lookups with `queue_pick_query`
+before `answer_next_prompt`. See the `pick-at` fixture's `pick-search` command.
 
 ### Reading a file's bytes
 
@@ -1057,6 +1501,12 @@ adds the two ways to the bytes:
 ```rust
 let bytes = project.read_bytes(&doc.path)?;  // the PDF's exact bytes
 ```
+
+For a large or growing file, `host::fs::read_range(path, offset, max)`
+(`fs.read-range`, API 1.23) reads up to 16 MiB per call from disk using the
+same grants as `fs::read_bytes`. Each result includes the byte offset, the
+bytes read and the size of the opened file before reading. At or past EOF,
+the result has no bytes and its offset equals that size.
 
 ### Requests to a language server (API 1.9)
 
@@ -1157,9 +1607,13 @@ for (i, node) in graph.iter().enumerate() {
 }
 ```
 
-| SDK                                   | WIT                                   | Notes                                         |
-| ------------------------------------- | ------------------------------------- | --------------------------------------------- |
-| `Project::build_dependencies(module)` | `build.dependencies(project, module)` | A flat `list<dependency-node>`, modules first |
+| SDK                                   | WIT                                         | Notes                                                                                                                      |
+| ------------------------------------- | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `Project::build_dependencies(module)` | `build.dependencies(project, module)`       | A flat `list<dependency-node>`, modules first                                                                              |
+| `Project::sdks(kind)`                 | `build.sdks(project, kind)`                 | API 1.21: `list<sdk-info>` installed SDKs/toolchains, optional `kind` filter                                               |
+| `Project::set_structure(structure)`   | `project-structure.set(project, structure)` | API 1.24: replaces the plugin's Project Structure contribution; empty clears it                                            |
+| `Project::set_script_libraries(libs)` | `project-structure.set-script-libraries`    | API 1.26: replaces the script libraries for JavaScript and TypeScript code; empty clears them                              |
+| `Project::artifacts()`                | `build.artifacts(project)`                  | API 1.21: `list<artifact-info>` build-model WAR modules and Project Structure › Artifacts entries (`id`, `origin`, `tool`) |
 
 - WIT records can't nest, so the graph is a flat list. Each module is a root
   (`parent` none, empty `scope`) — a Maven module by its `groupId:artifactId`, a
@@ -1277,6 +1731,36 @@ host::set_console_rules(&[
 In tests, `MockHost::console_rules()` returns the last list set. The mock checks
 the count and pattern length only, not the complexity.
 
+### Console links and run output (API 1.21)
+
+**Links.** `host::set_console_links(&[ConsoleLinkRule])` (WIT
+`ui.set-console-links`) turns matches of each rule into a link in Run and Debug
+console output, the way IDEA's console filters do. Clicking one runs the rule's
+`command`, which must be one the plugin declares under
+`[[contributes.commands]]`, with the JSON argument
+`{ "text": <the match>, "line": <the whole line>, "argument": <the rule's argument or null> }`.
+
+```rust
+host::set_console_links(&[
+    ConsoleLinkRule::new(r"sqlId=\w+", "show-sql").tooltip("Show the SQL").style("underline"),
+])?;
+```
+
+Patterns, colours and styles follow the highlight rules above (at most 100
+rules, the shared regex syntax, palette colour names). A built-in link (a file
+path or URL) wins where a plugin match overlaps it. Like highlight rules, links
+need no capability and go away when the plugin stops; `&[]` removes them.
+
+**Output.** A plugin granted the `run.output` capability that subscribes to
+`EventKind::RunOutput` receives `run-output` events (JSON
+`{ runId, configId, stream, text }`) for runs and debug sessions started in
+trusted projects. For a run, `runId` is `run-<n>`, `configId` its
+configuration and `stream` `stdout`, `stderr` or `system`; for a debug session,
+`runId` is `debug-<n>`, `configId` is null and `stream` is the debug adapter's
+output category (`stdout`, `stderr`, `console`, …). Each chunk is
+cut to 16 KiB. Runs started before any plugin subscribed are not followed, and a
+run whose plugin never subscribes costs nothing.
+
 ### Forking agent sessions (API 1.18)
 
 `host::fork_agent_session(agent, session_id, cwd)` (`agents.fork-session`) continues a
@@ -1293,6 +1777,15 @@ Requires the `agents` capability (granted like other capabilities, listed separa
 its purpose) and a trusted project. Without the grant the call returns `error::denied`.
 An unknown session, a malformed id, a session another task already holds, or a `cwd` that
 does not match the recording is an invalid or not-found error, not a fork.
+
+API 1.21 adds `host::start_agent_task(&NewTask)` (`agents.start-task`): a new task in the
+invoking window's project, returning its id. The host does not send the prompt. The task is
+created unsent and opens in the Agents window with the provider selected and the prompt in
+its message field, focused, for the user to review and send. `NewTask` carries `provider`,
+`prompt` and an optional `fork` (`RecordedSession { session_id, cwd }`); with `fork`, the
+recorded session is validated and continued exactly as `fork_agent_session` does, the host
+building the invocation itself. The same `agents` capability and a trusted project are
+required; without the grant the call returns `error::denied`.
 
 ### Database table menus and schema inspection (API 1.20)
 
@@ -1312,6 +1805,16 @@ management continues to require `database.sources` independently. Requests are
 cancellable, bounded by the I/O timeout and limited to 4096 entries per collection.
 See the [database guide](../docs/en/plugins/guides/database.mdx) for a complete manifest
 and Rust example; generating files additionally requires `project.write`.
+
+API 1.21 extends `database` with schema discovery under `database.schema`:
+
+- `Project::connected_data_sources()` (`database.connected-sources`): non-secret identity of currently connected project sources in the invoking window.
+- `Project::database_schemas(source_id)` (`database.list-schemas`): schemas of an already-connected source.
+- `Project::database_tables(source_id, schema)` (`database.list-tables`): table/view summaries (`name`, `kind`, `comment`) of an already-connected schema.
+
+API 1.21 also adds SQL statement execution under the separate high-risk `database.query` capability in trusted projects:
+
+- `Project::database_execute_query(source_id, sql, max_rows)` (`database.execute-query`): runs SQL on an already-connected source (clamping `max_rows` to `1..=1000`, cell text to `8192` UTF-16 units, honoring `read_only` sources, cancellation, and I/O timeout). Neither schema discovery nor query execution ever connects a disconnected source or returns credentials.
 
 ### Syntax decorations (API 1.20)
 
@@ -1486,12 +1989,50 @@ API 1.16 adds `set_markdown_decorations`: the same items, limits and set ids, wi
 code highlighting and safe links) while the pointer rests on the range or its
 `after` label. `hover` remains the plain-text fallback. API 1.17 adds
 `set_styled_decorations`: those items plus `colors` (`foreground` / `background`,
-each `#rrggbb` or `#rrggbbaa`). Palette styles follow the theme; use colors only
-when the user chose them (or the plugin's own data defines them), since they do not
-adapt to light and dark themes. The line-end `after` label takes the foreground only. A plugin that pushes
+each `#rrggbb` or `#rrggbbaa`). Palette styles follow the theme, and the `warning`,
+`error` and `typo` marks also follow the color scheme's Error / Warning / Typo Bold and
+Italic attributes like diagnostics; their line-end `after` labels keep the surrounding
+text's weight and slant. Use colors only when the user chose them (or the plugin's own
+data defines them), since they do not adapt to light and dark themes. The line-end
+`after` label takes the foreground only. A plugin that pushes
 labels when a file is opened or focused should subscribe to
 `file-opened`/`editor-focused` and call `clear_decorations` when its data no
 longer applies; the host already bounds what a set can carry.
+
+API 1.21 adds `set_actionable_decorations`: those items plus `actions`, up to 4 buttons on
+the Markdown hover card. Each action names one of the plugin's declared commands and runs it
+exactly as if the user ran it from Find Action — the same budget and already-granted
+capabilities, no new capability — then closes the card; an action whose document, project or
+plugin snapshot changed since the card was placed (or last republished) does not run, and an
+undeclared command fails the call. A `label` is 1–64 bytes without control characters, a
+`tooltip` at most 256 bytes, an `argument` at most 4 KiB; `icon` is a registered icon name or
+a declared manifest SVG path. Set ids, limits and `clear_decorations` are shared with
+`set_decorations`. With `^1.26` an item takes up to 8 actions: the card shows up to 4 as
+buttons and, with more, the first 3 and a **More Actions** button whose menu lists the rest
+in order. More than 4 actions under an older `engines.openidea` fail the call.
+
+API 1.25 adds `set_inline_labels`: short labels drawn at a `position` over the text, for
+jump labels such as EasyMotion's. A label covers the characters under it instead of pushing
+them aside, so hundreds of them leave the layout and the caret where they were. Each `text`
+is one line of 1–8 characters; `colors` work as for `set_styled_decorations`, and without
+them the label takes the accent. Set ids, limits and `clear_decorations` are shared with the
+other editor decorations. A plugin cannot read single keystrokes, so the example
+(`crates/ide-plugin/tests/fixtures/easymotion`) asks for the label with `host::input`.
+
+API 1.26 adds `set_font_decorations` and `set_font_labels`: the same editor items and
+inline labels plus a `font` (`DecorationFont { family, size_percent, weight, style }`).
+`family` is `editor` (the editor font), `monospace` or `ui`; `size_percent` is 50–200;
+`weight` is `normal`, `medium`, `semibold` or `bold`; `style` is `normal` or `italic`.
+Unset dimensions keep the decoration's normal styling, an empty override is dropped, and a
+size outside 50–200 rejects the call and stores nothing. An editor item may leave `style`
+empty when it has colors or a font. For marks and `after` labels the override applies to the
+annotation text; for inline labels it applies to the `::before` label only. The
+`after` label still receives only the foreground color, while typography applies to both
+the mark and the label. Set ids, limits and `clear_decorations` are shared with the other
+editor decorations.
+
+The example fixture (`crates/ide-plugin/tests/fixtures/decorations`) shows partial overrides
+and a label with typography.
 
 The new Git reads run on the project machine, require a trusted open project and
 `vcs.read`, and disable repository-configured helpers, textconv and external diff
@@ -1504,25 +2045,36 @@ log/blame return empty lists and diff returns `None`.
 
 ### Events
 
-| Kind                    | Capability     | Delivered                                                                                                                                  |
-| ----------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `document-changed`      | `events`       | API 1.6: a committed local edit as versioned UTF-16 replacements; `subscribe-paths` only, also needs `project.read` and `editor.read`      |
-| `websocket-ready`       | `events`       | API 1.6: a bounded host-owned WebSocket has frames or a final close state to drain                                                         |
-| `file-opened`           | `events`       | a file opens in an editor                                                                                                                  |
-| `file-closed`           | `events`       | API 1.4, `Event::Other`: JSON path string                                                                                                  |
-| `settings-changed`      | `events`       | API 1.4, `Event::Other`: JSON array of this plugin's changed setting keys (effective values)                                               |
-| `extensions-changed`    | —              | API 1.5, `Event::Other`: JSON array of this plugin's extension points whose contributions changed                                          |
-| `input-mode-changed`    | `events.input` | API 1.4, `Event::Other`: JSON `{path, mode, sub}` on focused Vim mode changes; `ctx.editor()` includes the document and current selections |
-| `files-changed`         | `events`       | debounced created, modified and removed paths in open projects (API 1.3)                                                                   |
-| `file-saved`            | `events`       | after the file is written                                                                                                                  |
-| `editor-focused`        | `events`       | the focused editor changes (path, or none)                                                                                                 |
-| `vcs-changed`           | `events`       | a repository's state changed (commit, checkout, fetch…; its root)                                                                          |
-| `action-performed`      | `events.input` | an IDE action ran: id, title, source (keyboard, menu, toolbar…), shortcut                                                                  |
-| `project-closed`        | `events`       | API 1.18: a project was closed or detached; JSON root path string (`Event::ProjectClosed`)                                                 |
-| `watched-files-changed` | `events`       | API 1.18: paths watched with `host::watch_paths` changed; JSON like `files-changed` with absolute paths (`Event::WatchedFilesChanged`)     |
-| `scheduled`             | —              | the `on-schedule` period elapsed                                                                                                           |
+| Kind                     | Capability     | Delivered                                                                                                                                                  |
+| ------------------------ | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `document-changed`       | `events`       | API 1.6: a committed local edit as versioned UTF-16 replacements; `subscribe-paths` only, also needs `project.read` and `editor.read`                      |
+| `websocket-ready`        | `events`       | API 1.6: a bounded host-owned WebSocket has frames or a final close state to drain                                                                         |
+| `file-opened`            | `events`       | a file opens in an editor                                                                                                                                  |
+| `file-closed`            | `events`       | API 1.4, `Event::Other`: JSON path string                                                                                                                  |
+| `settings-changed`       | `events`       | API 1.4, `Event::Other`: JSON array of this plugin's changed setting keys (effective values)                                                               |
+| `extensions-changed`     | —              | API 1.5, `Event::Other`: JSON array of this plugin's extension points whose contributions changed                                                          |
+| `input-mode-changed`     | `events.input` | API 1.4, `Event::Other`: JSON `{path, mode, sub}` on focused Vim mode changes; `ctx.editor()` includes the document and current selections                 |
+| `input-method-changed`   | `events.input` | API 1.25, `Event::Other`: JSON `{language, hkl, imeOpen}` when the OS keyboard layout or IME state changes on Windows, and once when subscribing           |
+| `problems-changed`       | `events`       | problems changed; re-read all problems with `host::problems(None)`                                                                                         |
+| `problems-changed-paths` | `events`       | API 1.26, `Event::ProblemsChangedPaths`: JSON `{paths, full}`; up to 256 deduplicated in-project paths, or `full: true` to re-read all problems            |
+| `files-changed`          | `events`       | debounced created, modified and removed paths in open projects (API 1.3)                                                                                   |
+| `file-saved`             | `events`       | after the file is written                                                                                                                                  |
+| `editor-focused`         | `events`       | the focused editor changes (path, or none)                                                                                                                 |
+| `vcs-changed`            | `events`       | a repository's state changed (commit, checkout, fetch…; its root)                                                                                          |
+| `action-performed`       | `events.input` | an IDE action ran: id, title, source (keyboard, menu, toolbar…), shortcut                                                                                  |
+| `project-closed`         | `events`       | API 1.18: a project was closed or detached; JSON root path string (`Event::ProjectClosed`)                                                                 |
+| `watched-files-changed`  | `events`       | API 1.18: paths watched with `host::watch_paths` changed; JSON like `files-changed` with absolute paths (`Event::WatchedFilesChanged`)                     |
+| `project-tree-expanded`  | `events`       | API 1.21: Project view folders expanded, as a JSON array of absolute paths (`Event::Other`); once with the folders already open when the plugin subscribes |
+| `scheduled`              | —              | the `on-schedule` period elapsed                                                                                                                           |
 
-Events are batched: a running plugin gets them within a fraction of a second,
+Vim `input-mode-changed` and OS `input-method-changed` flush the frontend queue
+and wake the event pump. Their subscribers bypass the idle delay. A subsequent
+mode change does not cancel the previous mode handler. While a delivery is
+outstanding for a plugin and window, later transitions wait in the bounded event
+queue. At capacity the latest mode is retained. Delivery is asynchronous, so a key
+may still arrive before a handler finishes.
+
+Most events are batched. A running plugin gets them within a fraction of a second,
 an idle one collects them for 2 s before it is woken, so frequent events
 (Key Promoter's actions) don't keep it alive. `files-changed` is already debounced
 by the project's watcher (100 ms quiet period, at most 1 s during a continuous
@@ -1539,6 +2091,19 @@ The Rust SDK exposes `Event::FilesChanged(FilesChanged)` and
 Subscribe with `host::subscribe(EventKind::FilesChanged)` or
 `activation = ["on-event:files-changed"]`. Plugins using this event must declare
 `engines.openidea = "^1.3"`.
+
+API 1.26 adds `problems-changed-paths` (`Event::ProblemsChangedPaths`, activation
+`on-event:problems-changed-paths`). Its JSON is `{paths, full}`: `paths` names up to 256
+deduplicated files inside the invoking window's project whose problems changed, so a plugin
+can call `host::problems(Some(path))` for just those files; `full: true` means the host
+cannot name them (a burst above 256, an unresolvable or outside path, a post without a
+window, or a legacy frontend event) and the plugin should read everything with
+`problems(None)`. The host advertises `problems-changed` alongside it so older frontends
+keep sending the payload-less event; a path subscriber receives a legacy-only event as
+`{paths: [], full: true}`, and a legacy subscriber receives `problems-changed` when a paths
+payload arrives. Repeated notifications coalesce in the queue to one bounded paths union and
+at most one legacy event, and are exempt from the queue overflow cap. Requires `events` and
+`engines.openidea = "^1.26"`.
 
 Kinds are names (`subscribe` takes a string), so later IDEs add kinds without
 a new API: an IDE refuses a kind it doesn't know with `invalid`, and a kind
@@ -1643,6 +2208,10 @@ headers go with the handshake (secret placeholders are expanded by the host);
 `Host`, `Connection`, `Upgrade` and `Sec-WebSocket-*` belong to the handshake and
 are rejected. An empty subprotocol requests none; otherwise the server must
 accept it. A plugin may hold eight connections; dropping the handle closes it.
+`send` sends a binary frame; since API 1.26, `send_text` sends a text frame, for
+servers that only accept text (JSON-RPC, Socket.IO, many chat relays). Both share
+the outgoing queue and keep their order. Incoming text and binary frames both
+arrive as bytes.
 
 Incoming frames use a separate bounded FIFO. Activate on
 `on-event:websocket-ready`, then call `drain`; the returned batch includes the
@@ -1651,7 +2220,8 @@ connection instead of reporting delivery or growing memory. Connections are
 removed on disconnect, plugin stop or transport failure.
 
 Native plugin tests use the same `WebSocket` wrapper with `MockHost`. Inspect
-opened connections and outbound frames with `websockets`, queue an inbound
+opened connections and outbound frames with `websockets` (`sent` holds binary
+frames, `sent_text` text frames), queue an inbound
 binary frame with `push_websocket_message`, and finish the peer side with
 `close_websocket`. The mock expands declared secret placeholders, enforces the
 network grant and project binding, and reports
@@ -1682,6 +2252,10 @@ window or the Commit dialog (API 1.3, `engines.openidea = "^1.3"`):
   blocks, against HEAD; 1 MiB in all, then `truncated`), plus the message,
   Amend and a `revision`. Unsaved editors of those files are saved first, as
   Commit does; nothing is staged or committed. `None` without a repository.
+- **Selecting files to commit.** `host::execute_command("vcs.commit", Some(arg))`
+  (`ide.commands`) accepts either a single path or a JSON array of paths
+  (for example `serde_json::to_string(&paths)?`) to check exactly those files
+  in the Commit tool window (pass `"[]"` to uncheck all files).
 - **The message.** `host::set_commit_message(revision, text)` (`vcs.write`)
   replaces it only while the draft is still at `revision`. If the user typed
   or changed the included changes meanwhile, it fails with `Error::Stale` and
@@ -1706,6 +2280,147 @@ with the check's id and the draft. Problems (`message`, `location?`) stop the
 commit and show beside the message with the check's title, until the user
 changes it or chooses Commit Anyway. A check that fails, times out or lacks
 `vcs.read` is reported as a problem too.
+
+### Script libraries (API 1.26)
+
+Scripts that run inside a host application use globals no file of the project
+declares. `Project::set_script_libraries` (`project-structure.set-script-libraries`)
+adds them to code insight without writing a `jsconfig.json`:
+
+```rust
+let types = format!("{}/host.d.ts", host::fs::plugin_dir()?);
+host::fs::write_file(&types, include_str!("../types/host.d.ts"))?;
+project.set_script_libraries(&ScriptLibraries {
+    files: vec![types],
+    lib: vec!["ES2020".into()], // no DOM
+    shared_globals: true,
+})?;
+```
+
+- `files`: absolute `.d.ts` / `.js` files, at most 1,000 and 4 MiB of `.js`. Only
+  files the plugin may read: its plugin or install directory, an `fs.read` grant,
+  or this project with `project.read`.
+- `lib`: names as in `compilerOptions.lib`; empty keeps the default, with the DOM.
+- `shared_globals`: files without `import` / `export` see each other's globals.
+
+They apply to folders without a `tsconfig.json` / `jsconfig.json`, where the
+IDE registers the sources with tsserver itself; others are left alone. Folders
+too large for that (over 10,000 source files or 16 MiB of JavaScript) get none.
+Several plugins' libraries are merged: all files, all `lib` names, and one
+global scope if any plugin asks for it.
+
+A call replaces the plugin's libraries and updates the running server; an edited
+file is read again without a call. An empty `ScriptLibraries` clears them. They
+are kept in memory while the project is open, also after the idle plugin is
+unloaded, and go when the plugin is disabled (for that project too), reloaded or
+uninstalled. Set them when a project opens. In a remote project the plugin runs
+on the server, and the paths are the server's.
+
+It needs `project.structure` and a trusted project. The sample is
+`crates/ide-plugin/tests/fixtures/script-libraries`; `MockHost::script_libraries`
+returns what a test set.
+
+### Merge editors (API 1.26)
+
+A plugin can provide the editor that resolves merge conflicts
+(`engines.openidea = "^1.26"`):
+
+```toml
+[capabilities]
+required = ["vcs.write"]
+
+[[contributes.commands]]
+id = "open-merge-editor"
+title = "Resolve in Merge Editor"
+
+[[contributes.mergeEditor]]
+command = "open-merge-editor"         # one of the plugin's commands
+when = "resourceExtname != .lock"      # optional
+```
+
+A plugin declares at most one merge editor, and needs `wasm`. Installing or
+updating the plugin changes nothing: the built-in merge editor stays until the
+user picks the plugin in Settings › Version Control › Confirmation › Merge
+editor, where every enabled plugin with a merge editor is listed. From then on,
+everything that resolves a conflict in a file (Merge… in the Conflicts dialog,
+Resolve conflicts… above a conflicted file in the editor) runs `command`. It
+gets the conflicted file's absolute path both as its argument and as
+`Invocation::selected_paths()`. `when` is evaluated with that file as the
+resource (`resourcePath`, `resourceFilename`, `resourceExtname`); when it is
+false, or the chosen plugin is disabled, uninstalled or no longer declares a
+merge editor, the built-in merge editor opens.
+
+The command usually opens a web tab (_Web tabs_) with the versions it reads
+itself (`host::process`, `Project::read`). When the user applies the result,
+write the file, then call `Project::vcs_mark_resolved(path)`: it does what the
+built-in editor's Apply does. Git stages the file, Subversion runs
+`svn resolve --accept working`; the Conflicts dialog and the Commit window
+refresh, and the Conflicts dialog comes back while the repository has other
+conflicted files. `path` (absolute or project-relative) must be inside the
+project and in conflict, otherwise the call fails with `Error::Invalid` and
+nothing is staged. It needs `vcs.write` and a trusted project.
+
+```rust
+fn run_command(&mut self, id: &str, _ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    if id == "open-merge-editor" {
+        let path = arg.ok_or("no conflicted file")?;
+        open_my_merge_tab(path)?;
+    }
+    Ok(None)
+}
+
+// When the user clicks Apply in the tab:
+fn apply(project: &Project, path: &str, result: &str) -> Result<(), Error> {
+    project.write_file(path, result)?;
+    project.vcs_mark_resolved(path)
+}
+```
+
+In tests, `MockHost::set_conflicts` lists the files in conflict and
+`MockHost::resolved_conflicts` returns those the plugin marked resolved.
+
+### URL handlers (API 1.26)
+
+`[[contributes.urlHandlers]]` lets an enabled plugin open matching
+`http:`/`https:` content links clicked in the IDE (Agent chat, Markdown/RST
+previews, code editors, hover/Quick Docs, and Run/Debug/Logcat/Notebook
+output) inside a plugin tab instead of launching the system browser. Sign-in
+and OAuth links, terminal sign-in sessions, DevTools, deployment URLs, and
+IDE/plugin-initiated `host::open_url` calls always go straight to the browser:
+
+```toml
+[[contributes.commands]]
+id = "open-url"
+title = "Open Slack Link"
+hidden = true
+
+[[contributes.urlHandlers]]
+hosts = ["slack.com", "*.slack.com", "files.slack.com"]
+pathPrefixes = ["/archives/", "/client/", "/docs/", "/canvas/", "/files/"]
+command = "open-url"
+
+[capabilities.reasons]
+"url.handle:*.slack.com" = "Opens clicked Slack channels, threads, and Canvases inside OpenIDEA."
+```
+
+`hosts` lists exact hostnames or single-level leading-subdomain wildcards
+(`"*.example.com"`; bare `"*"` and top-level wildcards such as `"*.com"` are
+rejected). Each declared host automatically derives a medium-risk
+`url.handle:<host>` permission shown during install consent, re-prompted when
+an update adds new hosts, and individually toggleable in **Settings › Plugins ›
+Permissions** (declining a host leaves the rest of the plugin working).
+`pathPrefixes` is optional and restricts matching to URL paths starting with
+one of the declared prefixes. When a matching content link is clicked and its
+host permission is granted, the IDE runs `command` with the clicked URL as its
+string argument:
+
+- Returning `Ok(None)` (or any string other than `"unhandled"`) claims the link.
+- Returning `Ok(Some("unhandled".into()))`, failing, or exceeding the short
+  click timeout (2 seconds, cancelling the request) falls back cleanly to the
+  next matching handler or the system browser.
+- Right-clicking a link offers **Open in Browser** outside plugins, and URLs
+  opened via `host::open_url` go directly to the browser without invoking
+  handlers.
 
 ### Providers
 
@@ -1801,8 +2516,26 @@ it, with the same prompts and editor window as `resolve_code_action`. File actio
 the tool that found them (`source`) and be `unnecessary` (faded) or
 `deprecated` (struck through).
 Editor providers run under the edit-path budget: 50 ms, after which the
-result is dropped, and an interruption at 500 ms. Every plugin providing a
-kind is asked at the same time, so each has the whole budget.
+result is dropped, and an interruption at 500 ms. Navigation the user asked
+for (`definition`, `implementation`, `type-definition`) has 500 ms and 2 s
+instead; `implementation` for gutter markers keeps the edit-path budget. Every plugin providing a
+kind is asked at the same time, so each has the whole budget. When a
+plugin's `line-markers` call is dropped, the editor keeps the markers it
+shows from that plugin until the next edit or plugin event asks it again. Saving
+a file also asks `line-markers` again in the visible editors of the same
+project root whose language a plugin declares along with the saved file's
+(hidden tabs ask once shown), so markers built from other files follow their
+saved changes.
+
+With `engines.openidea = "^1.24"`, a `line-markers` provider can answer from its
+cache and call `project.refresh_line_markers(Some("src/main.rs"))?` when a timer,
+command or other event updates that cache. Pass `None` for every language the
+plugin declares for line markers in that project. In each window, including
+remote windows, matching visible editors ask their providers again after the
+usual 400 ms debounce. Hidden tabs wait until shown. Existing markers stay
+until an answer arrives. The call requires project trust and returns `invalid`
+if the plugin declares no `line-markers` provider. See the
+[`timers` fixture](../crates/ide-plugin/tests/fixtures/timers/src/lib.rs).
 
 Providers run in the plugin's one instance, with its commands, events and
 views: they see the same memory (Checkstyle answers quick fixes from the
@@ -1856,6 +2589,78 @@ The host asks the language server and the plugins together, under the
 edit-path budget, and shows the server's hover first, then each plugin's
 below a rule. `range`, when given, is the text the hover describes (used when
 the server names none). At most 64 KiB of Markdown per plugin.
+
+#### Deferred mouse-hover documentation
+
+Use the opt-in `hover-append` provider (API 1.24) for work that may take longer
+than the edit-path budget, such as translating documentation. It runs only
+after the original mouse tooltip is visible; the existing `hover` provider and
+explicit Quick Documentation (F1) are unchanged.
+
+```toml
+[capabilities]
+optional = ["code.semantics"]
+
+[[contributes.providers]]
+kinds = ["hover-append"]
+languages = ["java"]
+```
+
+Register with `register_plugin!(MyPlugin, hover_append)` and implement
+`openidea_plugin::hover_append::HoverAppendProvider`. The callback receives up
+to 16 KiB of unmerged language-server markup and its language, not the editor
+buffer, file path or other providers' hover content. Return up to 16 KiB of
+Markdown to append, or `None`. Only enabled plugins with the
+`code.semantics` grant in a trusted project are called (up to four providers).
+Network calls still need the corresponding network grants. Provide an
+explicit opt-in of your own before sending documentation to a service.
+The host bounds the background call and drops results for closed or stale hovers.
+See the `hover-append` fixture for a plugin combining both exports.
+
+#### Rendered documentation
+
+Use the opt-in `rendered-doc` provider (API 1.25) to show alternate HTML in place of
+an editor's rendered documentation comments — for example, a translation toggled
+from the right-click menu of the rendered comment, as TranslationPlugin does in
+JetBrains IDEs.
+
+```toml
+[capabilities]
+required = ["editor.read"]
+
+[[contributes.providers]]
+kinds = ["rendered-doc"]
+languages = ["*"]
+
+[[contributes.commands]]
+id = "translate-doc"
+title = "Translate Documentation"
+hidden = true
+
+[[contributes.menus]]
+menu = "renderedDoc.context"
+command = "translate-doc"
+when = "editorRenderedDoc && !editorRenderedDocTranslated"
+```
+
+Register with `register_plugin!(MyPlugin, rendered_doc)` and implement
+`openidea_plugin::rendered_doc::RenderedDocProvider`. For each rendered comment the
+IDE calls `render(doc)` with its path, language, style (`block` or `line`), offsets
+(`start`, `end`), source text and the HTML it rendered, and shows the returned HTML
+instead of the original (sanitized like documentation HTML), or keeps the original
+on `None`. The answer is asked again when the comment is drawn, edited or after
+`Project::refresh_rendered_docs(path)`. Answer from memory and call refresh when the
+answer changes; at most 256 KiB of HTML is accepted. Only enabled plugins with the
+`editor.read` grant in a trusted project are called.
+
+`renderedDoc.context` is the right-click menu of a rendered doc comment. Only the
+menu's `when` sees `editorRenderedDoc` (true there) and `editorRenderedDocTranslated`
+(whether the comment currently shows the provider's HTML). Put these conditions on
+the menu entry, not the command: a command's own `when` is evaluated against the
+workbench context, where those keys are absent, so the entry would show greyed out.
+The command's argument is JSON
+`{path, language, style, start, end, text, html, translated}`. See the
+`rendered-doc` fixture.
 
 #### Diagnostics while typing
 
@@ -2132,6 +2937,27 @@ name and merged with that server's other diagnostics for the host file. They
 clear when the range disappears. Formatting and rename use the host server.
 Remote projects use this same host-side LSP lifecycle and routing.
 
+### Rename participation (API 1.21)
+
+Declare `"rename"` in `[[contributes.providers]]` for the languages whose
+symbols the plugin can rename, implement `RenameProvider` and register it with
+`register_plugin!(MyPlugin, rename)` (WIT: `rename-provider`, world
+`plugin-rename`).
+
+- `prepare_rename(doc, at)` is asked only when the language server has no
+  rename target there (no server, or it answers none). The first plugin range
+  is the editable range.
+- `rename(doc, at, new_name)` returns edits per file. When the language server
+  renames, plugin edits are added to its edit (an edit overlapping one already
+  there is dropped), so a plugin can update references the server doesn't know
+  about, such as a mapper XML naming a Java method. Without a server, the
+  plugins' edits are the whole rename.
+- Edit paths must resolve inside the project's writable roots; any other path
+  fails the rename. When plugin edits join a server's rename, or the rename
+  spans more than one file, the preview opens.
+- Calls use the command budget and honour cancellation. Host imports keep
+  their normal capability checks.
+
 ### Snippets (API 1.4)
 
 Contribution-only or code plugins can package read-only live templates:
@@ -2188,6 +3014,25 @@ connecting to the destination; HTTPS → HTTP also requires `net.http:<host>`,
 even on loopback. Responses are limited to 16 MiB. Requests run on the project
 machine. A manifest using `net.http:` or `ipc:` declares `engines.openidea = "^1.4"`.
 
+A plugin instance runs one call at a time, so a command or view waits while
+another call of the plugin is inside `host::fetch`. API 1.26 adds
+`host::start_fetch(request, timer)` (`net.start`) for requests the plugin should
+not wait in: background refreshes and prefetching. It checks the request exactly
+as `fetch` does (grants, the `net:ask` question, secrets, body size), so a
+refused request fails at once and nothing connects, then returns a
+`PendingResponse` while the request runs in the IDE. `poll()` never waits: it
+returns `None` while the request is in flight and then the outcome `fetch` would
+have returned, once (later polls fail with `invalid`; after `cancel()`, with
+`cancelled`). `timeout_ms` bounds the whole request (default 30 s, at most
+120 s), not the call that started it. With a `timer` id, the IDE fires that
+`events.schedule` timer (`Event::Timer`, in the window of the starting call)
+when the request finishes, so poll there rather than on a schedule of your own.
+At most eight requests are pending per plugin, counting finished ones not yet
+polled. Dropping the `PendingResponse` cancels the request, and so does stopping
+the plugin; keep it in the plugin's state until it is polled. In tests,
+`MockHost::finish_fetches()` finishes the started requests and returns the
+timer events to deliver.
+
 A plugin with `net:ask` (API 1.5) may reach an HTTPS (or loopback) host that is
 not in the manifest: the first request asks the user, naming the plugin and the
 full host, with **Allow once**, **Always allow** and **Deny**. "Always" is
@@ -2234,12 +3079,20 @@ Only a grant's last path segment may contain `*`, for example
 `ipc:$TMPDIR/discord-ipc-*`. It never grants TCP. A remote project's connection
 runs on the server. Reads and writes honor cancellation and the call budget;
 reads return empty bytes on timeout or EOF, and each operation is capped at 1 MiB.
+Like `process` and `net`, connect, write and read stop shortly before the call's
+deadline, so a peer that stalls comes back as an error (or an empty read) the
+plugin can handle, not a timeout of the whole call. A write that fails may have
+sent part of its bytes; drop a framed connection after one.
 
 Secrets declared under `[[contributes.secrets]]` are entered by the user in
-Settings › Plugins and kept in the system keychain. The plugin never reads
-them: it writes `{{secret:<name>}}` in a request header and the host fills it
-in on the way out (`secrets` capability). `host::secret_is_set(name)` tells
-whether the user has entered one.
+Settings › Plugins and kept in the system keychain. Plugins with `secrets`
+can write `{{secret:<name>}}` in a request header or, since API 1.23, in a UTF-8
+request body. The host substitutes the calling plugin's secret after checking
+its network grant. It percent-encodes body values for
+`application/x-www-form-urlencoded` and passes binary bodies through as supplied.
+Redirects cannot forward expanded secrets to another origin. The host replaces
+direct echoes of expanded values in response headers and bodies with their
+placeholders. `host::secret_is_set(name)` tells whether the user has entered one.
 
 API 1.4 can also store or delete declared secrets with `host::secret_set` and
 `host::secret_delete`; the plugin still cannot read them. An OAuth flow uses
@@ -2261,6 +3114,230 @@ approved again and pinned by path and content hash. Project choices override
 the global choice for runs, process handles, terminals and log panes. Resetting
 a choice verifies its fallback, or revokes the grant if that is unavailable.
 The plugin continues to call its declared program name.
+
+### Git branch menus and revision comparisons
+
+Plugins using API 1.21 can add commands to the top Git branch popup and to the
+context menu of local and remote-tracking branch rows. The branch row menu is
+shared by the popup and the Git Log Branches pane.
+
+```toml
+[[contributes.menus]]
+menu = "git.branches.popup"
+command = "compare-release"
+
+[[contributes.menus]]
+menu = "git.branch.context"
+command = "compare-branch"
+
+[[contributes.menus]]
+menu = "git.log.context"
+command = "export-commit"
+submenu = "PatchExport"
+```
+
+Declare `vcs.read` for the comparisons. In a Git menu command,
+`Invocation::git_action_context()` gives the repository roots captured for
+that command. A branch row also supplies its short name and full ref, such as
+`refs/heads/release` or `refs/remotes/origin/release`. A merged branch row can
+identify more than one repository. For `git.log.context` (API 1.26, shown on
+Git commits in Git Log and File History, with `submenu` grouping), `branch` is
+`None` and `Invocation::git_action_commits()` returns the selected commits
+(`repository`, full lowercase `hash`, and `subject`) in display order (newest
+first), also under `vcs.read`. A command run from Find Action or a shortcut
+has no Git menu context, so it can use its usual repository picker.
+
+With `vcs.read`, `host::open_revision_comparison(&RevisionComparison)` opens
+the IDE's own comparison of two Git commits: a tab of the Compare tool window
+with the changed-file tree, as **Compare Versions** in the Git Log does. It
+takes a mapped repository root of the invoking window's trusted project and two
+full commit hashes, optionally with display labels; the IDE checks that both
+commits exist in that repository. The call returns once the tab is open; read
+errors appear in the tab. For a three-dot comparison, resolve the merge base and
+`HEAD` in the plugin and pass those two hashes.
+
+```rust
+use openidea_plugin::{host, RevisionComparison};
+
+host::open_revision_comparison(&RevisionComparison {
+    repository,
+    left: merge_base,
+    right: head,
+    left_label: Some("Merge base".into()),
+    right_label: Some("HEAD".into()),
+})?;
+```
+
+### Project view panes
+
+Declare a pane to add an entry to the Project tool window's existing pane menu.
+Plugins need API 1.21 and the `project.read` capability for the native node data.
+
+```toml
+engines.openidea = "^1.21"
+wasm = "dist/plugin.wasm"
+
+[capabilities]
+required = ["project.read"]
+
+[[contributes.projectViewPanes]]
+id = "go-folders"
+title = "Go Folders"
+weight = 10
+```
+
+Plugin panes appear after the built-in panes, in ascending `weight` order
+(default `0`). Implement `project_view::ProjectViewProvider` and use
+`register_plugin!(MyPlugin, project_view)`. While the pane is active, the IDE
+calls `modify_children` for loaded project directories with the local pane ID,
+the native parent and its immediate children, and the active view options as a
+JSON object. The default Project pane is available from the same menu.
+
+Return a flat list of `ProjectionNode`s. Use `ProjectionKind::ExistingNode` with
+an input child's ID to preserve its original file icon, Git status, children
+and file actions. To group `mod_A_1.go` and `mod_A_2.go`, return a
+`ProjectionKind::VirtualFolder` with a stable ID such as `mod/A`, then list both
+native IDs with `parent = Some("mod/A")`. A virtual folder can itself have a
+virtual parent. With no `icon`, it uses the native folder icon. The IDE scopes
+virtual IDs to the pane and native parent. Omitted native children remain at the
+end in native order. Return `None` to keep the original child list.
+
+After rules change, call `host::refresh_project_view("go-folders", None)` or
+pass the affected real directory. Stable virtual IDs let the pane retain its
+expanded folders and selection across refreshes. Use
+`host::select_in_project_view("go-folders", path, None)` to select a real path
+through its virtual ancestors, or pass `"project"` to select it in the default
+pane. Selection runs in the invoking window and focuses the tree by default.
+
+`projectView.context` menu items can set `projectViewContext = true` to receive
+a JSON command argument with `viewId` and `nodes`. `viewId` is the active
+built-in ID or `plugin:<plugin-id>:<pane-id>`. Each selected node includes `id`
+and `kind` (`file`, `directory`, or `virtualFolder`), with `path` for real nodes.
+Real paths also remain available through the command context's selected paths.
+Menu `when` expressions can use `projectViewId` and `projectViewNodeKind`, with
+the latter corresponding to the first selected node. Existing menu items keep
+their path argument.
+
+### Clone sources (API 1.21)
+
+`[[contributes.cloneSources]]` adds an entry to the source list of **Get from
+VCS** — the Clone Repository dialog of the welcome screen and of
+`File › New` — so a hosting service the plugin knows can list its repositories
+next to the built-in GitHub one.
+
+```toml
+engines.openidea = "^1.21"
+
+[[contributes.cloneSources]]
+id = "gitee"
+label = "Gitee"
+icon = "branch"
+web = "clone/index.html"
+```
+
+`label` is localized through `locales/<tag>.json` like other contribution titles,
+and `icon` takes an IDE icon name or a package SVG (`icon = "icons/gitee.svg"`),
+as on a view.
+`web` is required: a source without a page would show an empty pane, so
+`openidea-plugin check` rejects it. The page lives in a directory of the
+package, like a view's `web`, and may load only the files in it (4096 files,
+256 MiB, no links leaving the package).
+
+The page runs in the same sandboxed frame as a web view — an opaque origin with
+no network and no IDE API — and talks to the plugin's code with
+`openidea.postMessage` / `openidea.onMessage`. The plugin receives that text as
+a `message` view event for the key `cloneSources/<id>` (so
+`register_plugin!(MyPlugin, views)` handles it like any view event) and answers
+with `views.post_message("cloneSources/<id>", …)`. To hand a repository to the
+dialog:
+
+```js
+openidea.postMessage(JSON.stringify({ op: "clone-url", url: "https://gitee.com/acme/widgets.git" }));
+```
+
+The dialog fills its URL field with it and switches to its normal form (target
+directory, shallow clone), so git only runs what the user confirms. Any other
+text reaches the plugin unchanged.
+
+### Reviewable diffs
+
+With `engines.openidea = "^1.24"`, call
+`host::open_review_diff(&file_diff, key, path, &review)` from a window command or event
+(or with `^1.25`, `host::open_review_diff_at(&file_diff, key, path, &review, line, side)`
+to scroll to zero-based `line` of `side`, clamped to that side's last line).
+The existing `open_diff` and `open_file_diff` calls stay read-only. The key identifies
+the immutable revision in your plugin. The path names the file and picks its syntax
+highlighting. Neither value grants access to a local file. Opening the same key, path
+and diff again while its tab is open in that window focuses the tab and replaces its
+threads and permissions with the new snapshot (unsent drafts stay); its session and
+pending action are kept. Another key or diff opens its own tab.
+
+`DiffReview` contains `can_comment` and a list of threads. Each thread has a unique
+ID, an existing side, a zero-based inclusive line range, resolved state, reply and
+resolve permissions, and one or more plain-text comments with author and date.
+The last line anchors the discussion. Use stable IDs across updates.
+
+In `handle_events`, call `event.diff_review_action()` to get the original key and
+path, a request ID and a `Comment`, `Reply` or `SetResolved` action. Only the plugin
+that opened this comparison receives the event. Check permissions and revision on
+your server before writing. Answer once in that window with
+`host::reply_diff_review(&event.request_id, Ok(&updated_review))` or
+`Err("message")` as the second argument. The new snapshot replaces all threads and
+permissions. Errors keep the draft. The host accepts one pending action per session
+and waits up to 30 seconds. A timeout does not imply that a remote write failed.
+
+Each plugin can open 32 review diffs per window. Keys, paths and thread IDs are
+limited to 256 UTF-16 code units each, author and date to 128 each. A snapshot
+allows 1,000 comments, 64 KiB per body and 1 MiB of bodies in total.
+See the [execution fixture](../crates/ide-plugin/tests/fixtures/execution/src/lib.rs)
+for the round trip.
+
+### Read-only change reviews
+
+With `engines.openidea = "^1.24"`, set `review = true` on a native
+`[[contributes.views]]` tool window. Implement the
+[change-review provider](../wit/change-review.wit) as in the
+[Rust sample](../crates/ide-plugin/tests/fixtures/change-review/src/lib.rs).
+Each mount gets its own resource, even in two windows on the same project.
+Return `none` from `open` to use the ordinary view provider for that mount.
+
+Return groups before their children. Keep grouping and expansion on the
+resource. The host renders the tree, handles selection and calls `read-preview`
+only for the selected file while the inline preview is visible. Echo both target
+keys. The row key tracks selection. The comparison key identifies the exact
+pair of immutable snapshots, so keep it stable across regrouping and change
+it when either side changes.
+
+A file's `status` is `added`, `modified`, `deleted`, `renamed`, `copied`,
+`untracked`, `conflicted` or `type-changed`; the review's `grouping` and
+`set-grouping` are `directory` or `flat`. These are strings so later IDEs can
+add values: an IDE shows a status it doesn't know as `modified`. Events and
+preview bodies added later arrive as `other(extension)`; ignore kinds you
+don't know.
+
+On activation, call `change-review-views.open-diff` with that target and
+literal sides. A missing side represents an addition or deletion. The IDE
+opens the read-only Diff in the originating window. For Locate, reveal the
+exact comparison and its ancestors or return `not-found`. The host drops
+the resource on unmount or project close.
+
+By default, **Preview Diff** starts on and selecting a file previews it
+inside the tool window. Set `reviewInEditor = true` alongside `review = true`
+to start with **Preview Diff** off and preview selections in a reusable,
+read-only Diff tab in the same window, even when ordinary preview tabs are
+disabled. Turn **Preview Diff** on to return to inline previews.
+
+In editor preview mode, a single click or keyboard navigation can send
+`activate` after `select` so the plugin can open the Diff. Opening a context
+menu does not activate the file. If the same comparison is already open for
+this review, the host reuses it without another `activate`. Double-click or
+Enter keeps the tab open. Keep `activate` safe to repeat while browsing.
+For example, use a separate action to mark a file as reviewed.
+
+Toolbar labels and status text use the plugin's translation catalog. File
+names and comparison keys stay unchanged. The focused review exposes Preview
+Diff, Select Opened File, Group by Directory, Expand All and Collapse All in
+Find Action and Settings → Keymap under Plugins.
 
 ### Views and custom editors
 
@@ -2352,14 +3429,19 @@ changes evaluate it again. Hidden views are not rendered or activated.
 
 Tool-window views (`left`, `right` or `bottom`) with the same `group`
 **within one plugin** share a tool window, with
-tabs in manifest declaration order. The first declaration supplies the window's
+tabs in manifest declaration order. The tabs replace the tool-window title in
+the native header, using the same insets as built-in tabbed windows such as
+Commit; no extra tab strip is added above the view content. The first declaration supplies the window's
 title, icon, default location and `secondary`, even when that view is hidden; the window
 is absent when all its tabs are hidden. Group ids follow the same rules as
 view ids and are scoped to the declaring plugin. Tabs load on first selection
 and keep their content mounted while they apply, preserving web-view state
 when switching tabs. Ungrouped views keep their
 existing window ids and placement. `reveal_view` selects a visible grouped
-view's tab; it does not override its condition. Services views remain providers
+view's tab; it does not override its condition. `set_view_badge` (API 1.21)
+shows each member view's badge on its tab; the group's stripe icon shows the
+sum of visible numeric badges (capped at `99+`), or the first visible badged
+member's text when any badge is non-numeric. Services views remain providers
 of the built-in Services window, and also support `when`.
 
 ```toml
@@ -2391,6 +3473,42 @@ with your editor next to it (the layout files start in) and the _Editor Only /
 Editor and … / … Only_ switch in the tab strip, as for Markdown. `"tab"`
 (the default) is the editor's own tab.
 
+With API 1.21 (`engines.openidea = "^1.21"`), a split or preview custom editor
+can add a thin command toolbar strip above its text-editor half using
+`menu = "customEditor.toolbar"` in `[[contributes.menus]]`:
+
+```toml
+[[contributes.commands]]
+id = "run"
+title = "Run Solution"
+icon = "icons/run.svg"          # built-in icon name or package SVG
+
+[[contributes.customEditors]]
+id = "statement"
+title = "Statement"
+patterns = ["*.problem.py"]
+layout = "split"                # split or preview
+web = "web/index.html"
+
+[[contributes.menus]]
+menu = "customEditor.toolbar"
+view = "statement"              # this plugin's split/preview customEditor id
+command = "run"
+when = "editorLang == python"   # optional, as for other menus
+```
+
+`view` must name one of the plugin's own `[[contributes.customEditors]]` with
+`layout = "split"` or `"preview"`, and `command` must name one of its
+`[[contributes.commands]]`; `layout = "tab"`, missing/unknown `view`, unknown
+`command` and `submenu` are rejected at install time. Buttons render in a strip
+above the text editor while the text half is visible (hidden in preview-only
+mode), using the command's `icon` (else the plugin icon) and the command title
+as tooltip and `aria-label`. Clicking a button runs the command with the same
+editor context as `editor.title`. The
+`crates/ide-plugin/tests/fixtures/custom-editor-toolbar` sample exercises this
+menu with a package SVG icon, a built-in icon, a plugin-icon fallback and a
+`when` clause.
+
 `Html` is the escape hatch for content the declarative bodies can't show. It
 runs in a sandboxed frame — an opaque origin under a CSP that allows only its
 inline scripts and styles and `data:` images, no network, no IDE API — and
@@ -2414,6 +3532,41 @@ values (the body already uses the text colour, UI font and size):
 Scripts get the same as `openidea.theme` (`{ dark, vars }`) and
 `openidea.onThemeChange(fn)`, for drawing on a canvas, say. Variables are only
 ever added.
+
+Web views, web tabs and HTML bodies also receive the IDE's control colours
+and sizes. Switching themes or toggling Compact Mode updates the variables
+in place, so a form keeps its current input.
+
+| Variable                                                                                             | Meaning                                                                               |
+| ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `--openidea-list-row-height`                                                                         | Native list row height (24px on desktop, 22px in Compact Mode, 36px on touch screens) |
+| `--openidea-h-field`, `--openidea-h-button`, `--openidea-h-control`                                  | Field, button and small control heights                                               |
+| `--openidea-radius-control`, `--openidea-radius-toolbar-button`                                      | Corner radii of controls and toolbar buttons                                          |
+| `--openidea-bg-field`, `--openidea-bg-button`, `--openidea-border-button`                            | Framed field background, secondary button background and their shared border          |
+| `--openidea-bg-button-primary`, `--openidea-bg-button-primary-hover`, `--openidea-fg-button-primary` | Primary button background, hover background and text                                  |
+| `--openidea-bg-toolbar-hover`                                                                        | Toolbar button hover background                                                       |
+| `--openidea-bg-checkbox`, `--openidea-border-checkbox`                                               | Unchecked checkbox fill and border. Checked boxes use the primary button colours      |
+| `--openidea-fg-faint`                                                                                | Disabled text                                                                         |
+
+Use CSS fallbacks for older hosts. A theme can give primary buttons a
+different colour from the accent.
+
+```css
+.picker-row {
+  box-sizing: border-box;
+  height: var(--openidea-list-row-height, 24px);
+}
+
+.submit {
+  height: var(--openidea-h-button, 28px);
+  color: var(--openidea-fg-button-primary, var(--openidea-fg-on-accent));
+  background: var(--openidea-bg-button-primary, var(--openidea-accent));
+}
+
+.submit:hover {
+  background: var(--openidea-bg-button-primary-hover, var(--openidea-accent));
+}
+```
 
 #### List and detail views
 
@@ -2545,16 +3698,18 @@ page's own files (relative URLs, ES modules, fonts, WebAssembly) — so build
 it with relative paths (Vite: `base: "./"`). The same `openidea` object as
 in `html` bodies is there before the page's scripts run, plus:
 
-| `window.openidea`                    | What it does                                                                                                                                                       |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `document.get()`                     | `{ version, text, readOnly, name }` of the custom editor's document (`name`: the file's, without its directory; none in a tool window)                             |
-| `document.bytes()`                   | The bytes of the file the editor was opened on (at most 64 MiB), so a page can render a binary document itself. Read-only; resolves like `document.get()` does     |
-| `document.edit(version, edits)`      | Applies `[{ from, to, insert }]` (UTF-16 offsets) as one change of the document's undo history; rejects with `stale` when not at `version`; resolves `{ version }` |
-| `document.replace(version, text)`    | The same with the whole text (sent as the smallest edit)                                                                                                           |
-| `document.onChange(fn)`              | `{ version, text }` after changes made elsewhere: the text editor, Undo, another window                                                                            |
-| `saveFile({ name, data, filters? })` | The IDE's save dialog; `data` is a string, bytes or a Blob; the chosen path, or `null`. The page never names a path itself                                         |
-| `openFile({ filters? })`             | The IDE's open dialog; `{ name, data }` (bytes), or `null`                                                                                                         |
-| `postMessage` / `onMessage`          | To and from the plugin's code, when it has some                                                                                                                    |
+| `window.openidea`                    | What it does                                                                                                                                                                                                                                                                                                  |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `document.get()`                     | `{ version, text, readOnly, name }` of the custom editor's document (`name`: the file's, without its directory; none in a tool window)                                                                                                                                                                        |
+| `document.bytes()`                   | The bytes of the file the editor was opened on (at most 64 MiB), so a page can render a binary document itself. Read-only; resolves like `document.get()` does                                                                                                                                                |
+| `document.edit(version, edits)`      | Applies `[{ from, to, insert }]` (UTF-16 offsets) as one change of the document's undo history; rejects with `stale` when not at `version`; resolves `{ version }`                                                                                                                                            |
+| `document.replace(version, text)`    | The same with the whole text (sent as the smallest edit)                                                                                                                                                                                                                                                      |
+| `document.onChange(fn)`              | `{ version, text }` after changes made elsewhere: the text editor, Undo, another window                                                                                                                                                                                                                       |
+| `saveFile({ name, data, filters? })` | The IDE's save dialog; `data` is a string, bytes or a Blob; the chosen path, or `null`. The page never names a path itself                                                                                                                                                                                    |
+| `openFile({ filters? })`             | The IDE's open dialog; `{ name, data }` (bytes), or `null`                                                                                                                                                                                                                                                    |
+| `onFileDrop(fn)`                     | Opts into receiving dropped files (`Array<{ name, data }>` bytes, up to 10 files and 16 MiB each, directories skipped, never host paths) from the Project view, Commit Changes, Remote Host, or OS windows. Returns an unsubscribe function; frames that don't subscribe keep the IDE's default drop handling |
+| `onFileDragState(fn)`                | Called with `{ active: boolean }` while files are dragged over an opted-in frame so the page can show a drop overlay. Returns an unsubscribe function                                                                                                                                                         |
+| `postMessage` / `onMessage`          | To and from the plugin's code, when it has some                                                                                                                                                                                                                                                               |
 
 Save, the dirty mark and Undo are the document's, as for every custom editor.
 IDE shortcuts the page doesn't handle itself (Save, Close, Find Action…) still
@@ -2605,11 +3760,11 @@ an opaque origin: no cookies or storage), never gets `window.openidea`, and
 the plugin's own page still has no network. Sites that refuse framing
 (`X-Frame-Options`, `frame-ancestors`) stay blank.
 
-`plugins/official/graphviz` is a complete example: a Vite + React page in
-`web-src/`, built into `web/` by `plugins/build.sh`, paired with code — the page renders (Graphviz compiled to WebAssembly) and
-sends what Graphviz reports to the plugin, which publishes it as problems. The built page is not
-checked in (it is tens of MB): run `plugins/build.sh official/graphviz`
-before installing the plugin from the repository.
+A page can be a Vite (or any bundler) project in `web-src/`, built into `web/`
+by `plugins/build.sh <plugin dir>`, paired with code: the page sends what it
+finds to the plugin, which can publish it as problems. Keep the built page out
+of version control (it can be tens of MB) and build it before installing the
+plugin from its folder.
 
 #### Editor panels
 
@@ -2708,6 +3863,160 @@ starts again from the declaration. To fit a picture, the page measures it and
 places the overlay at that size. `crates/ide-plugin/tests/fixtures/overlay` is a
 minimal card that moves itself around the window.
 
+#### Caret effects
+
+API 1.26 adds a transparent page over each text editor's scrolling area. Give
+each effect a unique ID within the plugin. The first declaration whose `when`
+holds in the current declaration order wins. Each split has a separate page,
+even when two splits show the same document. The host skips effects in
+Restricted Mode. No capability or WebAssembly component is required.
+
+```toml
+engines.openidea = "^1.26"
+
+[[contributes.caretEffects]]
+id = "highlight"
+web = "web/caret.html"
+```
+
+Keep the page background transparent and draw in CSS pixels, with the origin
+at the top left of the frame. For example, given an empty `<div id="layer">`:
+
+```js
+const layer = document.getElementById("layer");
+const stop = openidea.caret.render(({ carets }) => {
+  layer.replaceChildren(...carets.map(({ x, y, width, height }) => {
+    const mark = document.createElement("div");
+    Object.assign(mark.style, {
+      position: "absolute", left: x + "px", top: y + "px",
+      width: width + "px", height: height + "px", background: "var(--openidea-accent)",
+    });
+    return mark;
+  }));
+  return carets.length > 0;
+});
+```
+
+`render(fn)` sets the frame's renderer, replays the latest snapshot if available
+and returns a function that unregisters it. While waiting for a reply, the host
+coalesces position changes. Draw from the latest snapshot, which contains the
+following fields.
+
+- `width`, `height`, `scrollLeft`, `scrollTop` in CSS pixels. The caret rectangles
+  already include scrolling. Reset any animation on scroll or resize.
+- `focused` and `composing` describe focus and input method composition.
+  While composing, stop drawing. An effect can keep the last caret positions
+  and animate to the committed positions when composition ends.
+- `dragging` is true during a pointer drag. The editor keeps drawing the
+  selection. Each caret follows the moving end of its range. During a
+  rectangular drag, follow `primary` even when the number of rows changes.
+- `carets` is an array of visible rectangles in document
+  order with `x`, `y`, `width`, `height` and `primary`. An empty array means stop
+  drawing, including on blur, during input method composition and when a
+  non-empty selection settles. After a line-number drag, the last moving end
+  can remain available with `dragging` set to `false`, even if the gesture
+  finished before the first paint. To release that position when the animation
+  ends between updates, call `openidea.caret.render(fn)` again and return
+  `false` from `fn` on replay. The host also clears it after two seconds.
+- The primary rectangle may include `fromX` and `fromY` in frame-local CSS
+  pixels. For a line-number drag, they mark the visible selection anchor.
+  When a click collapses a selection to a single caret in the same editor,
+  they mark the previous primary selection's moving end if it is visible.
+  For a click from another split, they mark where the path enters this
+  frame. The path can start at the visible end of a selection in the
+  outgoing split. Only the entry point is shared with the destination.
+  Use the starting point once per snapshot, even if the renderer is replayed.
+
+Return `true` synchronously after painting all carets. The IDE keeps the native
+layer until the page acknowledges a drawable snapshot and restores it on
+failure, navigation, a stalled update or unload. A page can continue animating
+with `requestAnimationFrame`. Respect `prefers-reduced-motion` and the IDE's
+`--openidea-reduce-motion` theme variable.
+
+Use [plugin settings](#settings) to configure an effect. `openidea.caret.settings`
+is a read-only map of the owning plugin's declared booleans, numbers, integers,
+string enums and colour controls. Values keep their JSON types. A missing or
+invalid value uses its declared default. A control hidden by `when` keeps its
+value, so check the controlling setting when drawing. Free text, collections,
+secrets and other plugins' settings are excluded.
+
+The map starts empty. The host replaces it before `openidea.onThemeChange`
+runs, both on initial load and when the user applies settings. Read the map
+again in the listener to update the drawing. The following example uses a
+`glow` checkbox and a `blur` slider ranging from 0 to 10.
+
+```js
+openidea.onThemeChange(() => {
+  const { glow = true, blur = 3 } = openidea.caret.settings;
+  const layer = document.getElementById("layer");
+  layer.style.filter = glow ? `drop-shadow(0 0 ${blur}px var(--openidea-accent))` : "none";
+});
+```
+
+If a setting disables drawing, return `false` from the renderer to restore the
+native caret. A string setting with `"presentation": "color"` and a key such
+as `ink` also sets `--openidea-plugin-color-ink` in CSS and in
+`openidea.theme.vars`. CSS keys allow letters, digits, underscores and hyphens.
+
+The frame is sandboxed and ignores pointer and keyboard input. File paths,
+document text, offsets and the editor DOM stay in the host.
+See [the example page](../crates/ide-plugin/tests/fixtures/caret-effect/web/index.html).
+
+#### Progress bar skins
+
+Declare a package web page to draw the progress bar in the status-bar background
+task widget (API 1.23):
+
+```toml
+engines.openidea = "^1.23"
+
+[[contributes.progressBar]]
+id = "indicator"
+web = "web/progress/index.html"
+width = 120
+height = 20
+# when = "plugin.example.skin.showing"
+```
+
+Omit `surfaces` or set `surfaces = ["status-bar"]`. No other placement is supported.
+
+The package web-page rules apply. `width` is 40–400 px and `height` is 4–32 px;
+the host can constrain the available space. The task list, project-opening screen,
+startup splash, and Settings keep their native indicators. The skin page takes
+no focus or clicks. The IDE retains the widget's lifetime, labels, accessible
+progress value, and click and cancel behavior. The skin cannot control the task.
+
+The first registered skin whose optional `when` holds wins. The next eligible
+skin takes over if the winner becomes ineligible or is removed. The native
+indicator stays visible if the page fails to load and until the frame is loaded
+and calls `openidea.progress.ready()`. Call
+`openidea.progress.ready(false)` to restore the native indicator for that frame.
+No capability is required, but skins are not loaded in Restricted Mode.
+
+Each frame gets the read-only progress state for its own indicator through
+`openidea.progress`. `get()` resolves to `{ title, message, fraction, done }`
+or `null` if there is no current progress. `message` can be `null`; `fraction`
+is 0–1, `null` for indeterminate progress, or 1 when `done`. `onChange(fn)`
+delivers snapshots of the same shape at most once per animation frame and
+returns an unsubscribe function. Skins can read
+`openidea.theme.vars["--openidea-reduce-motion"]` (`"1"` when the IDE setting is
+on) and listen to `openidea.onThemeChange` for updates. Also honor the page's
+`prefers-reduced-motion` media query.
+
+```js
+const progress = openidea.progress;
+let updated = false;
+const unsubscribe = progress.onChange((task) => {
+  updated = true;
+  render(task);
+});
+window.addEventListener("pagehide", unsubscribe, { once: true });
+progress.get().then((task) => {
+  if (!updated) render(task);
+  return progress.ready();
+}).catch(console.error);
+```
+
 #### Dialogs
 
 With API 1.18 (`engines.openidea = "^1.18"`), a web page of the package can open
@@ -2741,8 +4050,106 @@ fn handle(view: &str, event: ViewEvent) {
 The page talks to the plugin's code as any web view does (`openidea.postMessage`
 / `onMessage`, `views::post_message("preview", …)`), and sees nothing else of the
 IDE, so a dialog needs no capability. Only a dialog's page has `openidea.dialog`.
-For something that stays open beside the editor without taking the keyboard,
-use an [overlay](#overlays) or a tool window.
+The dialog gives its page the keyboard when it opens, as a tool window does when
+activated. The engine doesn't let a sandboxed page focus a field before the user
+types or clicks, so mark the field with `autofocus`: the first key typed goes to it.
+With API 1.21, `popup = true` makes it a lightweight popup instead, like Search
+Everywhere: the title heads the popup instead of a title bar, and a click outside
+it or switching to another window closes it as well (with the same `closed`
+event). Leave it off for a dialog that holds input the user shouldn't lose to a
+stray click.
+
+With API 1.24, `modeless = true` declares a persistent dialog that keeps the
+workbench interactive and does not take keyboard focus when it opens. A background
+command or event may reveal it without a window. The desktop delivers that request
+to the last focused window that has the plugin enabled (including the welcome
+screen), or retains it until a window
+subscribes. `modeless` and `popup` are mutually exclusive.
+
+#### Web tabs
+
+With API 1.23 (`engines.openidea = "^1.23"`), `[[contributes.webTabs]]` declares
+a reusable package web page that plugin code opens as keyed editor tabs in the
+center editor area (matching the Agents sidebar-plus-tabs workflow):
+
+```toml
+[[contributes.webTabs]]
+id = "conversation"
+title = "Conversation"
+icon = "icons/chat.svg"
+iconDark = "icons/chat_dark.svg"
+web = "web/chat.html"
+keepAlive = true     # default true: preserve DOM/scroll when hidden behind other tabs
+restorable = true    # default true: restore open tabs across IDE restarts
+```
+
+Open, update, message, and close keyed tabs with `host::open_web_tab`,
+`host::update_web_tab`, `host::post_tab_message`, and `host::close_web_tab`:
+reopening the same `(tab_id, key)` focuses the existing tab instead of opening
+a duplicate. `TabPlacement` supports `Active`, forced-split `SplitLeft`,
+`SplitRight`, and `SplitBottom` (which always create a new split group even
+when a neighbouring group already exists), and opt-in `BesideLeft`,
+`BesideRight`, and `BesideBottom` (which reuse the spatially adjacent group on
+that side, relocate an already-open copy of the tab into that group instead of
+duplicating it, and split only when no neighbour exists).
+`focus = false` previews a tab while keeping keyboard focus in the sidebar; and
+`TabBadge` renders a trailing status dot (`Neutral`, `Accent`, `Warning`,
+`Danger`, `Success`, or `None`) in the tab strip. Inside the tab page
+(`?openidea=web-tab`), `openidea.tab` provides `get()` (`{ tabId, key, title,
+params, visible }`), `onChange(fn)`, and `close()`, and `openidea.postMessage`
+/ `onMessage` route strictly to that tab's `key` (arriving as
+`ViewEvent::tab_message` rather than broadcast `ViewEvent::Message`, alongside
+`ViewEvent::tab_visibility` and `ViewEvent::tab_closed`).
+
+`title` is always plain text and is used as the tab's accessible name, tooltip,
+and overflow menu label. To customize a tab's leading icon per instance:
+
+- `icon` on `web-tab` / `web-tab-patch` accepts either a built-in icon name
+  (unrecognized names fall back to `plugin`) or a relative package `.svg` path
+  sanitized by the host, just like `views.icon` and command icons (place runtime
+  SVGs under the tab's `web/` directory or a manifest declaration so install,
+  packaging, and remote sync include them). Pass `""` in `web-tab-patch` to
+  clear the override back to the `[[contributes.webTabs]]` declaration's icon.
+- `icon-data` (`icon_data`) accepts one leading raster image as a
+  `data:image/<png|jpeg|gif|webp>;base64,...` URI (decoded ≤ 32 KiB, 1×1 to
+  256×256 px) for runtime images such as avatars or workspace custom emoji. The
+  host decodes the payload and validates the actual image format and dimensions,
+  rejecting URLs, paths, SVG, and mislabeled or non-raster data. `icon-data`
+  takes precedence over `icon` while set; pass `""` in `web-tab-patch` to clear
+  it and fall back to `icon` or the declaration's icon.
+
+Package SVG and `icon-data` icons are not saved with the editor session: after
+a restart, a restored tab shows the declaration's icon until the plugin opens
+or updates it again.
+
+#### Native review in a web tab
+
+With API 1.26, set `review = true` on a `[[contributes.webTabs]]` declaration
+and implement the same Wasm review provider as a native review tool window.
+Reserve an empty element with a nonzero size in the page:
+
+```js
+const slot = document.querySelector("main");
+await openidea.tab.review(slot, 1, "notes:added");
+```
+
+OpenIDEA calls the provider's `open` with `tab:<tabId>:<revision>:<key>`.
+Split at the first three colons only. The tab key can contain colons.
+The host supplies the tab identity and window and draws the native tree and
+read-only Diff over the visible part of the element. File snapshots stay
+outside the sandboxed page. The promise acknowledges placement, not completion
+of a preview.
+
+- Use one slot per tab. Change the unsigned 32-bit revision when the comparison
+  changes. This releases the previous mount and discards late replies.
+- An explicit comparison key sends a `Locate` event to expand the path and
+  preview that file, even at the same revision. Without a key, a new review
+  previews its first visible file. Reusing the revision keeps the selection.
+- Hide the element to keep the review mounted. Call `openidea.tab.review(null)`
+  to release it. Closing the tab or unloading its page also releases it.
+
+See the [change-review fixture](../crates/ide-plugin/tests/fixtures/change-review)
+for the manifest, page and provider.
 
 #### Custom run configuration forms
 
@@ -2762,7 +4169,8 @@ layout = "embedded"           # "embedded" (default) or "full" (replaces everyth
 height = 360                  # embedded height in pixels, 120–1200
 ownsWorkingDirectory = false
 ownsEnvironment = false
-prepareCommand = "prepare"    # optional command invoked before Run/Debug; returns a JSON patch
+ownsBeforeLaunch = false    # hide built-in Before launch editor (API 1.21)
+prepareCommand = "prepare"    # optional command invoked before Run/Debug (`mode`); returns a JSON patch
 matchConfigPrefix = ""        # optional id prefix for matching plugin:<id>:<config> entries
 ```
 
@@ -2770,7 +4178,10 @@ Inside the page, `openidea.runConfig` provides `get()`, `patch(patch)`,
 `setErrors(errors)`, `setHeight(height)`, and `onChange(fn)` to read and update
 the staged `RunConfig` draft (including `params`, `command`, `args`, `cwd`, `env`,
 `debugAdapter`, and `name`), surface validation errors that block OK/Apply/Run,
-and resize embedded forms.
+and resize embedded forms. In API 1.21, `prepareCommand` receives `mode` (`"run"` |
+`"debug"`) and may also return transient `javaDebug` (`{ host?, port?, timeoutMs? }`,
+loopback only, to attach JDWP) and `logFiles` (`[{ id?, title, path }]`, tailed in
+Run console tabs when readable via `project.read` or `fs.read:<dir>`).
 
 **Process grants and host launch checks.** Every launch (Run, Debug, and any
 `stopCommand`) goes through host-owned plugin authorization:
@@ -2920,7 +4331,12 @@ Implement `RunConfigurations` and register `run_configurations`. Each returned
 `process:` name), `args`, optional project-contained `cwd`, `test` and optional
 `framework`. The host bounds the list to 1000 entries / 4 MiB and keeps the last
 valid list after an export failure. Entries without an approved program are not
-offered. Configuration exports run without a window or prompt context.
+offered. Configuration exports run without a window or prompt context, with a
+2 s timeout, so slow external queries should run in a task/timer and call
+`host::refresh_run_configurations(Some(&project))` (API 1.24) once cached
+results are ready rather than inside the export callback itself. Because
+refreshes are asynchronous, newly added entries are not immediately visible to
+`host::start_run` in the same plugin call.
 
 #### Environment and debugger (API 1.9)
 
@@ -3046,6 +4462,49 @@ The host accepts replies only from that plugin and window. Content is limited to
 1 Mi UTF-16 units and each side of a diff to 8 Mi, with at most 16 actions and one
 Save action.
 
+### Run devices (API 1.21)
+
+A plugin that knows the devices an app can run on (emulators, simulators,
+phones) can offer them in the title bar, next to the run configurations they
+apply to. Declare a program that lists them; no code is needed:
+
+```toml
+engines.openidea = "^1.21"
+
+[capabilities]
+required = ["process:sh"]
+
+[[contributes.devices]]
+id = "android"                                  # unique within the plugin
+name = "Android Devices"                        # menu heading when devices have no group
+command = "sh"                                  # one installed program: a process: capability
+args = ["./devices/list.sh"]                    # `./x` is a file in the package
+appliesTo = '\b(install\w+|connected\w*AndroidTest)\b'
+runArgs = ["--device", "${device.id}"]          # optional: appended to the arguments of a run
+env = { ANDROID_SERIAL = "${device.id}" }       # optional: added to runs and debug sessions
+prepare = ["sh", "./devices/boot.sh", "${device.id}"]  # optional
+```
+
+- `command` prints a JSON array of devices on stdout:
+  `[{"id": "emulator-5554", "name": "Pixel 8", "detail": "API 35", "group": "Emulators", "running": true}]`.
+  `id` and `name` are required; `detail` is shown after the name, `group`
+  headings the menu, and a `running` device is chosen when nothing is chosen yet.
+  A non-zero exit shows the program's stderr in the menu. Listing may take up
+  to 20 seconds.
+- `appliesTo` is a regular expression matched against a configuration's
+  command line, arguments and parameters. The chooser shows when the selected
+  configuration matches; the first matching provider wins.
+- `runArgs` and `env` expand `${device.id}` and `${device.name}`. `runArgs`
+  apply to runs only; `env` to runs and debug sessions.
+- `prepare` runs before a run or debug session on the chosen device, with
+  `${device.id}` expanded, for example to boot an emulator. The last line it
+  prints is the id the session uses; nothing printed keeps the chosen id. It
+  may take up to 5 minutes.
+- `command` and `prepare[0]` are `process:` capabilities: a provider is offered
+  only while they are granted. They run in the project root. Before-launch
+  tasks and build-on-update runs don't use the device.
+- The choice is kept per project and provider.
+
 ### Java agents (API 1.10)
 
 A plugin that observes or instruments the user's application (request
@@ -3166,6 +4625,44 @@ The tab participates in the standard `EditorDocumentLifecycle` (dirty indicator,
 Save / Don't Save / Cancel prompt on close, Undo / Redo, and read-only toggle).
 `crates/ide-plugin/tests/fixtures/web-content` is a built fixture exercising this flow.
 
+### Plugin-managed document sessions
+
+A plugin can load an editable document on demand and release its resources
+when the editor closes. Declare one optional session contract per plugin.
+For example, a plugin with a default binary custom editor called `packed`
+for `*.packed` files can declare the following.
+
+```toml
+[contributes.documentSessions]
+loadAction = "fetch"
+closeAction = "release"
+label = { editor = "packed", suffix = ".packed", setting = "shortNames" }
+```
+
+Open a content tab with a fresh key, empty content, `readOnly: true` and
+three actions. Give two of them the declared IDs and mark the third
+`save: true`. Tabs without that combination keep their ordinary behavior.
+
+- On first mount the IDE invokes the load action. Reply with the text and
+  `readOnly: false`. If loading fails, the user can retry from the toolbar.
+- On Save, acknowledge with `saved: true` only after committing the changes.
+  A save error leaves the tab dirty.
+- On close the IDE sends the close action with an empty string, even after
+  Discard. Release the session and acknowledge the request. Also clean up
+  on plugin shutdown since a crash can bypass the close notification.
+
+The IDE omits these inputs from session restoration and recently closed
+tabs. Older hosts can skip the declaration and display the actions as
+buttons. Keep credentials and document contents out of the initial input
+and metadata. The plugin owns any encryption and storage.
+
+The optional `label` shortens the displayed name in Project and the binary
+editor title. The owning default binary editor must explicitly match
+`*<suffix>`. The Project tree marks the shortened name with a lock and
+exposes the complete name on hover. Set the named plugin setting to
+`false` to show the full name. File operations use the original path.
+`crates/ide-plugin/tests/fixtures/document-sessions` is a built fixture exercising this flow.
+
 ### Translations
 
 A package translates its own text with `locales/<tag>.json`, one file per language
@@ -3188,7 +4685,9 @@ not a JSON object of strings.
 
 Text the plugin builds itself (notifications, error messages, `html` bodies, cell data)
 is not translated: read `host::locale()` when making it. It follows a change of
-language, and `MockHost::set_locale` sets it in tests.
+language, and `MockHost::set_locale` sets it in tests. Colours the plugin picks
+itself (decorations it draws, generated images) can follow `host::appearance()`
+the same way; `MockHost::set_appearance` sets it in tests.
 
 ### Settings
 
@@ -3209,9 +4708,15 @@ schema = "settings.schema.json"
 
 Types are `boolean`, `string` (optionally `enum`, `multiline`), `number` and
 `integer`, each with a `default`. The IDE generates the page under
-Settings › Plugins (searchable; projects can override values) and the plugin
-reads values with `host::setting*`; a stored value of the wrong type falls
-back to the default.
+Settings › Plugins by default (searchable; projects can override values) and
+the plugin reads values with `host::setting*`; a stored value of the wrong type
+falls back to the default.
+
+With `engines.openidea = "^1.26"`, `[contributes.settings]` also accepts
+`group = "plugins" | "languages" | "tools"` to place the plugin's node under
+**Settings › Plugins** (default), **Settings › Languages & Frameworks**, or
+**Settings › Tools** while keeping its child `pages`, stored values, project
+scope, search keywords and `host::open_settings` working as before.
 
 #### Multiple pages, groups, lists and tables (API 1.3)
 
@@ -3281,12 +4786,79 @@ prevents the command; a command error appears beside the button. Successful
 commands report through plugin notifications. Cancel after an action does not
 undo settings that action already applied. Secrets remain under
 `[[contributes.secrets]]`; never store API keys in a profile table. Custom web
-settings pages and conditional fields are unsupported; use a plugin view for
-other custom UI.
+settings pages are unsupported; use a plugin view for other custom UI.
 
 See the [complete two-page fixture](../crates/ide-plugin/tests/fixtures/settings-pages)
 for a model-profile table and working Test action, and the
 [Rust SDK settings example](../sdk/rust/openidea-plugin/README.md#multi-page-settings-api-13).
+
+#### Controls, option labels and conditions (API 1.21)
+
+Require `engines.openidea = "^1.21"` when a property uses `presentation`,
+`enumOptions` or `when`:
+
+```json
+{
+  "properties": {
+    "density": {
+      "type": "string", "title": "Density", "presentation": "segmented",
+      "enum": ["compact", "custom"], "default": "compact",
+      "enumOptions": [
+        { "value": "compact", "label": "Compact", "description": "Smaller rows",
+          "icon": "icons/compact.svg", "iconDark": "icons/compact_dark.svg" },
+        { "value": "custom", "label": "Custom" }
+      ]
+    },
+    "rowHeight": {
+      "type": "integer", "title": "Row height", "presentation": "slider",
+      "minimum": 16, "maximum": 40, "step": 2, "default": 24,
+      "when": { "key": "density", "equals": "custom" }
+    },
+    "accent": { "type": "string", "title": "Accent", "presentation": "color", "default": "#3574f0" },
+    "packs": {
+      "type": "array", "title": "Icon packs", "presentation": "checkbox-list",
+      "items": { "type": "string", "enum": ["react", "rust"] }, "default": ["rust"]
+    }
+  }
+}
+```
+
+`presentation` chooses the control of a setting of the page (not of a list item
+or table column):
+
+| `presentation`  | Setting                                             | Control                                                                        |
+| --------------- | --------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `select`        | `string` with `enum`                                | Drop-down (the default)                                                        |
+| `radio`         | `string` with `enum`                                | A radio button per value, its description below                                |
+| `segmented`     | `string` with `enum`                                | Adjoining buttons, the description as a tooltip                                |
+| `slider`        | `number` / `integer` with `minimum` below `maximum` | Slider moving by `step` (default 1, or 1/100 of the range for a `number`)      |
+| `color`         | `string` without `enum` or `multiline`              | Swatch opening the colour picker, `#rrggbb` field; the value must be `#rrggbb` |
+| `checkbox-list` | `array` whose `items` are strings with `enum`       | A checkbox per value; the list holds each value once, in `enum` order          |
+
+`enumOptions` describes each value of the `enum` beside it exactly once
+(`value`, `label`, `description?`, `icon?`, `iconDark?`); the page shows the
+labels in `enum` order, the description as a hint, and the icon — a package SVG
+sanitised like file icons, `iconDark` needing `icon` — in radio buttons,
+segments, drop-downs and checkbox lists. Settings search matches labels and
+descriptions, and `locales/` translates them; `host::setting` still returns the
+`enum` value. Icons are for settings of the page and their list `items`, not
+table columns; a plugin has at most 256 option icons.
+
+`minimum`, `maximum` and `step` apply to any `number` or `integer` setting or
+table column: a stored value outside the bounds reads as the default, and a
+missing `default` is 0 brought within them. Manifests that admit an API older
+than 1.21 keep ignoring these three words, as older IDEs did.
+
+`when` (`{"key", "equals"}` or `{"key", "in": [...]}`, 1–100 values) hides the
+setting, rather than disabling it, unless the named setting of the **same page**
+has one of the values. It names a boolean, string or number setting and the
+values must be valid for it; conditions may chain (a hidden setting hides those
+that depend on it) but not form a cycle. The value of a hidden setting is kept.
+
+Installing and `openidea-plugin check` refuse a presentation that doesn't fit
+its setting, `enumOptions` with a missing, extra or repeated value, an
+unreadable or unsafe icon, and a `when` naming an unknown, list or own key. See
+the [`settings-controls` fixture](../crates/ide-plugin/tests/fixtures/settings-controls).
 
 ### Remote projects
 
@@ -3315,8 +4887,12 @@ WASI, plus the host functions above. Every call into the plugin is bounded:
 - **time:** 5 s wall clock for commands, activation and deactivation; editor
   providers (syntax, completion, code actions, navigation, line markers) get
   50 ms — a later result is dropped, but the instance keeps running — and are
-  interrupted at 500 ms;
-- **memory:** 256 MiB of linear memory.
+  interrupted at 500 ms; navigation the user asked for gets 500 ms and 2 s;
+- **memory:** 256 MiB total across all of the plugin's linear memories;
+- **table elements:** 1,048,576 total across all of the plugin's tables.
+
+Typical Rust components are unaffected. If growing a table would exceed
+the total element limit, the plugin traps.
 
 Each active plugin runs on its own thread; calls are queued, never run
 concurrently in one instance. A panic, trap, permission violation or exceeded
@@ -3346,8 +4922,7 @@ values (no `url()`, `;`, braces); `//` and `/* */` comments are allowed. A
 manifest theme entry may add `editor-scheme = "themes/x.scheme.json"` (editor
 colours, merged over the theme). Pick a theme in Settings › Plugins › _Apply_.
 
-Start with `openidea-plugin new <dir> --template theme` (or a copy of
-[`official/harbor-night`](official/harbor-night)); the full guide, token
+Start with `openidea-plugin new <dir> --template theme`; the full guide, token
 reference and IntelliJ / VS Code porting tables are in
 [`plugins/themes.md`](themes.md).
 
@@ -3378,8 +4953,8 @@ Files match by exact name, then the longest extension (`a.test.ts` tries
 keep their built-in icons. Names are case-insensitive. Up to 5000 icons of at
 most 64 KiB each. Every SVG is sanitised on install: allow-listed elements and
 attributes only, no scripts, event handlers, external references, `url()` or
-entities. Apply a theme in Settings › Plugins; see
-[`official/material-icons`](official/material-icons) for a complete one.
+entities. Apply a theme in Settings › Plugins; `openidea-plugin new <dir>
+--template icon-theme` starts one.
 
 Optional fields:
 
@@ -3445,16 +5020,19 @@ Optional fields:
   item names an `option` the IDE implements, with the theme's `label`,
   optional `hint` and, where the option needs one, `default`:
 
-  | `option`                                                                   | Control              | Item fields                                          |
-  | -------------------------------------------------------------------------- | -------------------- | ---------------------------------------------------- |
-  | `hideFiles`, `hideFolders`, `hideUiIcons`, `hidePsiIcons`, `hollowFolders` | checkbox             | `invert`: checked means off                          |
-  | `groups`                                                                   | a checkbox per group | `columns` (1–4), `label?` (group names are shown)    |
-  | `choice`                                                                   | the choice's options | `choice` (its id), `label?` (default: its name)      |
-  | `accent`, `monochrome`                                                     | checkbox and colour  | `default` (`#rrggbb`); `accent` needs `accent: true` |
-  | `saturation` (0–20), `opacity` (10–100), `iconSize`, `rowHeight` (px)      | checkbox and number  | `default` within the range                           |
+  | `option`                                                                                       | Control              | Item fields                                          |
+  | ---------------------------------------------------------------------------------------------- | -------------------- | ---------------------------------------------------- |
+  | `hideFiles`, `hideFolders`, `hideUiIcons`, `hidePsiIcons`, `hollowFolders`, `fileIconsForCode` | checkbox             | `invert`: checked means off                          |
+  | `groups`                                                                                       | a checkbox per group | `columns` (1–4), `label?` (group names are shown)    |
+  | `choice`                                                                                       | the choice's options | `choice` (its id), `label?` (default: its name)      |
+  | `accent`, `monochrome`                                                                         | checkbox and colour  | `default` (`#rrggbb`); `accent` needs `accent: true` |
+  | `saturation` (0–20), `opacity` (10–100), `iconSize`, `rowHeight` (px)                          | checkbox and number  | `default` within the range                           |
 
   `iconSize` is 12–32 and `rowHeight` 16–48. Values are kept per theme in
   `appearance.fileIconThemeOptions` and apply while the theme is selected.
+  `fileIconsForCode` (off by default) makes Java and Kotlin files in the Project
+  tree show the theme's file icon, with the element kind as a badge, instead of
+  the code element icon; it has no effect while `hideFiles` is on.
 
 The first icon theme of a plugin is selected when the plugin is installed or
 enabled while no icon theme is.
@@ -3462,8 +5040,7 @@ enabled while no icon theme is.
 ## 6. Languages
 
 `languages/<id>.toml` files use the IDE's own language format; see any file in
-[`languages/`](../languages); [`official/solidity`](official/solidity) is a
-complete example.
+[`languages/`](../languages).
 
 Plugin languages join the IDE's language registry like built-in ones: file
 detection (`extensions`, `filenames`, `first-line`), comments, indentation,
@@ -3518,6 +5095,29 @@ test = true                  # results go to the test tree
 
 The configuration appears among the detected ones while `process:<command>` is
 granted, and starts the approved program.
+
+### 6.3 Language servers (API 1.24)
+
+A plugin that doesn't define a language can still give one a server: one
+`[[language-servers]]` entry (the same table as in a language definition, §6)
+plus `languages`, the ids it serves (1–64, lowercased and deduped):
+
+```toml
+[[contributes.languageServers]]
+name = "gh-actions-ls"
+command = "gh-actions-ls"     # needs process:gh-actions-ls
+languages = ["yaml"]          # ids of languages it serves
+args = ["--stdio"]
+root-markers = [".github"]
+```
+
+The server is appended after the definition's own ones; a definition server
+with the same name wins, so a plugin can't replace a built-in server. Until
+`process:<command>` is granted the server is left out, and with the grant it
+runs the approved file (a remote server pins the same file there). Disabling
+the plugin removes its servers; Settings › Language Servers can disable one
+by name like any other. A plugin can contribute the same server name only
+once.
 
 ## 7. Installing and developing
 
@@ -3630,31 +5230,20 @@ index already has. `merge` takes the
 publishers, plugins and revocations of another index (downloads made absolute)
 in place of every publisher but `--keep`; `check` also takes a `.oiplugin`.
 
-### 8.1 Official and community plugins
+### 8.1 The plugin registry
 
 The IDE's default marketplace is `plugins-index.json` of the latest release.
-It lists two kinds of plugins:
+Its plugins (their authors' ids and keys) are developed in their authors'
+repositories and listed through the registry,
+[l0ng-ai/openidea-plugins](https://github.com/l0ng-ai/openidea-plugins).
+An author registers a publisher (an id prefix, its public key and the GitHub
+accounts that may change it) and adds each plugin version by pull request;
+the registry checks the package (digest, signature, `openidea-plugin check`)
+and publishes its index, which `plugins-index.yml` merges into the release's
+within the hour. Its README has the rules.
 
-- **Official** (`plugins/official/`, ids `openidea.*`): maintained in this
-  repository, built and signed by its release workflow, and kept working as
-  the API changes. New official plugins are proposed in an issue first; they
-  cover general needs or show how to use part of the API.
-- **Community** (their authors' ids and keys): developed in their authors'
-  repositories and listed through the registry,
-  [l0ng-ai/openidea-plugins](https://github.com/l0ng-ai/openidea-plugins).
-  An author registers a publisher (an id prefix, its public key and the GitHub
-  accounts that may change it) and adds each plugin version by pull request;
-  the registry checks the package (digest, signature, `openidea-plugin check`)
-  and publishes its index, which `plugins-index.yml` merges into the release's
-  within the hour. Its README has the rules.
-
-The four `blame-annotations`, `container-runner`, `test-runner` and `todo-finder`
-packages are small API 1.4 examples, with native tests and checked-in components,
-rather than feature plugins. Their fake executables and protocols are for adapting
-the examples to a real tool.
-
-Pull requests that add a plugin to this repository are for official plugins.
-A plugin that needs a new extension point of the IDE itself (a new
+This repository holds no plugins of its own, only the plugin API, its SDK and
+the host. A plugin that needs a new extension point of the IDE itself (a new
 `contributes.<point>` kind) brings the extension point here, as its own pull
 request, and the plugin to the registry. An extension point between plugins
 needs none of that: the plugin declares it in `[[extension-points]]` and the
@@ -3664,13 +5253,13 @@ plugins that extend it depend on it
 ## 9. Testing the host
 
 The host's integration tests (`crates/ide-host/tests/plugins.rs`) load the
-checked-in components of the official plugins and of the test fixtures
+checked-in components of the test fixtures
 (`crates/ide-plugin/tests/fixtures/`).
 Rebuild them after changing a plugin, the SDK or the WIT files:
 
 ```sh
 plugins/build.sh                         # all of them
-plugins/build.sh official/solidity       # one
+plugins/build.sh crates/ide-plugin/tests/fixtures/hello  # one
 plugins/build.sh --check                 # what CI runs: nothing stale, everything builds
 cargo test -p ide-host --test plugins
 ```
@@ -3754,8 +5343,7 @@ A new host function touches:
 | The API table above                                       | review                                         |
 
 Then run `plugins/build.sh`; CI's `plugins` job runs `plugins/build.sh --check`
-plus fmt, clippy (host and wasm) and the tests of the SDK, the official
-plugins and the fixtures.
+plus fmt, clippy (host and wasm) and the tests of the SDK and the fixtures.
 
 ### File selection (API 1.16)
 
@@ -3910,7 +5498,7 @@ working directory and run target.
 
 This enables **Rerun Failed Tests** and the test tree's **Run** / **Debug** entries.
 Calls use the test parser's bounded background budget and run on the plugin's
-host, including remote projects. See `official/test-runner` for an example.
+host, including remote projects.
 This export is added to the existing interface while 1.4 is unreleased; released
 export interfaces remain frozen under the rules above.
 

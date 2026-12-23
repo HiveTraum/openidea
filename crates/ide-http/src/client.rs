@@ -46,11 +46,65 @@ pub fn tls_config() -> IdeResult<rustls::ClientConfig> {
         .map(|builder| builder.with_no_client_auth())
 }
 
-fn base_builder(redirect: reqwest::redirect::Policy) -> IdeResult<reqwest::ClientBuilder> {
-    builder_with(tls_config()?, redirect)
+/// Accepts any server certificate (`verifyHostCertificate: false`); handshake signatures are
+/// still checked against the certificate the server sent.
+#[derive(Debug)]
+struct AnyCertificate(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
 }
 
-fn builder_with(tls: rustls::ClientConfig, redirect: reqwest::redirect::Policy) -> IdeResult<reqwest::ClientBuilder> {
+/// [`tls_config`] without the check of the server's certificate.
+fn unverified_tls_config() -> IdeResult<rustls::ClientConfig> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    Ok(rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| IdeError::internal(format!("TLS client: {e}")))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
+        .with_no_client_auth())
+}
+
+fn base_builder(redirect: reqwest::redirect::Policy) -> IdeResult<reqwest::ClientBuilder> {
+    base_builder_with(tls_config()?, redirect)
+}
+
+fn base_builder_with(
+    tls: rustls::ClientConfig,
+    redirect: reqwest::redirect::Policy,
+) -> IdeResult<reqwest::ClientBuilder> {
     // `localhost` is tried on IPv4 first: local servers (Ollama, dev servers)
     // usually listen there, and on Windows a refused `::1` costs ~2 s before
     // the system resolver's order falls back. Ports come from the URL.
@@ -101,17 +155,30 @@ pub fn shared_without_redirects() -> IdeResult<reqwest::Client> {
     cached_client(&CLIENT, |proxy| build_with_redirect(proxy, reqwest::redirect::Policy::none()), system_proxy)
 }
 
-/// The client gRPC requests are sent with: HTTP/2 only, without the upgrade a
-/// plaintext server would not answer, and offered to a TLS server as `h2`.
-pub(crate) fn shared_grpc() -> IdeResult<reqwest::Client> {
+/// [`shared_without_redirects`] for requests whose environment turns the check of the server's
+/// certificate off.
+pub(crate) fn shared_unverified() -> IdeResult<reqwest::Client> {
     static CLIENT: Mutex<Option<Cached>> = Mutex::new(None);
     let build = |proxy: &ProxySettings| {
-        let mut tls = tls_config()?;
-        tls.alpn_protocols = vec![b"h2".to_vec()];
-        let builder = builder_with(tls, reqwest::redirect::Policy::none())?.http2_prior_knowledge();
+        let builder = base_builder_with(unverified_tls_config()?, reqwest::redirect::Policy::none())?;
         with_proxy(builder, proxy).build().map_err(|e| IdeError::internal(format!("HTTP client: {e}")))
     };
     cached_client(&CLIENT, build, system_proxy)
+}
+
+/// The client gRPC requests are sent with: HTTP/2 only, without the upgrade a
+/// plaintext server would not answer, and offered to a TLS server as `h2`.
+/// Without `verify_certificate` the server's certificate goes unchecked.
+pub(crate) fn shared_grpc(verify_certificate: bool) -> IdeResult<reqwest::Client> {
+    static VERIFIED: Mutex<Option<Cached>> = Mutex::new(None);
+    static UNVERIFIED: Mutex<Option<Cached>> = Mutex::new(None);
+    let build = |proxy: &ProxySettings| {
+        let mut tls = if verify_certificate { tls_config()? } else { unverified_tls_config()? };
+        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let builder = base_builder_with(tls, reqwest::redirect::Policy::none())?.http2_prior_knowledge();
+        with_proxy(builder, proxy).build().map_err(|e| IdeError::internal(format!("HTTP client: {e}")))
+    };
+    cached_client(if verify_certificate { &VERIFIED } else { &UNVERIFIED }, build, system_proxy)
 }
 
 /// The system proxy (the environment's, then macOS / Windows settings, including
@@ -190,9 +257,9 @@ pub async fn check_connection(proxy: &ProxySettings, url: &str, cancel: &Cancell
     Ok(format!("{} {}", status.as_u16(), status.canonical_reason().unwrap_or("")).trim_end().to_owned())
 }
 
-/// reqwest errors with their causes ("error sending request: … connection refused").
-pub fn describe(e: &reqwest::Error) -> String {
-    use std::error::Error;
+/// An error with its causes ("error sending request: … connection refused"), so
+/// messages surfaced to the user keep the step that actually failed.
+pub fn describe(e: &(dyn std::error::Error + 'static)) -> String {
     let mut msg = e.to_string();
     let mut source = e.source();
     while let Some(s) = source {
@@ -209,6 +276,51 @@ pub fn describe(e: &reqwest::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The updater wraps reqwest in its own error type (`tauri-plugin-updater`'s
+    /// `#[error(transparent)]` variant), so `describe` must follow `source` through
+    /// any error, not just `reqwest::Error`.
+    #[derive(Debug)]
+    struct ConnectRefused;
+    impl std::fmt::Display for ConnectRefused {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "tcp connect error: connection refused 127.0.0.1:55134")
+        }
+    }
+    impl std::error::Error for ConnectRefused {}
+
+    #[derive(Debug)]
+    struct WrappedRequest {
+        source: ConnectRefused,
+    }
+    impl std::fmt::Display for WrappedRequest {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "error sending request for url (https://cnb.cool/l0ng-ai/openidea/-/releases/latest/download/latest.json)"
+            )
+        }
+    }
+    impl std::error::Error for WrappedRequest {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.source)
+        }
+    }
+
+    #[test]
+    fn describe_keeps_the_causes_behind_a_wrapped_error() {
+        let error = WrappedRequest { source: ConnectRefused };
+        assert_eq!(
+            describe(&error),
+            "error sending request for url (https://cnb.cool/l0ng-ai/openidea/-/releases/latest/download/latest.json): \
+             tcp connect error: connection refused 127.0.0.1:55134"
+        );
+    }
+
+    #[test]
+    fn describe_of_an_error_without_causes_is_unchanged() {
+        assert_eq!(describe(&ConnectRefused), "tcp connect error: connection refused 127.0.0.1:55134");
+    }
 
     #[test]
     fn auto_mode_rebuilds_the_shared_client_when_the_system_proxy_changes() {

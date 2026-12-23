@@ -9,7 +9,7 @@ import type {
   SaveAutomationInput_Deserialize,
   SessionSchedule_Serialize as SessionSchedule,
 } from "../src/bindings";
-import { expect, stubDesktop, stubSettingsWrites, test } from "./fixtures";
+import { expect, ipcCalls, openFromTree, stubDesktop, stubSettingsWrites, test } from "./fixtures";
 
 const claudeProvider: AgentProvider = {
   id: "claude",
@@ -111,8 +111,7 @@ async function installAutomationDesktopHarness(page: import("@playwright/test").
       handlers.agent_memory_list = () => ({
         entries: [],
         providers: [],
-        autoMemory: "inherit",
-        autoMemoryOrigin: "none",
+        workspaceTrusted: true,
       });
       handlers.mcp_list = () => ({ servers: [], external: [] });
       handlers.vcs_branch_info = () => ({ head: "main" });
@@ -572,6 +571,123 @@ test("creates, validates cron, runs, inspects provenance, exports/imports .autom
   await expect(editor).not.toContainText("Imported Security Audit");
 });
 
+test("edits a shared Markdown prompt without publishing the automation until the dialog saves", async ({
+  workbench: page,
+}) => {
+  await installAutomationDesktopHarness(page);
+  await page.evaluate(async () => {
+    const actions = "/src/platform/actions.ts";
+    await (await import(/* @vite-ignore */ actions)).executeAction("agents.automations");
+  });
+  const dashboard = page.getByTestId("automations-editor");
+  await dashboard.getByRole("button", { name: "New Automation" }).click();
+  const dialog = page.getByRole("dialog", { name: "New Automation" });
+  const prompt = "/weekly_digest\n\n\n## Release notes\n- Summarize `CHANGELOG.md`.\n\n```text\nline_one\n```\n\n";
+  await dialog.getByLabel("Name", { exact: true }).fill("Weekly digest");
+  await dialog.getByLabel("Prompt Instructions").fill(prompt);
+  await dialog.getByRole("button", { name: "Advanced" }).click();
+  await dialog.getByLabel("Stop After Runs (optional)").fill("8");
+  await dialog.getByRole("radio", { name: "Edit", exact: true }).press("ArrowRight");
+  await expect(dialog.getByRole("heading", { name: "Release notes" })).toBeVisible();
+  const open = dialog.getByRole("button", { name: "Open in Editor" });
+  await open.press("Enter");
+  await expect(dialog).toHaveCount(0);
+  const live = page.locator("[data-markdown-rich-editor]");
+  await expect(live.getByLabel("Rich Markdown editor")).toBeFocused();
+  const heading = live.getByRole("heading", { name: "Release notes" });
+  await heading.click();
+  await page.keyboard.press(process.platform === "darwin" ? "Meta+ArrowRight" : "End");
+  await page.keyboard.type(" draft");
+  await page.getByRole("button", { name: "Editor and Preview", exact: true }).click();
+  await expect(page.getByRole("document", { name: "Markdown preview" })).toContainText("Release notes draft");
+  await page.keyboard.press("Meta+s");
+  await page.getByRole("button", { name: "Back to Automation" }).click();
+  await expect(open).toBeFocused();
+  await expect(dialog.getByLabel("Name", { exact: true })).toHaveValue("Weekly digest");
+  await expect(dialog.getByLabel("Stop After Runs (optional)")).toHaveValue("8");
+  await dialog.getByRole("radio", { name: "Edit", exact: true }).click();
+  const edited = prompt.replace("Release notes", "Release notes draft");
+  await expect(dialog.getByLabel("Prompt Instructions")).toHaveValue(edited);
+
+  await open.click();
+  await expect(page.getByRole("button", { name: "Editor and Preview", exact: true })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  const source = page.getByRole("textbox", { name: "Prompt Instructions" });
+  await expect(source).toBeFocused();
+  await source.press("Meta+a");
+  await page.keyboard.type("Report only **new** items.");
+  await expect(source).toHaveText("Report only **new** items.");
+  await page.keyboard.press("Meta+w");
+  await expect(dialog.getByLabel("Prompt Instructions")).toHaveValue("Report only **new** items.");
+  expect(await ipcCalls(page, "agent_automation_save")).toHaveLength(0);
+  await dialog.getByRole("button", { name: "Create Automation" }).click();
+  await expect(dashboard.getByText("Report only **new** items.")).toBeVisible();
+  expect(await ipcCalls(page, "agent_automation_save")).toHaveLength(1);
+  await dashboard.getByRole("button", { name: "Edit Automation" }).click();
+  const editDialog = page.getByRole("dialog", { name: "Edit Automation" });
+  await editDialog.getByRole("button", { name: "Open in Editor" }).click();
+  await expect(source).toBeFocused();
+  await page.keyboard.type("Discard this.");
+  await expect(source).toContainText("Discard this.");
+  await page.getByRole("button", { name: "Back to Automation" }).click();
+  await expect(editDialog.getByLabel("Prompt Instructions")).toHaveValue(/Discard this\./);
+  await page.keyboard.press("Escape");
+  const discard = page.getByRole("dialog", { name: "Unsaved prompt changes" });
+  await expect(discard).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(editDialog.getByLabel("Prompt Instructions")).toHaveValue(/Discard this\./);
+  await editDialog.getByRole("button", { name: "Cancel" }).click();
+  await discard.getByRole("button", { name: "Discard Changes" }).click();
+  await dashboard.getByRole("button", { name: "Edit Automation" }).click();
+  await expect(editDialog.getByLabel("Prompt Instructions")).toHaveValue("Report only **new** items.");
+  expect(await ipcCalls(page, "agent_automation_save")).toHaveLength(1);
+});
+
+test("keeps a prompt draft on a second request and remembers its layout separately from Markdown files", async ({
+  workbench: page,
+  browserName,
+}) => {
+  await openFromTree(page, "README.md");
+  const editorOnly = page.getByRole("button", { name: "Editor Only", exact: true });
+  await editorOnly.click();
+  const create = () =>
+    page.evaluate(async () => {
+      const actions = "/src/platform/actions.ts";
+      await (await import(/* @vite-ignore */ actions)).executeAction("agents.newAutomation");
+    });
+  const dialog = page.getByRole("dialog", { name: "New Automation" });
+  const open = dialog.getByRole("button", { name: "Open in Editor" });
+  const previewOnly = page.getByRole("button", { name: "Preview Only", exact: true });
+  await create();
+  await expect(dialog.getByLabel("Name", { exact: true })).toBeFocused();
+  for (let i = 0; i < 8 && !(await open.evaluate((el) => el === document.activeElement)); i++) {
+    // On macOS WebKit, Option-Tab includes buttons when full keyboard access is off.
+    await page.keyboard.press(browserName === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab");
+  }
+  await expect(open).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.getByLabel("Rich Markdown editor")).toBeFocused();
+  await page.keyboard.insertText("/release_notes");
+  await page.keyboard.press("Meta+w");
+  await expect(open).toBeFocused();
+  await expect(dialog.getByLabel("Prompt Instructions")).toHaveValue("/release_notes");
+  await page.keyboard.press("Enter");
+  await expect(page.getByLabel("Rich Markdown editor")).toBeFocused();
+  await previewOnly.click();
+  await expect(page.getByRole("document", { name: "Markdown preview" })).toHaveText("/release_notes");
+  await create();
+  await expect(dialog.getByLabel("Prompt Instructions")).toHaveValue("/release_notes");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await page.getByRole("button", { name: "Discard Changes" }).click();
+  await expect(editorOnly).toHaveAttribute("aria-pressed", "true");
+  await create();
+  await expect(dialog.getByLabel("Prompt Instructions")).toHaveValue("");
+  await open.click();
+  await expect(previewOnly).toHaveAttribute("aria-pressed", "true");
+});
+
 test("supports SameTask rolling continuity, NeedsInput approval flow, and sidebar automated-run visibility filters", async ({
   workbench: page,
 }) => {
@@ -666,7 +782,7 @@ test("supports SameTask rolling continuity, NeedsInput approval flow, and sideba
   await expect(taskTree.locator('[data-tree-key="g:automated"]')).toHaveCount(0);
 });
 
-test("running composer replaces Send with Stop and keeps the Agents header focused", async ({
+test("running composer keeps Stop dedicated alongside Queue and keeps the Agents header focused", async ({
   workbench: page,
 }, testInfo) => {
   await page.setViewportSize({ width: 1280, height: 840 });
@@ -694,12 +810,35 @@ test("running composer replaces Send with Stop and keeps the Agents header focus
   await page.getByRole("textbox", { name: "Message" }).fill("Follow up");
   const queue = page.getByRole("button", { name: "Queue", exact: true });
   await expect(queue).toBeEnabled();
-  await expect(stop).toHaveCount(0);
-  const after = (await queue.boundingBox())!;
+  await expect(stop).toBeEnabled();
+  const after = (await stop.boundingBox())!;
   expect(after.x).toBeCloseTo(before.x, 0);
   expect(after.width).toBeCloseTo(before.width, 0);
-  await page.getByRole("button", { name: "Message Actions" }).click();
-  await expect(page.getByRole("menuitem", { name: "Stop", exact: true })).toBeVisible();
+});
+
+test("opens persistent automation scheduling directly from a new agent task", async ({ workbench: page }) => {
+  await page.setViewportSize({ width: 1280, height: 840 });
+  await installAutomationDesktopHarness(page);
+
+  await page.evaluate(async () => {
+    const storeModule = "/src/features/agents/store.ts";
+    const store = await import(/* @vite-ignore */ storeModule);
+    store.openHome();
+  });
+
+  const composer = page.getByRole("textbox", { name: "Message", exact: true });
+  await composer.fill("Review the weekly changelog");
+  await page.getByRole("button", { name: "Add Context", exact: true }).click();
+  const automate = page.getByRole("menuitem", { name: "New Agent Automation…", exact: true });
+  await expect(automate).toBeVisible();
+  await automate.click();
+  const dialog = page.getByRole("dialog", { name: "New Automation" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByLabel("Prompt Instructions")).toHaveValue("Review the weekly changelog");
+  await expect(dialog.getByRole("button", { name: "Agent", exact: true })).toContainText("Claude Code");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).not.toBeVisible();
+  await expect(composer).toHaveText("Review the weekly changelog");
 });
 
 test("schedules in-session Send Later, /loop recurring prompts, and /automate from SessionComposer", async ({
@@ -717,11 +856,12 @@ test("schedules in-session Send Later, /loop recurring prompts, and /automate fr
   const composerBox = page.getByRole("textbox", { name: "Message" });
   await expect(composerBox).toBeVisible();
 
-  // 1) Type a message and schedule via the clock menu ("Send in 15 minutes")
+  // 1) Type a message and schedule via the Add Context › Schedule submenu ("Send in 15 minutes")
   await composerBox.click();
   await page.keyboard.type("Verify staging deployment health");
-  await page.getByRole("button", { name: "Schedule or Loop Message" }).click();
-  await page.getByRole("menuitem", { name: "Send in 15 minutes" }).click();
+  await page.getByRole("button", { name: "Add Context", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Schedule or Loop Message", exact: true }).hover();
+  await page.getByRole("menuitem", { name: "Send in 15 minutes", exact: true }).click();
 
   const strip = page.getByTestId("session-schedule-strip");
   await expect(strip).toBeVisible();
@@ -1186,7 +1326,7 @@ test("requires McpConfirmHost confirmation even when MCP brave mode is enabled a
   await expect(provenance).toContainText("#4");
 
   // Expand the collapsed process group inside the visible scheduled run session, then expand the failed tool entry
-  const processGroup = page.locator("summary", { hasText: /^Read 1 file · 1 other tool call$/ });
+  const processGroup = page.locator("summary:visible", { hasText: /Read 1 file · 1 other tool call/ });
   await expect(processGroup).toBeVisible();
   await processGroup.click();
 
@@ -1578,4 +1718,445 @@ test("displays, preserves, and clears agent schedule overrides in Edit dialog, e
   });
 
   await expect(page.getByTestId("automation-provenance-next")).toContainText("Next (by agent):");
+});
+
+test("configures effort level and context window in Edit Automation dialog and preserves them across reopen", async ({
+  workbench: page,
+}) => {
+  await page.setViewportSize({ width: 1320, height: 860 });
+  await installAutomationDesktopHarness(page);
+
+  await page.evaluate(async () => {
+    const storeMod = "/src/features/agents/store.ts";
+    const autoMod = "/src/features/agents/automationsModel.ts";
+    const { useAgents } = await import(/* @vite-ignore */ storeMod);
+    const { openAutomations, refreshAutomations } = await import(/* @vite-ignore */ autoMod);
+
+    const copilotProvider: AgentProvider = {
+      id: "copilot",
+      name: "GitHub Copilot",
+      command: "copilot",
+      program: "copilot",
+      args: [],
+      defaultProgram: "copilot",
+      defaultArgs: [],
+      loginHint: null,
+      commandOverridden: false,
+      commandEditable: true,
+      commandReadOnlyReason: null,
+      installed: true,
+      env: {},
+      commands: [],
+      source: { kind: "builtin" },
+      config: [
+        {
+          id: "model",
+          category: "model",
+          name: "Model",
+          description: null,
+          current: "gemini-4-neon",
+          via: "option",
+          values: [
+            { value: "gemini-4-neon", name: "Gemini 4 Neon", description: null },
+            { value: "gpt-5", name: "GPT-5", description: null },
+          ],
+        },
+      ],
+      thoughtLevels: {
+        "gemini-4-neon": [
+          {
+            id: "reasoning_effort",
+            category: "thought_level",
+            name: "Effort Level",
+            description: null,
+            current: "medium",
+            via: "option",
+            values: [
+              { value: "low", name: "Low", description: "Minimal reasoning before responding." },
+              { value: "medium", name: "Medium", description: "Balanced reasoning and speed." },
+              { value: "high", name: "High", description: "More thorough reasoning." },
+              { value: "xhigh", name: "Extra High", description: "Extensive reasoning for the hardest tasks." },
+            ],
+          },
+          {
+            id: "context_tier",
+            category: "model_config",
+            name: "Context Size",
+            description: null,
+            current: "default",
+            via: "option",
+            values: [
+              { value: "default", name: "200K", description: "Default recommended context size" },
+              { value: "long_context", name: "1M", description: "Maximum context window for longer sessions" },
+            ],
+          },
+        ],
+        "gpt-5": [
+          {
+            id: "reasoning_effort",
+            category: "thought_level",
+            name: "Effort Level",
+            description: null,
+            current: "low",
+            via: "option",
+            values: [
+              { value: "low", name: "Low", description: null },
+              { value: "high", name: "High", description: null },
+            ],
+          },
+        ],
+      },
+    };
+
+    useAgents.setState((s: { providers: AgentProvider[] }) => ({
+      providers: [...s.providers.filter((p) => p.id !== "copilot"), copilotProvider],
+    }));
+
+    const prevRefresh = window.__ipc.handlers.agent_refresh_models;
+    window.__ipc.handlers.agent_refresh_models = (args) => {
+      if (args.provider === "copilot") {
+        return {
+          provider: "copilot",
+          config: copilotProvider.config,
+          thoughtLevels: copilotProvider.thoughtLevels,
+          refreshing: false,
+          refreshedAtMs: Date.now(),
+          retryAtMs: null,
+          error: null,
+        };
+      }
+      return prevRefresh ? prevRefresh(args) : null;
+    };
+
+    await window.__ipc.handlers.agent_automation_save!({
+      input: {
+        name: "Daily Farm (Self-Scheduling)",
+        enabled: true,
+        prompt: { text: "Run daily farm workflow.", files: [], images: [] },
+        workspace: { kind: "project", root: "/dev/acme-api", isolation: "local", autoCleanWorktree: false },
+        continuity: "sameTask",
+        provider: "copilot",
+        config: [{ id: "model", value: "gemini-4-neon" }],
+        permissions: "allowAll",
+        trigger: { kind: "daily", hour: 20, minute: 0, timeZone: "America/Los_Angeles" },
+        allowAgentSchedule: true,
+      },
+    });
+
+    await refreshAutomations();
+    await openAutomations();
+  });
+
+  const editor = page.getByTestId("automations-editor");
+  const row = editor.locator('[data-testid^="automation-row-"]', { hasText: "Daily Farm (Self-Scheduling)" });
+  await expect(row).toBeVisible();
+  await row.getByRole("button", { name: "Edit Automation" }).click();
+
+  const dialog = page.getByRole("dialog", { name: "Edit Automation" });
+  await expect(dialog.getByRole("button", { name: "Model", exact: true })).toContainText("Gemini 4 Neon");
+  const settingsChip = dialog.getByRole("button", { name: /^Model settings:/ });
+  await expect(settingsChip).toContainText("Medium · 200K");
+
+  // Pick Extra High effort + 1M context size and save
+  await settingsChip.click();
+  const settingsPopup = page.getByRole("dialog", { name: "Model settings" });
+  await expect(settingsPopup).toContainText("Effort Level");
+  await expect(settingsPopup).toContainText("Context Size");
+  await settingsPopup.getByRole("option", { name: /Extra High/ }).click();
+  await settingsPopup.getByRole("option", { name: /1M/ }).click();
+  await expect(dialog.getByRole("button", { name: /^Model settings:/ })).toContainText("Extra High · 1M");
+
+  // Dismiss popup then save
+  await page.keyboard.press("Escape");
+  await expect(settingsPopup).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Save Changes" }).click();
+  await expect(dialog).toHaveCount(0);
+
+  // Reopen Edit Automation -> Extra High · 1M is restored!
+  await row.getByRole("button", { name: "Edit Automation" }).click();
+  await expect(dialog.getByRole("button", { name: /^Model settings:/ })).toContainText("Extra High · 1M");
+});
+
+test("scrolls overflowing Schedules and Run History lists without clipping while keeping header, tabs, and footer pinned", async ({
+  workbench: page,
+}) => {
+  await page.setViewportSize({ width: 1120, height: 680 });
+  await installAutomationDesktopHarness(page);
+
+  const ids = await page.evaluate(async () => {
+    const autoMod = "/src/features/agents/automationsModel.ts";
+    const { openAutomations, refreshAutomations } = await import(/* @vite-ignore */ autoMod);
+    const createdIds: string[] = [];
+    const now = Date.now();
+
+    for (let i = 1; i <= 10; i++) {
+      const saved = (await window.__ipc.handlers.agent_automation_save!({
+        input: {
+          name: `Daily Workflow ${i} (Self-Scheduling)`,
+          enabled: true,
+          prompt: {
+            text: `Run recurring workflow #${i} and inspect CI, repository status, and pending follow-ups.`,
+            files: [],
+            images: [],
+          },
+          workspace: { kind: "project", root: "/dev/acme-api", isolation: "local", autoCleanWorktree: false },
+          continuity: "sameTask",
+          provider: "claude",
+          config: [],
+          permissions: "allowAll",
+          trigger: { kind: "daily", hour: (8 + i) % 24, minute: 0, timeZone: "UTC" },
+          allowAgentSchedule: i % 2 === 1,
+        },
+      })) as AgentAutomation_Serialize;
+      createdIds.push(saved.id);
+      if (i <= 3) {
+        window.__ipc.handlers.__test_set_override!({
+          id: saved.id,
+          nextRunOverrideMs: now + i * 1_800_000,
+          nextPromptOverride: `Follow up on workflow #${i} after cooldown completes.`,
+        });
+      }
+    }
+
+    // Trigger runs across automations so Run History also overflows the viewport.
+    for (let i = 0; i < 10; i++) {
+      await window.__ipc.handlers.agent_automation_run_now!({ id: createdIds[i % createdIds.length]! });
+      await window.__ipc.handlers.agent_automation_run_now!({ id: createdIds[i % createdIds.length]! });
+    }
+
+    await refreshAutomations();
+    await openAutomations({ tab: "schedules" });
+    return createdIds;
+  });
+
+  const editor = page.getByTestId("automations-editor");
+  const scrollBody = page.getByTestId("automations-scroll-body");
+  await expect(editor).toBeVisible();
+  await expect(editor.locator('[data-testid^="automation-row-"]')).toHaveCount(10);
+
+  // 1. Scroll container must overflow vertically, and the framed list must NOT clip its rows.
+  const schedulesMetrics = await scrollBody.evaluate((el) => {
+    const firstRow = el.querySelector<HTMLElement>('[data-testid^="automation-row-"]');
+    const listFrame = firstRow?.parentElement;
+    return {
+      clientHeight: el.clientHeight,
+      scrollHeight: el.scrollHeight,
+      listClientHeight: listFrame?.clientHeight ?? 0,
+      listScrollHeight: listFrame?.scrollHeight ?? 0,
+    };
+  });
+  expect(schedulesMetrics.scrollHeight).toBeGreaterThan(schedulesMetrics.clientHeight + 100);
+  expect(schedulesMetrics.listScrollHeight).toBeLessThanOrEqual(schedulesMetrics.listClientHeight + 1);
+
+  // 2. Scroll to the bottom -> last row is fully reachable & clickable while header, tabs, and footer stay pinned.
+  const rows = editor.locator('[data-testid^="automation-row-"]');
+  const lastRow = rows.last();
+  const lastRowId = (await lastRow.getAttribute("data-testid"))!.replace("automation-row-", "");
+  await scrollBody.evaluate((el) => {
+    el.scrollTop = el.scrollHeight;
+  });
+
+  const afterScroll = await scrollBody.evaluate((el) => ({
+    scrollTop: el.scrollTop,
+    rect: el.getBoundingClientRect(),
+  }));
+  expect(afterScroll.scrollTop).toBeGreaterThan(100);
+
+  const lastRowBox = await lastRow.boundingBox();
+  expect(lastRowBox).not.toBeNull();
+  expect(lastRowBox!.y).toBeGreaterThanOrEqual(afterScroll.rect.y - 1);
+  expect(lastRowBox!.y + lastRowBox!.height).toBeLessThanOrEqual(afterScroll.rect.y + afterScroll.rect.height + 1);
+
+  // Pinned chrome remains visible inside the editor while scrolled to the bottom.
+  const editorBox = (await editor.boundingBox())!;
+  const newBtnBox = (await editor.getByRole("button", { name: "New Automation" }).boundingBox())!;
+  const footerBox = (await editor.getByRole("checkbox", { name: /Keep automations running/ }).boundingBox())!;
+  expect(newBtnBox.y).toBeGreaterThanOrEqual(editorBox.y);
+  expect(newBtnBox.y + newBtnBox.height).toBeLessThanOrEqual(afterScroll.rect.y + 1);
+  expect(footerBox.y).toBeGreaterThanOrEqual(afterScroll.rect.y + afterScroll.rect.height - 1);
+  expect(footerBox.y + footerBox.height).toBeLessThanOrEqual(editorBox.y + editorBox.height + 1);
+
+  // Bottom row action button is genuinely interactive.
+  await lastRow.getByRole("button", { name: "Edit Automation" }).click();
+  await expect(page.getByRole("dialog", { name: "Edit Automation" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog", { name: "Edit Automation" })).toHaveCount(0);
+
+  // 3. Switch to Run History -> scroll resets to top and Run History also scrolls cleanly to its last run.
+  await editor.getByRole("tab", { name: /Run History/ }).click();
+  await expect(editor.locator('[data-testid^="automation-run-"]')).toHaveCount(20);
+  await expect.poll(() => scrollBody.evaluate((el) => el.scrollTop)).toBe(0);
+
+  const runsMetrics = await scrollBody.evaluate((el) => ({
+    clientHeight: el.clientHeight,
+    scrollHeight: el.scrollHeight,
+  }));
+  expect(runsMetrics.scrollHeight).toBeGreaterThan(runsMetrics.clientHeight + 100);
+
+  await scrollBody.evaluate((el) => {
+    el.scrollTop = el.scrollHeight;
+  });
+  const lastRunBox = (await editor.locator('[data-testid^="automation-run-"]').last().boundingBox())!;
+  const runsRect = await scrollBody.evaluate((el) => el.getBoundingClientRect());
+  expect(lastRunBox.y + lastRunBox.height).toBeLessThanOrEqual(runsRect.y + runsRect.height + 1);
+
+  // 4. Deep-linking back to the bottom-most schedule scrolls that focused row into view automatically.
+  expect(ids).toContain(lastRowId);
+  await page.evaluate(async (targetId) => {
+    const autoMod = "/src/features/agents/automationsModel.ts";
+    const { openAutomations } = await import(/* @vite-ignore */ autoMod);
+    openAutomations({ tab: "schedules", automationId: targetId });
+  }, lastRowId);
+
+  await expect.poll(() => scrollBody.evaluate((el) => el.scrollTop)).toBeGreaterThan(100);
+  const focusedBox = (await editor.getByTestId(`automation-row-${lastRowId}`).boundingBox())!;
+  const schedulesRect = await scrollBody.evaluate((el) => el.getBoundingClientRect());
+  expect(focusedBox.y).toBeGreaterThanOrEqual(schedulesRect.y - 1);
+  expect(focusedBox.y + focusedBox.height).toBeLessThanOrEqual(schedulesRect.y + schedulesRect.height + 1);
+});
+
+test("opens rich click-to-inspect automation inspector inside the tab without hover tooltip across wide split and narrow full-width layouts", async ({
+  workbench: page,
+}) => {
+  await page.setViewportSize({ width: 1320, height: 860 });
+  await installAutomationDesktopHarness(page);
+
+  await page.evaluate(async () => {
+    const autoMod = "/src/features/agents/automationsModel.ts";
+    const { openAutomations, refreshAutomations } = await import(/* @vite-ignore */ autoMod);
+
+    const longPrompt = [
+      "You are reviewing pull requests for this repository (`acme/openidea`). Run on schedule (every 5 minutes).",
+      "",
+      "## Goal",
+      "- Review every new incoming open PR for correctness, regressions, and edge cases.",
+      "- Follow up when a PR receives new commits or author replies.",
+      "",
+      "## Durable state",
+      "Keep state in `.openidea/pr-review-watchdog-state.json` (local only, do not commit).",
+      "",
+      "```json",
+      "{",
+      '  "prs": { "123": { "lastReviewedHeadSha": "abc1234", "lastReviewedAt": "2026-12-16T10:00:00Z" } }',
+      "}",
+      "```",
+      "",
+      "## Rules",
+      "1. Never switch branches or modify code.",
+      "2. Keep reviews concise, specific, and actionable.",
+    ].join("\n");
+
+    const first = (await window.__ipc.handlers.agent_automation_save!({
+      input: {
+        name: "PR Review Watchdog",
+        enabled: false,
+        prompt: { text: longPrompt, files: [], images: [] },
+        workspace: { kind: "project", root: "/dev/acme-api", isolation: "local", autoCleanWorktree: false },
+        continuity: "newTask",
+        provider: "claude",
+        config: [{ id: "model", value: "claude-sonnet-4.6" }],
+        permissions: "assisted",
+        trigger: { kind: "cron", expression: "*/5 * * * *", timeZone: "local" },
+        allowAgentSchedule: false,
+      },
+    })) as AgentAutomation_Serialize;
+
+    await window.__ipc.handlers.agent_automation_save!({
+      input: {
+        name: "Nightly Test & Lint Sweep",
+        enabled: true,
+        prompt: {
+          text: "## Sweep\n- Run `pnpm test` and `pnpm lint`\n- Report flaky failures cleanly.",
+          files: [],
+          images: [],
+        },
+        workspace: { kind: "project", root: "/dev/acme-api", isolation: "worktree", autoCleanWorktree: true },
+        continuity: "newTask",
+        provider: "claude",
+        config: [{ id: "model", value: "claude-sonnet-4.6" }],
+        permissions: "assisted",
+        trigger: { kind: "daily", hour: 22, minute: 0, timeZone: "local" },
+        allowAgentSchedule: false,
+      },
+    });
+
+    // Seed an unread run on PR Review Watchdog so the unread pill jumps straight into Recent Runs.
+    await window.__ipc.handlers.agent_automation_run_now!({ id: first.id });
+
+    await refreshAutomations();
+    await openAutomations({ tab: "schedules" });
+  });
+
+  const editor = page.getByTestId("automations-editor");
+  const watchdogRow = editor.locator('[data-testid^="automation-row-"]', { hasText: "PR Review Watchdog" });
+  await expect(watchdogRow).toBeVisible();
+
+  // 1. Hovering the truncated prompt must NOT pop up the old flattened hover tooltip.
+  const promptPreview = watchdogRow.locator("[data-no-tooltip]").first();
+  await promptPreview.hover();
+  await page.waitForTimeout(750);
+  await expect(page.locator('[role="tooltip"][data-placed]')).toHaveCount(0);
+
+  // 2. Clicking anywhere on the row (the prompt snippet) at wide viewport opens the right-side split panel inside the tab.
+  await promptPreview.click();
+  const inspector = editor.getByTestId("automation-inspector");
+  await expect(inspector).toBeVisible();
+  await expect(inspector).toHaveAttribute("data-inspector-mode", "split");
+  await expect(inspector.getByRole("heading", { name: "Goal" })).toBeVisible();
+  await expect(inspector.getByRole("heading", { name: "Durable state" })).toBeVisible();
+  await expect(inspector.getByRole("button", { name: "Copy Code" })).toBeVisible();
+
+  // Switch Rendered <-> Raw Markdown inside the inspector.
+  await inspector.getByRole("radio", { name: "Raw" }).click();
+  await expect(inspector.getByLabel("Raw Markdown")).toContainText("## Durable state");
+  await inspector.getByRole("radio", { name: "Rendered" }).click();
+  await expect(inspector.getByRole("heading", { name: "Durable state" })).toBeVisible();
+
+  // Click the other row on the left -> split panel swaps inspected automation in place.
+  const sweepRow = editor.locator('[data-testid^="automation-row-"]', { hasText: "Nightly Test & Lint Sweep" });
+  await sweepRow.getByRole("button", { name: "Nightly Test & Lint Sweep" }).click();
+  await expect(inspector.getByRole("heading", { name: "Sweep", exact: true })).toBeVisible();
+
+  // Click the unread pill on PR Review Watchdog -> opens inspector directly on Recent Runs tab.
+  await watchdogRow.getByRole("button", { name: "1 unread" }).click();
+  await expect(inspector.getByRole("tab", { name: /Recent Runs/ })).toHaveAttribute("aria-selected", "true");
+  await expect(inspector.locator('[data-testid^="inspector-run-"]')).toHaveCount(1);
+  await inspector.getByRole("button", { name: "Mark All as Read" }).click();
+  await expect(watchdogRow.getByRole("button", { name: /unread/ })).toHaveCount(0);
+
+  // Escape closes the split panel while keeping the row selected.
+  await page.keyboard.press("Escape");
+  await expect(inspector).toHaveCount(0);
+  await expect(watchdogRow).toHaveAttribute("data-selected", "true");
+
+  // 3. At narrow viewport (< 900px editor width), clicking a row opens the inspector at full tab width inside the tab.
+  await page.setViewportSize({ width: 880, height: 720 });
+  await watchdogRow.getByRole("button", { name: "PR Review Watchdog" }).click();
+  await expect(inspector).toBeVisible();
+  await expect(inspector).toHaveAttribute("data-inspector-mode", "full");
+  await expect(editor.getByTestId("automations-scroll-body")).toHaveCount(0);
+  await expect(inspector.getByRole("heading", { name: "Goal" })).toBeVisible();
+
+  // Verify the narrow inspector stays strictly inside the Automations editor tab bounds (never covering sidebar/toolbar).
+  const editorBox = (await editor.boundingBox())!;
+  const inspectorBox = (await inspector.boundingBox())!;
+  expect(inspectorBox.x).toBeGreaterThanOrEqual(editorBox.x - 1);
+  expect(inspectorBox.y).toBeGreaterThanOrEqual(editorBox.y - 1);
+  expect(inspectorBox.x + inspectorBox.width).toBeLessThanOrEqual(editorBox.x + editorBox.width + 1);
+  expect(inspectorBox.y + inspectorBox.height).toBeLessThanOrEqual(editorBox.y + editorBox.height + 1);
+
+  // Back button returns to the list with the row still selected and focused.
+  await inspector.getByRole("button", { name: "Back" }).click();
+  await expect(inspector).toHaveCount(0);
+  await expect(watchdogRow).toBeVisible();
+  await expect(watchdogRow).toHaveAttribute("data-selected", "true");
+  await expect(watchdogRow.getByRole("button", { name: "PR Review Watchdog" })).toBeFocused();
+
+  // Reopen in narrow mode and confirm Escape also returns to the list with the row still selected.
+  await watchdogRow.getByRole("button", { name: "PR Review Watchdog" }).click();
+  await expect(inspector).toHaveAttribute("data-inspector-mode", "full");
+  await page.keyboard.press("Escape");
+  await expect(inspector).toHaveCount(0);
+  await expect(watchdogRow).toHaveAttribute("data-selected", "true");
+  await expect(watchdogRow.getByRole("button", { name: "PR Review Watchdog" })).toBeFocused();
 });

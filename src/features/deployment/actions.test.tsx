@@ -1,9 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { DeploymentServerValid } from "@/platform/remoteSettings";
 import type { SyncEntry } from "@/platform/ipc";
+import { hasIcon } from "@/ui/icons";
 
 const mocks = vi.hoisted(() => ({
-  actions: [] as { id: string; run: (context: { arg: string[] }) => unknown }[],
+  actions: [] as { id: string; icon?: string; hidden?: boolean; run: (context: { arg: string[] }) => unknown }[],
   servers: [] as DeploymentServerValid[],
   groups: [] as { id: string; name: string; servers: string[] }[],
   defaultServer: "one",
@@ -13,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   upload: vi.fn(),
   compare: vi.fn(),
   probe: vi.fn(),
+  entryKind: vi.fn(),
   remoteOpen: vi.fn(),
   readText: vi.fn(),
   execute: vi.fn(),
@@ -22,6 +24,9 @@ const mocks = vi.hoisted(() => ({
   attachedPaths: [] as string[],
   desktop: false,
   openWindow: vi.fn(),
+  info: vi.fn(),
+  settingsSet: vi.fn(),
+  autoUpload: "never",
 }));
 vi.mock("./windowBridge", () => ({ showDeploymentComparison: mocks.openWindow }));
 vi.mock("@/editor/api", () => ({
@@ -40,11 +45,16 @@ vi.mock("@/platform/openUrl", () => ({ openExternalUrl: vi.fn() }));
 vi.mock("@/platform/context", () => ({ getContext: () => ({}) }));
 vi.mock("@/platform/project", () => ({
   relativePath: (root: string, path: string) => path.replace(`${root}/`, ""),
-  useProject: { getState: () => ({ project: { root: "/project" } }) },
+  useProject: { getState: () => ({ project: { root: "/project" } }), setState: vi.fn() },
 }));
 vi.mock("@/platform/workflowSettings", () => ({
   workflowSettings: () => ({
-    deployment: { servers: mocks.servers, groups: mocks.groups, defaultServer: mocks.defaultServer },
+    deployment: {
+      servers: mocks.servers,
+      groups: mocks.groups,
+      defaultServer: mocks.defaultServer,
+      autoUpload: mocks.autoUpload,
+    },
   }),
 }));
 vi.mock("@/workbench/contributions", () => ({
@@ -65,12 +75,15 @@ vi.mock("@/platform/ipc", () => ({
     deployUpload: mocks.upload,
     deployCompare: mocks.compare,
     fsProbe: mocks.probe,
+    fsEntryKind: mocks.entryKind,
     remoteOpen: mocks.remoteOpen,
     fsReadText: mocks.readText,
     deploySync: mocks.sync,
+    deployInfo: mocks.info,
+    settingsSet: mocks.settingsSet,
   },
 }));
-import { registerDeploymentActions, runSync } from "./actions";
+import { compareRemoteFile, registerDeploymentActions, runSync } from "./actions";
 import { useDeployment } from "./store";
 
 async function run(id: string, paths = ["/project/a", "/project/b"]) {
@@ -86,6 +99,7 @@ beforeEach(() => {
   mocks.servers = ["one", "two"].map((id) => ({ id, name: id, kind: "local" }) as DeploymentServerValid);
   mocks.groups = [];
   mocks.defaultServer = "one";
+  mocks.autoUpload = "never";
   mocks.coverage = [
     {
       server: "one",
@@ -143,6 +157,48 @@ describe("server groups", () => {
     await run("deployment.uploadTo");
     await vi.waitFor(() => expect(mocks.upload).toHaveBeenCalledTimes(2));
     expect(mocks.upload.mock.calls.map((c) => c[1])).toEqual(["two", "one"]);
+  });
+});
+describe("no default server", () => {
+  const start = (id: string) => mocks.actions.find((action) => action.id === id)!.run({ arg: ["/project/a"] });
+
+  it.each(
+    [
+      "deployment.uploadToDefault",
+      "deployment.downloadFromDefault",
+      "deployment.syncWithDefault",
+      "deployment.compareWithDefault",
+      "deployment.deleteFromServer",
+      "deployment.openInBrowser",
+    ].flatMap((id) => ["", "gone"].map((none) => [id, none] as const)),
+  )("asks for a server, even when there is only one (%s, default %j)", async (id, none) => {
+    mocks.servers = [mocks.servers[0]!];
+    mocks.defaultServer = none;
+    start(id);
+    await vi.waitFor(() => expect(mocks.choose).toHaveBeenCalledWith(expect.objectContaining({ items: ["one"] })));
+    // The chooser was cancelled: nothing ran.
+    for (const command of [mocks.upload, mocks.compare, mocks.info]) expect(command).not.toHaveBeenCalled();
+  });
+  it("uploads to the server chosen", async () => {
+    mocks.defaultServer = "";
+    mocks.choose.mockResolvedValue("one");
+    start("deployment.uploadToDefault");
+    await vi.waitFor(() => expect(mocks.upload).toHaveBeenCalledWith(["/project/a"], "one", 1));
+  });
+  it("does not turn automatic upload on, but still turns it off", async () => {
+    mocks.defaultServer = "";
+    start("deployment.toggleAutoUpload");
+    expect(mocks.notify).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Automatic upload needs a default server" }),
+    );
+    expect(mocks.settingsSet).not.toHaveBeenCalled();
+    mocks.autoUpload = "always";
+    start("deployment.toggleAutoUpload");
+    expect(mocks.settingsSet).toHaveBeenCalledWith("project", "deployment.autoUpload", '"never"');
+  });
+  it("turns automatic upload on with a default server", () => {
+    start("deployment.toggleAutoUpload");
+    expect(mocks.settingsSet).toHaveBeenCalledWith("project", "deployment.autoUpload", '"always"');
   });
 });
 describe("deployment eligibility", () => {
@@ -355,5 +411,98 @@ describe("Compare with Deployed Version", () => {
     await compare("deployment.compareWith");
     expect(mocks.compare).not.toHaveBeenCalled();
     expect(mocks.execute).not.toHaveBeenCalled();
+  });
+});
+
+describe("Compare with Local Version (Remote Host)", () => {
+  const two = () => mocks.servers[1]!;
+  const remote = { path: "/srv/two/a", size: 8 };
+
+  it("diffs the mapped local file with the clicked server file, on that server, without asking", async () => {
+    mocks.entryKind.mockResolvedValue("file");
+    await compareRemoteFile(two(), "/project/a", remote);
+    expect(mocks.choose).not.toHaveBeenCalled();
+    // The clicked remote path is used as is, not mapped back from the local path.
+    expect(mocks.compare).not.toHaveBeenCalled();
+    expect(mocks.remoteOpen).toHaveBeenCalledWith(expect.anything(), "/srv/two/a");
+    expect(mocks.execute).toHaveBeenCalledWith("vcs.openDiff", {
+      path: "/project/a",
+      title: "a",
+      left: { type: "file", path: "/project/a", label: "Local: a" },
+      right: { type: "text", text: "deployed", label: "two: /srv/two/a" },
+    });
+  });
+
+  it("shows a server-only file next to an empty local side", async () => {
+    mocks.entryKind.mockRejectedValue(new Error("No such file or directory"));
+    await compareRemoteFile(two(), "/project/new.php", { path: "/srv/two/new.php", size: 8 });
+    expect(mocks.execute).toHaveBeenCalledWith(
+      "vcs.openDiff",
+      expect.objectContaining({
+        left: { type: "text", text: "", label: "Local: (does not exist)" },
+        right: { type: "text", text: "deployed", label: "two: /srv/two/new.php" },
+      }),
+    );
+  });
+
+  it("refuses a local folder and a local path outside the project", async () => {
+    mocks.entryKind.mockResolvedValue("dir");
+    await compareRemoteFile(two(), "/project/assets", remote);
+    expect(mocks.notify).toHaveBeenLastCalledWith(
+      expect.objectContaining({ title: "Select a file to compare its contents" }),
+    );
+    await compareRemoteFile(two(), "/projects-old/a", remote);
+    expect(mocks.notify).toHaveBeenLastCalledWith(
+      expect.objectContaining({ level: "warning", title: "Not mapped to a project path", body: "/projects-old/a" }),
+    );
+    expect(mocks.entryKind).toHaveBeenCalledTimes(1);
+    expect(mocks.remoteOpen).not.toHaveBeenCalled();
+    expect(mocks.execute).not.toHaveBeenCalled();
+  });
+
+  it("refuses a file too large to show, before downloading it", async () => {
+    mocks.entryKind.mockResolvedValue("file");
+    await compareRemoteFile(two(), "/project/a", { path: "/srv/two/a", size: 9 * 1024 * 1024 });
+    expect(mocks.remoteOpen).not.toHaveBeenCalled();
+    expect(mocks.notify).toHaveBeenCalledWith(expect.objectContaining({ title: "This file is too large to compare." }));
+  });
+});
+
+describe("toolbar customization eligibility", () => {
+  const byId = (id: string) => mocks.actions.find((action) => action.id === id);
+
+  it.each([
+    ["deployment.uploadToDefault", "export"],
+    ["deployment.uploadTo", "export"],
+    ["deployment.downloadFromDefault", "download"],
+    ["deployment.downloadFrom", "download"],
+    ["deployment.compareWithDefault", "diff"],
+    ["deployment.compareWith", "diff"],
+    ["deployment.syncWith", "refresh"],
+    ["deployment.syncWithDefault", "refresh"],
+  ])("exposes %s with a valid icon (%s) for Customize Main Toolbar", (id, icon) => {
+    const action = byId(id);
+    expect(action).toBeDefined();
+    expect(action?.hidden).toBeFalsy();
+    expect(action?.icon).toBe(icon);
+    expect(hasIcon(action!.icon!)).toBe(true);
+  });
+
+  it("keeps internal actions hidden and Automatic Upload iconless", () => {
+    for (const id of [
+      "deployment.uploadLocalInto",
+      "deployment.uploadFiles",
+      "deployment.uploadFolder",
+      "deployment.downloadRemoteInto",
+      "deployment.syncWithLocal",
+      "deployment.compareWithLocal",
+    ]) {
+      expect(byId(id)?.hidden).toBe(true);
+    }
+    expect(byId("deployment.toggleAutoUpload")?.icon).toBeUndefined();
+    expect(byId("deployment.deleteFromServer")?.icon).toBe("trash");
+    expect(byId("deployment.browseRemoteHost")?.icon).toBe("web");
+    expect(byId("deployment.openInBrowser")?.icon).toBe("web");
+    expect(byId("deployment.configure")?.icon).toBe("settings");
   });
 });

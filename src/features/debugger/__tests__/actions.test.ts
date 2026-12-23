@@ -42,6 +42,7 @@ const ipc = vi.hoisted(() => {
       ok({ address: reference, data: Array<number>(count).fill(offset & 0xff), unreadableBytes: 0 }),
     ),
     debugStart: vi.fn((_launch: { extraJson: string | null }) => ok(42)),
+    debugStop: vi.fn((_session: number) => ok(null)),
     debugSetBreakpoints: vi.fn(() => ok([])),
     debugBreakpointStates: vi.fn(() => ok([])),
     sdkPhpEffective: vi.fn(() => ok<string | null>("/opt/php81/bin/php")),
@@ -69,13 +70,16 @@ vi.mock("@/editor/api", async (importOriginal) => {
   return { ...real, activeEditor: () => editor.current };
 });
 
-const opened = vi.hoisted(() => [] as Array<{ path: string; focus: boolean | undefined }>);
+const opened = vi.hoisted(
+  () => [] as Array<{ path: string; focus: boolean | undefined; scroll?: "center" | "visible" | undefined }>,
+);
 vi.mock("@/workbench/contributions", async (importOriginal) => {
   const real = await importOriginal<typeof import("@/workbench/contributions")>();
   return {
     ...real,
     maybeEditorService: () => ({
-      openFile: async (path: string, o?: { focus?: boolean }) => void opened.push({ path, focus: o?.focus }),
+      openFile: async (path: string, o?: { focus?: boolean; scroll?: "center" | "visible" }) =>
+        void opened.push({ path, focus: o?.focus, ...(o?.scroll ? { scroll: o.scroll } : {}) }),
       saveAll,
     }),
   };
@@ -100,7 +104,14 @@ import {
   removeAllSpecial,
   useSpecialBreakpoints,
 } from "../breakpoints/special";
-import { publishContext, updateExecutionPoint, useExecutionPoint, useDebug, type DebugSession } from "../state";
+import {
+  publishContext,
+  selectFrame,
+  updateExecutionPoint,
+  useExecutionPoint,
+  useDebug,
+  type DebugSession,
+} from "../state";
 import { useJsProfile, watchProfiledSessions } from "../js/profile";
 import { focusDebugView, blurDebugView } from "../ui/focusedView";
 import { useOverlays } from "../ui/popoverStore";
@@ -203,6 +214,9 @@ describe("debugger actions (IDEA parity)", () => {
       "debug.forceRunToCursor": ["Meta+Alt+F9"],
       "debug.showExecutionPoint": ["Alt+F10"],
       "debug.setValue": ["F2"],
+      "debug.moveWatchUp": ["Alt+Shift+Up"],
+      "debug.moveWatchDown": ["Alt+Shift+Down"],
+      "debug.jumpToTypeSource": ["Shift+F4"],
       "debug.jumpToSource": ["F4", "Meta+Down"],
       "debug.resetFrame": undefined,
       "debug.memory.refresh": undefined,
@@ -226,6 +240,9 @@ describe("debugger actions (IDEA parity)", () => {
     }
     // F2 / F4 only act inside the debugger views, so the editor keeps its own.
     expect(getAction("debug.setValue")!.keyWhen).toBe("debugVariablesFocus");
+    expect(getAction("debug.moveWatchUp")!.keyWhen).toBe("debugVariablesFocus");
+    expect(getAction("debug.moveWatchDown")!.keyWhen).toBe("debugVariablesFocus");
+    expect(getAction("debug.jumpToTypeSource")!.keyWhen).toBe("debugVariablesFocus");
     expect(getAction("debug.jumpToSource")!.keyWhen).toBe("debugFramesFocus || debugVariablesFocus");
   });
 
@@ -457,7 +474,16 @@ describe("debugger actions (IDEA parity)", () => {
     await executeAction("debug.showExecutionPoint");
     await settle();
     expect(useDebug.getState().sessions[3]!.selectedFrame).toBe(70);
-    expect(opened.at(-1)).toEqual({ path: "/p/app.py", focus: true });
+    // Like a step: the execution line stays where it is when it is already on screen.
+    expect(opened.at(-1)).toEqual({ path: "/p/app.py", focus: true, scroll: "visible" });
+  });
+
+  it("scrolls only when needed to the top frame, and centres any other frame", () => {
+    paused();
+    selectFrame(3, 70);
+    expect(opened.at(-1)).toEqual({ path: "/p/app.py", focus: false, scroll: "visible" });
+    selectFrame(3, 71);
+    expect(opened.at(-1)).toEqual({ path: "/p/app.py", focus: false, scroll: "center" });
   });
 
   it("Jump to Source and Set Value go to the focused debugger view", async () => {
@@ -473,7 +499,7 @@ describe("debugger actions (IDEA parity)", () => {
     // No view focused: the selected frame's source.
     await executeAction("debug.jumpToSource");
     await settle();
-    expect(opened.at(-1)).toEqual({ path: "/p/app.py", focus: true });
+    expect(opened.at(-1)).toEqual({ path: "/p/app.py", focus: true, scroll: "center" });
   });
 
   it("puts no new breakpoint on a blank line", async () => {
@@ -631,6 +657,47 @@ describe("debugger actions (IDEA parity)", () => {
     };
     await executeAction("debug.evaluate");
     expect(useOverlays.getState().evaluate?.expression).toBe("total = order.items\nfor i in x:");
+  });
+
+  it("Evaluate prefills the selected value's expression while the Variables view has focus", async () => {
+    paused();
+    const doc = "total = order.items";
+    editor.current = {
+      ctx: { path: "/p/a.py", language: "python" },
+      view: { state: EditorState.create({ doc, selection: { anchor: doc.indexOf("items") + 2 } }) },
+    };
+    let selected: string | undefined = "order.items[0].price";
+    focusDebugView({ view: "variables", evaluateSeed: () => selected });
+    try {
+      await executeAction("debug.evaluate");
+      expect(useOverlays.getState().evaluate?.expression).toBe("order.items[0].price");
+      // A row with no expression of its own (a scope, a value the adapter can't name): the editor's.
+      selected = undefined;
+      await executeAction("debug.evaluate");
+      expect(useOverlays.getState().evaluate?.expression).toBe("order.items");
+    } finally {
+      blurDebugView("variables");
+    }
+    // Frames has no expression to offer: the editor's.
+    focusDebugView({ view: "frames" });
+    try {
+      await executeAction("debug.evaluate");
+      expect(useOverlays.getState().evaluate?.expression).toBe("order.items");
+    } finally {
+      blurDebugView("frames");
+    }
+  });
+
+  it("Mark Object dispatches to the focused Variables view while paused", async () => {
+    paused();
+    const markObject = vi.fn();
+    focusDebugView({ view: "variables", markObject });
+    try {
+      await executeAction("debug.markObject");
+      expect(markObject).toHaveBeenCalledTimes(1);
+    } finally {
+      blurDebugView("variables");
+    }
   });
 });
 
@@ -814,6 +881,71 @@ it("links an attach to the run it debugs, so the run's thread dumps go through t
   const { __openideaRun: run, ...linked } = extra(0);
   expect(run).toBe(31);
   expect(extra(1)).toEqual(linked);
+});
+
+it("listens for Xdebug before starting a PHP run in a container, then follows that run", async () => {
+  useProject.setState({ project: { root: "/p" } as never });
+  ipc.debugStart.mockClear();
+  ipc.debugStop.mockClear();
+  const order: string[] = [];
+  ipc.debugStart.mockImplementationOnce((_launch: { extraJson: string | null }) => {
+    order.push("listen");
+    return ipc.ok(42);
+  });
+  const listen = {
+    name: "app",
+    adapter: "php-debug",
+    port: 41777,
+    mounts: [
+      ["/var/www/html", "/p"],
+      ["/var/www/shared", "/q"],
+    ],
+  };
+  await executeAction("debug.attach", {
+    ...listen,
+    startProcess: async () => {
+      order.push("run");
+      return 31;
+    },
+  });
+  expect(order).toEqual(["listen", "run"]);
+  const launch = ipc.debugStart.mock.calls[0]![0] as unknown as { adapter: string; request: string; extraJson: string };
+  expect(launch).toMatchObject({ adapter: "php-debug", request: "launch" });
+  expect(JSON.parse(launch.extraJson)).toEqual({
+    port: 41777,
+    pathMappings: { "/var/www/html": "/p", "/var/www/shared": "/q" },
+  });
+  expect(useDebug.getState().sessions[42]?.process, "Stop ends the run too").toBe(31);
+  expect(ipc.debugStop).not.toHaveBeenCalled();
+
+  // A run that did not start leaves nothing listening.
+  ipc.debugStart.mockResolvedValueOnce({ status: "ok", data: 43 } as never);
+  await executeAction("debug.attach", { ...listen, startProcess: async () => null });
+  expect(ipc.debugStop).toHaveBeenCalledWith(43);
+});
+
+it("starts the PHP run after installing php-debug from the missing-adapter notification", async () => {
+  useProject.setState({ project: { root: "/p" } as never });
+  ipc.debugStart.mockClear();
+  const notify = vi.fn();
+  provideNotificationService({ notify });
+  const install = vi.fn(async () => {});
+  const unregister = registerActions([{ id: "tools.install", title: "Install", run: () => install() }]);
+  ipc.debugStart.mockResolvedValueOnce({
+    status: "error",
+    error: { kind: "unavailable", message: "debug adapter `php-debug` not found", data: null },
+  } as never);
+  ipc.debugStart.mockResolvedValueOnce({ status: "ok", data: 44 } as never);
+  const startProcess = vi.fn(async () => 32);
+  await executeAction("debug.attach", { name: "app", adapter: "php-debug", port: 41778, mounts: [], startProcess });
+  expect(startProcess, "nothing listens yet").not.toHaveBeenCalled();
+  const n = notify.mock.calls.find((c) => c[0].key === "debug.start")![0];
+  n.actions[0].run();
+  await vi.waitFor(() => expect(startProcess).toHaveBeenCalledOnce());
+  expect(install).toHaveBeenCalledOnce();
+  expect(ipc.debugStart).toHaveBeenCalledTimes(2);
+  await vi.waitFor(() => expect(useDebug.getState().sessions[44]?.process).toBe(32));
+  unregister();
 });
 
 it("passes an attachable's extra arguments, such as Xcode's source map, to the adapter", async () => {

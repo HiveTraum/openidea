@@ -6,9 +6,10 @@ import { executeAction } from "@/platform/actions";
 import { usePlatform } from "@/platform/platformInfo";
 import { useProject } from "@/platform/project";
 import { useWorkflowSettings } from "@/platform/workflowSettings";
-import { isRemoteWindow } from "@/platform/remote";
+import { choosePath } from "@/platform/choosePath";
 import { Button, Checkbox, Dialog, Icon, IconButton, Input, Menu, Select, Tabs, T, type MenuItem } from "@/ui";
 import { useTx } from "@/platform/i18n";
+import { formatBinding } from "@/platform/keymap";
 import { BeforeLaunchTasks } from "./BeforeLaunchTasks";
 import {
   TOMCAT_BUILD_TASK,
@@ -81,11 +82,9 @@ function serializeEnvPairs(rows: ReadonlyArray<{ name: string; value: string }>)
   return rows.map((r) => `${r.name}=${r.value}`).join("\n");
 }
 
-async function pickLocalPath(directory: boolean, defaultPath?: string): Promise<string | null> {
-  if (!isTauri() || isRemoteWindow()) return null;
-  const { open } = await import("@/platform/dialog");
-  const picked = await open({ directory, multiple: false, defaultPath: defaultPath || undefined });
-  return typeof picked === "string" ? picked : Array.isArray(picked) ? (picked[0] ?? null) : null;
+/** A file or folder on the project host (the remote host in a remote window); null when cancelled. */
+function pickHostPath(directory: boolean, defaultPath?: string): Promise<string | null> {
+  return choosePath({ directory, defaultPath: defaultPath || undefined });
 }
 
 /** Local installation validation, server profiles, and WAR artifact discovery. */
@@ -346,7 +345,7 @@ export function TomcatSettings({
       label: deployment === "war" ? "WAR file" : "Exploded directory",
       icon: "folder-open",
       run: () => {
-        void pickLocalPath(deployment === "directory").then((picked) => {
+        void pickHostPath(deployment === "directory").then((picked) => {
           if (!picked) return;
           const name =
             picked
@@ -482,7 +481,7 @@ export function TomcatSettings({
                   icon="expand-all"
                   size="small"
                   iconSize={13}
-                  title="Expand (⇧⏎)"
+                  title={tx`Expand (${formatBinding("Shift+Enter")})`}
                   className={styles.tomcatInlineIconBtn}
                   onClick={() => setVmDialogOpen(true)}
                 />
@@ -543,7 +542,7 @@ export function TomcatSettings({
                   placeholder={defaultJrePlaceholder}
                   onChange={(e) => setParams({ jre: e.target.value })}
                 />
-                {isTauri() && !isRemoteWindow() && (
+                {isTauri() && (
                   <IconButton
                     icon="folder-open"
                     size="small"
@@ -551,7 +550,7 @@ export function TomcatSettings({
                     title="Browse…"
                     className={styles.tomcatInlineIconBtn}
                     onClick={() =>
-                      void pickLocalPath(true, config.params?.jre || undefined).then((picked) => {
+                      void pickHostPath(true, config.params?.jre || undefined).then((picked) => {
                         if (picked) setParams({ jre: picked });
                       })
                     }
@@ -592,7 +591,8 @@ export function TomcatSettings({
                     <Input
                       mono
                       aria-label="HTTP port"
-                      value={config.params?.httpPort ?? "8080"}
+                      value={config.params?.httpPort ?? ""}
+                      placeholder="8080"
                       onChange={(e) => setParams({ httpPort: e.target.value })}
                     />
                   </div>
@@ -759,7 +759,7 @@ export function TomcatSettings({
                       placeholder="META-INF/context.xml from application"
                       onChange={(e) => updateSelected({ contextDescriptor: e.target.value })}
                     />
-                    {isTauri() && !isRemoteWindow() && (
+                    {isTauri() && (
                       <IconButton
                         icon="folder-open"
                         size="small"
@@ -767,11 +767,9 @@ export function TomcatSettings({
                         title="Browse…"
                         className={styles.tomcatInlineIconBtn}
                         onClick={() =>
-                          void pickLocalPath(false, selectedDeployment.contextDescriptor || undefined).then(
-                            (picked) => {
-                              if (picked) updateSelected({ contextDescriptor: picked });
-                            },
-                          )
+                          void pickHostPath(false, selectedDeployment.contextDescriptor || undefined).then((picked) => {
+                            if (picked) updateSelected({ contextDescriptor: picked });
+                          })
                         }
                       />
                     )}
@@ -798,16 +796,16 @@ export function TomcatSettings({
                   value={config.outputFile ?? ""}
                   onChange={(e) => onChange({ ...config, outputFile: e.target.value })}
                 />
-                {isTauri() && !isRemoteWindow() && (
+                {isTauri() && (
                   <IconButton
                     icon="folder-open"
                     size="small"
                     iconSize={13}
-                    title="Browse… (⇧⏎)"
+                    title={tx`Browse… (${formatBinding("Shift+Enter")})`}
                     disabled={config.outputFile === null || config.outputFile === undefined}
                     className={styles.tomcatInlineIconBtn}
                     onClick={() =>
-                      void pickLocalPath(false, config.outputFile || undefined).then((picked) => {
+                      void pickHostPath(false, config.outputFile || undefined).then((picked) => {
                         if (picked) onChange({ ...config, outputFile: picked });
                       })
                     }
@@ -870,7 +868,7 @@ export function TomcatSettings({
                     placeholder="Default (bin/catalina.sh run)"
                     onChange={(e) => setParams({ startupScript: e.target.value, useDefaultStartup: "false" })}
                   />
-                  {isTauri() && !isRemoteWindow() && (
+                  {isTauri() && (
                     <IconButton
                       icon="folder-open"
                       size="small"
@@ -879,7 +877,7 @@ export function TomcatSettings({
                       disabled={useDefaultStartup}
                       className={styles.tomcatInlineIconBtn}
                       onClick={() =>
-                        void pickLocalPath(false, home || undefined).then((picked) => {
+                        void pickHostPath(false, home || undefined).then((picked) => {
                           if (picked) setParams({ startupScript: picked, useDefaultStartup: "false" });
                         })
                       }
@@ -908,7 +906,7 @@ export function TomcatSettings({
                     placeholder="Default (bin/catalina.sh stop)"
                     onChange={(e) => setParams({ shutdownScript: e.target.value, useDefaultShutdown: "false" })}
                   />
-                  {isTauri() && !isRemoteWindow() && (
+                  {isTauri() && (
                     <IconButton
                       icon="folder-open"
                       size="small"
@@ -917,7 +915,7 @@ export function TomcatSettings({
                       disabled={useDefaultShutdown}
                       className={styles.tomcatInlineIconBtn}
                       onClick={() =>
-                        void pickLocalPath(false, home || undefined).then((picked) => {
+                        void pickHostPath(false, home || undefined).then((picked) => {
                           if (picked) setParams({ shutdownScript: picked, useDefaultShutdown: "false" });
                         })
                       }
@@ -1247,7 +1245,7 @@ function ApplicationServersDialog({
 
   const addLibrary = async (directory = false) => {
     if (!current) return;
-    const picked = await pickLocalPath(directory, current.home || undefined);
+    const picked = await pickHostPath(directory, current.home || undefined);
     if (!picked || current.libraries.includes(picked)) return;
     updateCurrent({ libraries: [...current.libraries, picked] });
     setSelectedLib(picked);
@@ -1347,7 +1345,7 @@ function ApplicationServersDialog({
                       inspectHome(current.id, v);
                     }}
                   />
-                  {isTauri() && !isRemoteWindow() && (
+                  {isTauri() && (
                     <IconButton
                       icon="folder-open"
                       size="small"
@@ -1355,7 +1353,7 @@ function ApplicationServersDialog({
                       title="Browse…"
                       className={styles.tomcatInlineIconBtn}
                       onClick={() =>
-                        void pickLocalPath(true, current.home || undefined).then((picked) => {
+                        void pickHostPath(true, current.home || undefined).then((picked) => {
                           if (!picked) return;
                           updateCurrent({
                             home: picked,
@@ -1391,7 +1389,7 @@ function ApplicationServersDialog({
                     value={current.base}
                     onChange={(e) => updateCurrent({ base: e.target.value })}
                   />
-                  {isTauri() && !isRemoteWindow() && (
+                  {isTauri() && (
                     <IconButton
                       icon="folder-open"
                       size="small"
@@ -1399,7 +1397,7 @@ function ApplicationServersDialog({
                       title="Browse…"
                       className={styles.tomcatInlineIconBtn}
                       onClick={() =>
-                        void pickLocalPath(true, current.base || current.home || undefined).then((picked) => {
+                        void pickHostPath(true, current.base || current.home || undefined).then((picked) => {
                           if (picked) updateCurrent({ base: picked });
                         })
                       }
@@ -1582,11 +1580,11 @@ function AddTomcatServerDialog({
               icon="folder-open"
               size="small"
               iconSize={13}
-              title="Browse… (⇧⏎)"
+              title={tx`Browse… (${formatBinding("Shift+Enter")})`}
               className={styles.tomcatInlineIconBtn}
               onClick={() => {
-                if (isTauri() && !isRemoteWindow()) {
-                  void pickLocalPath(true, home || undefined).then((picked) => {
+                if (isTauri()) {
+                  void pickHostPath(true, home || undefined).then((picked) => {
                     if (!picked) return;
                     setHome(picked);
                     if (!base || base === home) setBase(picked);
@@ -1632,11 +1630,11 @@ function AddTomcatServerDialog({
               icon="folder-open"
               size="small"
               iconSize={13}
-              title="Browse… (⇧⏎)"
+              title={tx`Browse… (${formatBinding("Shift+Enter")})`}
               className={styles.tomcatInlineIconBtn}
               onClick={() => {
-                if (isTauri() && !isRemoteWindow()) {
-                  void pickLocalPath(true, base || home || undefined).then((picked) => {
+                if (isTauri()) {
+                  void pickHostPath(true, base || home || undefined).then((picked) => {
                     if (picked) setBase(picked);
                   });
                 }

@@ -1,5 +1,6 @@
 /**
- * Gutter ▶ icons on the profiles of a .NET project's `Properties/launchSettings.json`:
+ * Gutter ▶ icons on the profiles of a .NET project's `Properties/launchSettings.json`
+ * (`My Project/launchSettings.json` in Visual Basic):
  * Run / Debug launch the project's configuration for that profile.
  */
 import type { Extension } from "@codemirror/state";
@@ -14,7 +15,7 @@ import { dotnetCommand } from "./dotnetTypes";
 import { entryGutter, objectEntries, type ScriptEntry } from "./npmGutter";
 import { loadConfigs, useRun } from "./store";
 
-const FILE = /(^|\/)Properties\/launchSettings\.json$/;
+const FILE = /(^|\/)(?:Properties|My Project)\/launchSettings\.json$/;
 
 /** The project directory of a `launchSettings.json`, relative to the project root when inside it. */
 function projectDir(path: string): string {
@@ -35,7 +36,14 @@ export function profileConfig(
   profile: string,
 ): { config: RunConfig; saved: boolean } | null {
   const dir = projectDir(path);
-  const ofProject = configs.filter((c) => c.kind === "dotnet" && dirOf(c.params?.project ?? "") === dir);
+  // Each project reads one of the two folders, as `dotnet run` does.
+  const vb = /(^|\/)My Project\/launchSettings\.json$/.test(path);
+  const ofProject = configs.filter(
+    (c) =>
+      c.kind === "dotnet" &&
+      dirOf(c.params?.project ?? "") === dir &&
+      /\.vbproj$/i.test(c.params?.project ?? "") === vb,
+  );
   const saved = ofProject.find((c) => c.params?.launchProfile === profile);
   if (saved) return { config: saved, saved: true };
   const base = ofProject.find((c) => !c.params?.launchProfile) ?? ofProject[0];
@@ -54,19 +62,27 @@ export function profileConfig(
 }
 
 /**
- * The profiles a run can use: `commandName: "Project"` (IIS and Docker profiles are run by other
- * tools). While the text doesn't parse, every profile key keeps its icon.
+ * The profiles a run can use: `Project` and `Executable` (IIS and Docker profiles are run by
+ * other tools). While the text doesn't parse, every profile key keeps its icon.
  */
 export function projectProfiles(text: string): ScriptEntry[] {
   const entries = objectEntries(text, "profiles");
-  type Profiles = Record<string, { commandName?: unknown } | undefined>;
+  type Profiles = Record<string, { commandName?: unknown; executablePath?: unknown } | undefined>;
   let profiles: Profiles;
   try {
     profiles = (JSON.parse(text.replace(/^\uFEFF/, "")) as { profiles?: Profiles }).profiles ?? {};
   } catch {
     return entries;
   }
-  return entries.filter((e) => profiles[e.name]?.commandName === "Project");
+  return entries.filter(({ name }) => {
+    const profile = profiles[name];
+    return (
+      profile?.commandName === "Project" ||
+      (profile?.commandName === "Executable" &&
+        typeof profile.executablePath === "string" &&
+        profile.executablePath.trim() !== "")
+    );
+  });
 }
 
 async function profileMenu(entry: ScriptEntry, path: string): Promise<MenuItem[]> {

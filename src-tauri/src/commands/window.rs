@@ -8,24 +8,34 @@ use ide_core::{IdeError, IdeResult, RequestId};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
 use tauri::ipc::Channel;
-use tauri::{AppHandle, State, WebviewWindow, Window};
+use tauri::{AppHandle, Emitter, State, WebviewWindow, Window};
 
 /// Opens `path` in a new window (`new_window`) or tells the caller to open it
 /// itself (`current`). A project already open in some window is focused instead.
-/// `files` then open in that project's editor.
+/// `files` then open in that project's editor. When `in_tab` is true, the opened
+/// or focused window joins this window's tab group directly without flashing as
+/// a separate window.
 #[desktop_command(trust = always)]
 #[tauri::command]
 #[specta::specta]
 pub async fn window_open_project(
     app: AppHandle,
+    window: WebviewWindow,
     path: PathBuf,
     new_window: bool,
     files: Vec<PathBuf>,
+    in_tab: bool,
 ) -> IdeResult<OpenOutcome> {
-    windows::open_project_window(&app, &path, new_window, files)
+    let tab_anchor = in_tab.then(|| window.label());
+    let outcome = windows::open_project_window(&app, &path, new_window, files, tab_anchor)?;
+    if (tab_anchor.is_some() || crate::window_groups::open_in_tab_enabled(&app))
+        && !matches!(outcome, OpenOutcome::Current)
+    {
+        crate::window_groups::persist(&app).await?;
+    }
+    Ok(outcome)
 }
 
 /// Loose `files` opened from a window without a local project: a file inside a local project
@@ -64,11 +74,20 @@ pub async fn window_open_file_in_new_window(
 #[specta::specta]
 pub async fn window_open_remote(
     app: AppHandle,
+    window: WebviewWindow,
     target: crate::remote_dev::RemoteTarget,
     path: String,
     new_window: bool,
+    in_tab: bool,
 ) -> IdeResult<OpenOutcome> {
-    windows::open_remote_window(&app, &target, &path, new_window)
+    let tab_anchor = in_tab.then(|| window.label());
+    let outcome = windows::open_remote_window(&app, &target, &path, new_window, tab_anchor)?;
+    if (tab_anchor.is_some() || crate::window_groups::open_in_tab_enabled(&app))
+        && !matches!(outcome, OpenOutcome::Current)
+    {
+        crate::window_groups::persist(&app).await?;
+    }
+    Ok(outcome)
 }
 
 /// Opens an empty (welcome) window; returns its label.
@@ -203,6 +222,15 @@ pub fn window_toggle_fullscreen(window: WebviewWindow) -> IdeResult<bool> {
     crate::window_groups::toggle_fullscreen(&window)
 }
 
+/// Starts the system's dictation in this window's focused text field (macOS Dictation, Windows
+/// voice typing). Unavailable on other systems.
+#[desktop_command(trust = always)]
+#[tauri::command]
+#[specta::specta]
+pub fn window_start_dictation(window: WebviewWindow) -> IdeResult<()> {
+    crate::dictation::start(&window)
+}
+
 /// Fills the work area without the platform zoom animation. Returns whether it is filled now.
 #[desktop_command(trust = always)]
 #[tauri::command]
@@ -227,13 +255,22 @@ pub fn window_flash_taskbar(window: WebviewWindow, flash: bool) -> IdeResult<()>
         .map_err(|e| IdeError::internal(e.to_string()))
 }
 
+/// Asks for attention on this window's taskbar button (macOS: one bounce of the Dock icon) unless
+/// an OpenIDEA window is focused. `window_flash_taskbar(false)` stops it.
+#[desktop_command(trust = always)]
+#[tauri::command]
+#[specta::specta]
+pub fn window_request_attention(app: AppHandle, window: WebviewWindow) -> IdeResult<()> {
+    crate::events::flash_taskbar_unless_focused(&app, Some(window.label()));
+    Ok(())
+}
+
 /// Appearance › Smooth scrolling for this window's web view (Linux only)
 #[desktop_command(trust = always)]
 #[tauri::command]
 #[specta::specta]
 pub fn window_set_smooth_scrolling(window: WebviewWindow, enabled: bool) -> IdeResult<()> {
     #[cfg(target_os = "linux")]
-    #[allow(clippy::disallowed_methods)]
     window
         .with_webview(move |platform| crate::linux_webkit::set_smooth_scrolling(&platform, enabled))
         .map_err(|e| IdeError::internal(e.to_string()))?;
@@ -301,7 +338,9 @@ pub fn window_take_settings_init(
         launch,
         remote,
         project,
-        global_settings: state.host.with_proxy_password(state.global_settings.effective()),
+        global_settings: state
+            .host
+            .with_settings_sync_password(state.host.with_proxy_password(state.global_settings.effective())),
         updates: updates_configured(&app),
     }
 }
@@ -387,9 +426,14 @@ pub fn window_close_context(app: AppHandle, window: Window, windows: State<'_, W
     );
     // Members of a tab group asking to close together are one window closing: the first of them
     // is the last window left (the frontend may return it to the welcome screen); the others just close.
+    let dormant = if windows.is_whole_window_close(window.label()) {
+        windows.dormant_count_outside_group(window.label())
+    } else {
+        windows.dormant_count()
+    };
     let count = match pending.first() {
-        Some(keeper) if pending.len() > 1 && keeper == window.label() => all.len() - pending.len() + 1,
-        _ => all.len(),
+        Some(keeper) if pending.len() > 1 && keeper == window.label() => all.len() - pending.len() + 1 + dormant,
+        _ => all.len() + dormant,
     };
     let quitting = windows.quitting();
     let has_document_windows = !windows::document_windows(&app, window.label()).is_empty();
@@ -517,6 +561,7 @@ pub fn menu_set_remote_recent(
     projects: Vec<menu::RemoteRecent>,
 ) {
     if menu::store_remote_recent(&menu_state, projects) {
+        state.mobile.projects_changed();
         menu::install(&app, &menu_state, &state.recent.list());
     }
 }
@@ -527,13 +572,13 @@ pub fn menu_set_remote_recent(
 #[tauri::command]
 #[specta::specta]
 pub fn menu_set_disabled(window: WebviewWindow, app: AppHandle, menu_state: State<'_, MenuState>, ids: Vec<String>) {
-    // The window whose menu runs: a project window also while its Settings window is focused.
-    if menu::native_menu_bar()
-        && windows::target_window(&app).is_some_and(|target| !owns_menu_config(window.label(), target.label()))
-    {
-        return;
-    }
-    let disabled: std::collections::HashSet<String> = ids.into_iter().collect();
+    let source = window.label().to_owned();
+    let focused = windows::target_window(&app).map(|w| w.label().to_owned()).unwrap_or_else(|| source.clone());
+    let disabled = {
+        let mut by_window = menu_state.disabled_by_window.lock();
+        by_window.insert(source, ids.into_iter().collect());
+        windows::effective_menu_disabled(&focused, &by_window)
+    };
     if *menu_state.disabled.lock() == disabled {
         return;
     }
@@ -612,7 +657,7 @@ pub fn app_build_info(app: AppHandle) -> BuildInfo {
 }
 
 use ide_core::updates::UpdateInfo;
-pub use ide_core::updates::{UpdateCheck, UpdateSource, UpdateStatus};
+pub use ide_core::updates::{UpdateChannel, UpdateCheck, UpdateSource, UpdateStatus};
 
 pub(crate) fn update_endpoint_env() -> Option<String> {
     std::env::var("OPENIDEA_UPDATE_ENDPOINT").ok().filter(|s| !s.trim().is_empty())
@@ -638,24 +683,51 @@ fn config_endpoints<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Nightly builds (`x.y.z-nightly.…`, nightly.yml) update from the nightly channel's manifest
-/// only: the CNB mirror carries stable releases.
-fn is_nightly(version: &str) -> bool {
-    version.contains("-nightly.")
-}
+/// The Stable channel's GitHub manifest, `plugins.updater.endpoints` of a stable build.
+const STABLE_ENDPOINT: &str = "https://github.com/l0ng-ai/openidea/releases/latest/download/latest.json";
+/// The Nightly channel's manifest, which `scripts/nightly-prepare.ts` writes into a nightly build.
+const NIGHTLY_ENDPOINT: &str = "https://github.com/l0ng-ai/openidea/releases/download/nightly/latest.json";
 
-/// The endpoints tried in order: `source` first, the other source when it fails or has
-/// no manifest. Bundles are signed, so either source's manifest and downloads verify.
-/// No official endpoint (a build without updates) means no mirror either, and a nightly
-/// build of `version` has no mirror.
-fn source_endpoints(official: Vec<String>, source: UpdateSource, version: &str) -> Vec<String> {
-    if official.is_empty() || is_nightly(version) {
+/// The endpoints tried in order. The build's configured endpoint serves its own channel and
+/// the other channel's manifest is the official one. Stable tries `source` first and the other
+/// source when it fails or has no manifest; Nightly is on GitHub only, as the CNB mirror carries
+/// stable releases. Bundles of both channels are signed with one key, so any of them verifies.
+/// No configured endpoint (a build without updates) means no endpoint at all.
+fn source_endpoints(official: Vec<String>, channel: UpdateChannel, source: UpdateSource, version: &str) -> Vec<String> {
+    if official.is_empty() {
         return official;
     }
+    let github = if channel == UpdateChannel::of_version(version) {
+        official
+    } else {
+        vec![
+            match channel {
+                UpdateChannel::Stable => STABLE_ENDPOINT,
+                UpdateChannel::Nightly => NIGHTLY_ENDPOINT,
+            }
+            .to_string(),
+        ]
+    };
     let mirror = vec![CNB_ENDPOINT.to_string()];
-    match source {
-        UpdateSource::Github => [official, mirror].concat(),
-        UpdateSource::Cnb => [mirror, official].concat(),
+    match (channel, source) {
+        (UpdateChannel::Nightly, _) => github,
+        (UpdateChannel::Stable, UpdateSource::Github) => [github, mirror].concat(),
+        (UpdateChannel::Stable, UpdateSource::Cnb) => [mirror, github].concat(),
+    }
+}
+
+/// `OPENIDEA_UPDATE_ENDPOINT` when set, which overrides both channels; else the endpoints of
+/// the configured channel and `source`.
+fn update_endpoints(app: &AppHandle, source: UpdateSource) -> Vec<String> {
+    use tauri::Manager;
+    match update_endpoint_env() {
+        Some(url) => vec![url],
+        None => source_endpoints(
+            config_endpoints(app),
+            crate::updates::configured_channel(&app.state::<AppState>()),
+            source,
+            env!("CARGO_PKG_VERSION"),
+        ),
     }
 }
 
@@ -676,11 +748,7 @@ pub(crate) fn updater(app: &AppHandle, source: UpdateSource) -> IdeResult<Option
     if !updates_configured(app) {
         return Ok(None);
     }
-    let endpoints = match update_endpoint_env() {
-        Some(url) => vec![url],
-        None => source_endpoints(config_endpoints(app), source, env!("CARGO_PKG_VERSION")),
-    };
-    let endpoints = endpoints
+    let endpoints = update_endpoints(app, source)
         .iter()
         .map(|u| u.parse().map_err(|e| IdeError::invalid(format!("update endpoint {u}: {e}"))))
         .collect::<IdeResult<Vec<_>>>()?;
@@ -716,7 +784,7 @@ pub(crate) async fn check_update(app: &AppHandle, source: UpdateSource) -> IdeRe
     let update = tokio::time::timeout(std::time::Duration::from_secs(60), updater.check())
         .await
         .map_err(|e| IdeError::unavailable(e.to_string()))?
-        .map_err(|e| IdeError::unavailable(e.to_string()))?;
+        .map_err(|e| IdeError::unavailable(ide_http::client::describe(&e)))?;
     Ok(UpdateCheck {
         enabled: true,
         update: update.map(|u| UpdateInfo {
@@ -744,16 +812,23 @@ pub fn app_update_window_ready(
 #[desktop_command(trust = always)]
 #[tauri::command]
 #[specta::specta]
-pub fn app_update_status(state: State<'_, AppState>) -> IdeResult<UpdateStatus> {
+pub fn app_update_status(app: AppHandle, window: WebviewWindow, state: State<'_, AppState>) -> IdeResult<UpdateStatus> {
+    if let Some(snapshot) = state.updates.replay_install_snapshot() {
+        let _ = app.emit_to(window.label(), crate::updates::UPDATE_INSTALL_EVENT, &snapshot);
+    }
     Ok(state.updates.state.lock().policy.status.clone())
 }
 
 #[desktop_command(trust = always)]
 #[tauri::command]
 #[specta::specta]
-pub fn app_update_announcement(state: State<'_, AppState>, version: String, automatic: bool) -> IdeResult<bool> {
-    let claimed = state.updates.state.lock().policy.announce(&version);
-    Ok(!automatic || claimed)
+pub fn app_update_announcement(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    version: String,
+    automatic: bool,
+) -> IdeResult<bool> {
+    Ok(state.updates.claim_announcement(window.label(), &version, automatic))
 }
 
 /// Progress of [`app_install_update`], streamed to the UI's background task.
@@ -768,7 +843,7 @@ pub enum UpdateProgress {
 
 /// Limits download events to one per whole percent (or per 256 KiB without a length).
 #[derive(Default)]
-struct ProgressThrottle {
+pub(crate) struct ProgressThrottle {
     last_step: Option<u64>,
 }
 
@@ -776,7 +851,7 @@ impl ProgressThrottle {
     const UNKNOWN_STEP: u64 = 256 * 1024;
 
     /// Converts the downloader's absolute byte count into a throttled event.
-    fn report(&mut self, downloaded: u64, total: Option<u64>) -> Option<UpdateProgress> {
+    pub(crate) fn report(&mut self, downloaded: u64, total: Option<u64>) -> Option<UpdateProgress> {
         let step = match total {
             Some(t) if t > 0 => downloaded.min(t) * 100 / t,
             _ => downloaded / Self::UNKNOWN_STEP,
@@ -789,73 +864,34 @@ impl ProgressThrottle {
     }
 }
 
-/// Set while an update is being downloaded or installed (by any window).
-static INSTALLING: AtomicBool = AtomicBool::new(false);
-
-struct InstallingGuard;
-
-impl InstallingGuard {
-    fn acquire() -> Option<Self> {
-        (!INSTALLING.swap(true, Ordering::SeqCst)).then_some(Self)
-    }
+/// Runs the platform installer on a verified package, dropping its download checkpoint
+/// first. On Windows the NSIS installer replaces this process and ends it, so the code
+/// after `install` — including a later `remove_file` — never runs there, and the package
+/// (about 64 MB) would stay in the update cache for good.
+pub(crate) fn install_verified(
+    path: &Path,
+    bytes: Vec<u8>,
+    install: impl FnOnce(Vec<u8>) -> IdeResult<()>,
+) -> IdeResult<()> {
+    let _ = std::fs::remove_file(path);
+    install(bytes)
 }
 
-impl Drop for InstallingGuard {
-    fn drop(&mut self) {
-        INSTALLING.store(false, Ordering::SeqCst);
-    }
-}
-
-/// Downloads and installs the available update, streaming progress to `on_progress`.
-/// Cancellable through `request` until the download completes; the UI then restarts
-/// with `app_restart`. One install runs at a time.
+/// Downloads and installs the available update, streaming progress to `on_progress` and
+/// broadcasting app-wide status to every open window. Cancellable through `request` until
+/// the download completes; a waiting window then restarts with `app_restart`, the others
+/// offer it. One install runs at a time; concurrent callers join it.
 #[desktop_command(trust = always)]
 #[tauri::command]
 #[specta::specta]
 pub async fn app_install_update(
     app: AppHandle,
-    state: State<'_, AppState>,
+    window: WebviewWindow,
     source: UpdateSource,
     request: RequestId,
     on_progress: Channel<UpdateProgress>,
 ) -> IdeResult<()> {
-    let _guard =
-        InstallingGuard::acquire().ok_or_else(|| IdeError::unavailable("an update is already being installed"))?;
-    let token = state.host.begin_request(request);
-    let result = async {
-        let mut throttle = ProgressThrottle::default();
-        let progress = on_progress.clone();
-        let downloaded = tokio::select! {
-            result = crate::updates::download_update(&app, source, &token, move |done, total| {
-                if let Some(p) = throttle.report(done, total) {
-                    let _ = progress.send(p);
-                }
-            }) => result?,
-            _ = token.cancelled() => return Err(IdeError::cancelled()),
-        };
-        let crate::updates::DownloadedUpdate { update, bytes, path } = downloaded;
-        if token.is_cancelled() {
-            return Err(IdeError::cancelled());
-        }
-        let _ = on_progress.send(UpdateProgress::Installing);
-        let installed = tauri::async_runtime::spawn_blocking(move || {
-            #[cfg(windows)]
-            if update.target.ends_with("-portable") {
-                let exe = tauri::utils::platform::current_exe()?;
-                return ide_tools::portable_update::install(&exe, &bytes);
-            }
-            update.install(bytes).map_err(|e| IdeError::internal(e.to_string()))
-        })
-        .await
-        .map_err(|e| IdeError::internal(e.to_string()))?;
-        if installed.is_ok() {
-            let _ = tokio::fs::remove_file(path).await;
-        }
-        installed
-    }
-    .await;
-    state.host.end_request(request);
-    result
+    crate::updates::install_update(&app, window.label(), source, request, on_progress).await
 }
 
 /// Release notes of `version` from the update manifest (`latest.json`), read
@@ -874,10 +910,7 @@ pub async fn app_release_notes(
     version: String,
     source: UpdateSource,
 ) -> IdeResult<Option<BTreeMap<String, String>>> {
-    let endpoints = match update_endpoint_env() {
-        Some(url) => vec![url],
-        None => source_endpoints(config_endpoints(&app), source, env!("CARGO_PKG_VERSION")),
-    };
+    let endpoints = update_endpoints(&app, source);
     let client = ide_http::client::shared()?;
     for endpoint in endpoints {
         // A hanging endpoint must not leave the page on "Fetching release notes…".
@@ -990,6 +1023,27 @@ mod tests {
     }
 
     #[test]
+    fn the_update_package_is_dropped_before_the_installer_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("0.1.59-windows.part");
+        std::fs::write(&path, b"MZ").unwrap();
+        let installed = install_verified(&path, b"MZ".to_vec(), |bytes| {
+            // The NSIS installer ends this process, so the checkpoint cannot wait for it.
+            assert!(!path.exists(), "the package must be gone before the installer starts");
+            assert_eq!(bytes, b"MZ");
+            Ok(())
+        });
+        assert!(installed.is_ok());
+        assert!(!path.exists());
+
+        // A failed install leaves no package either: the next attempt downloads it again.
+        std::fs::write(&path, b"MZ").unwrap();
+        let failed = install_verified(&path, b"MZ".to_vec(), |_| Err(IdeError::internal("installer failed")));
+        assert!(failed.is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn throttle_without_length_reports_per_step() {
         let mut t = ProgressThrottle::default();
         assert!(t.report(10, None).is_some());
@@ -1011,27 +1065,78 @@ mod tests {
         );
     }
 
+    /// Channel × source × build: a build's configured endpoint serves its own channel, the
+    /// other channel uses the official manifest, and only Stable has the CNB mirror.
     #[test]
-    fn chosen_source_is_tried_first_and_the_other_after_it() {
-        let github = "https://github.com/l0ng-ai/openidea/releases/latest/download/latest.json".to_string();
-        assert_eq!(
-            source_endpoints(vec![github.clone()], UpdateSource::Github, "0.1.55"),
-            [github.clone(), CNB_ENDPOINT.into()]
-        );
-        assert_eq!(source_endpoints(vec![github.clone()], UpdateSource::Cnb, "0.1.55"), [CNB_ENDPOINT.into(), github]);
-        // A build without an update endpoint stays without one.
-        assert!(source_endpoints(Vec::new(), UpdateSource::Cnb, "0.1.55").is_empty());
-    }
-
-    #[test]
-    fn nightly_builds_update_from_the_nightly_manifest_only() {
-        let nightly = "https://github.com/l0ng-ai/openidea/releases/download/nightly/latest.json".to_string();
-        for source in [UpdateSource::Github, UpdateSource::Cnb] {
+    fn endpoints_follow_the_channel_and_source() {
+        use UpdateChannel::{Nightly, Stable};
+        use UpdateSource::{Cnb, Github};
+        let stable_build = "0.1.57";
+        let nightly_build = "0.1.58-nightly.20261203";
+        let stable = || vec![STABLE_ENDPOINT.to_string()];
+        let nightly = || vec![NIGHTLY_ENDPOINT.to_string()];
+        let cnb = CNB_ENDPOINT.to_string();
+        for (official, version, channel, source, expected) in [
+            (stable(), stable_build, Stable, Github, vec![STABLE_ENDPOINT.into(), cnb.clone()]),
+            (stable(), stable_build, Stable, Cnb, vec![cnb.clone(), STABLE_ENDPOINT.into()]),
+            (stable(), stable_build, Nightly, Github, nightly()),
+            (stable(), stable_build, Nightly, Cnb, nightly()),
+            (nightly(), nightly_build, Nightly, Github, nightly()),
+            (nightly(), nightly_build, Nightly, Cnb, nightly()),
+            (nightly(), nightly_build, Stable, Github, vec![STABLE_ENDPOINT.into(), cnb.clone()]),
+            (nightly(), nightly_build, Stable, Cnb, vec![cnb.clone(), STABLE_ENDPOINT.into()]),
+        ] {
             assert_eq!(
-                source_endpoints(vec![nightly.clone()], source, "0.1.56-nightly.20261130"),
-                std::slice::from_ref(&nightly)
+                source_endpoints(official, channel, source, version),
+                expected,
+                "{version} on {channel:?} via {source:?}"
             );
         }
+    }
+
+    /// A fork's own endpoint keeps serving its own channel.
+    #[test]
+    fn a_custom_endpoint_serves_the_builds_own_channel() {
+        let custom = vec!["https://updates.example.test/latest.json".to_string()];
+        assert_eq!(
+            source_endpoints(custom.clone(), UpdateChannel::Stable, UpdateSource::Github, "0.1.57")[0],
+            custom[0]
+        );
+        assert_eq!(
+            source_endpoints(custom.clone(), UpdateChannel::Nightly, UpdateSource::Github, "0.1.58-nightly.1"),
+            custom
+        );
+    }
+
+    /// A build without an update endpoint stays without one on either channel.
+    #[test]
+    fn builds_without_updates_get_no_endpoint() {
+        for channel in [UpdateChannel::Stable, UpdateChannel::Nightly] {
+            for source in [UpdateSource::Github, UpdateSource::Cnb] {
+                for version in ["0.1.57", "0.1.58-nightly.20261203"] {
+                    assert!(source_endpoints(Vec::new(), channel, source, version).is_empty());
+                }
+            }
+        }
+    }
+
+    /// The constants are the URLs the release and nightly scripts publish to.
+    #[test]
+    fn channel_endpoints_match_the_build_configuration() {
+        assert!(include_str!("../../tauri.conf.json").contains(STABLE_ENDPOINT));
+        assert!(include_str!("../../../scripts/nightly-prepare.ts").contains(NIGHTLY_ENDPOINT));
+    }
+
+    /// Switching a nightly back to Stable does not downgrade it: the updater installs only a
+    /// higher SemVer, and a release sorts after all of its own nightlies.
+    #[test]
+    fn stable_does_not_downgrade_a_nightly() {
+        use semver::Version;
+        let nightly = Version::parse("0.1.57-nightly.20261130").unwrap();
+        assert!(Version::parse("0.1.56").unwrap() < nightly);
+        assert!(Version::parse("0.1.57").unwrap() > nightly);
+        assert!(Version::parse("0.1.57-nightly.20261130.2").unwrap() > nightly);
+        assert!(Version::parse("0.1.58-nightly.20261201").unwrap() > Version::parse("0.1.57").unwrap());
     }
 
     #[test]
@@ -1047,11 +1152,22 @@ mod tests {
     }
 
     #[test]
-    fn only_one_install_at_a_time() {
-        let first = InstallingGuard::acquire().expect("first install starts");
-        assert!(InstallingGuard::acquire().is_none());
-        drop(first);
-        assert!(InstallingGuard::acquire().is_some());
+    fn only_one_install_starts_while_second_window_joins() {
+        let mut coord = crate::updates::InstallCoordinator::default();
+        let first = coord.begin_or_join("main", Some("0.1.56".into()), UpdateSource::Cnb, RequestId(1));
+        let first_id = match first {
+            crate::updates::InstallHandle::Started { id, .. } => id,
+            _ => panic!("expected first install to start"),
+        };
+        assert!(matches!(
+            coord.begin_or_join("project-2", Some("0.1.56".into()), UpdateSource::Cnb, RequestId(2)),
+            crate::updates::InstallHandle::Joined { id, .. } if id == first_id
+        ));
+        let _ = coord.finish(first_id, Err(IdeError::cancelled()));
+        assert!(matches!(
+            coord.begin_or_join("project-2", Some("0.1.56".into()), UpdateSource::Cnb, RequestId(3)),
+            crate::updates::InstallHandle::Started { .. }
+        ));
     }
 }
 
@@ -1095,8 +1211,10 @@ ide_command::desktop_domain!(
     window_open_remote,
     window_open_settings,
     window_ready_to_close,
+    window_request_attention,
     window_set_smooth_scrolling,
     window_set_titlebar_height,
+    window_start_dictation,
     window_take_launch,
     window_take_settings_init,
     window_toggle_fullscreen,

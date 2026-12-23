@@ -2,6 +2,7 @@
 //! Shared by IPC commands and project save/delete hooks.
 
 use crate::deploy::{Deployment, FileStamp, SyncEntry, SyncStatus, SyncStep, TransferError, TransferReport, status};
+use crate::local_writes::LocalWrites;
 use crate::mapping::{Excludes, Mappings, ResolvedMapping, posix};
 use crate::target::{
     DEBUG_PARAM, PROBE_NO_FOLDER, RemoteDebug, RemoteRuns, RemoteStart, SyncFn, debug_interpreter, debugpy_probe,
@@ -17,8 +18,13 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
+
+/// Desktop-installed opener turning a paired iroh P2P host id into a [`RemoteFs`].
+pub type IrohFsOpener = Arc<dyn Fn(&str) -> Pin<Box<dyn Future<Output = IdeResult<RemoteFs>> + Send>> + Send + Sync>;
 
 /// Progress of a transfer: (project-relative path, index, total).
 pub type Progress<'a> = &'a mut (dyn FnMut(&str, usize, usize) + Send);
@@ -48,9 +54,11 @@ pub struct DeploymentRoot {
 
 pub struct RemoteService {
     ssh: Arc<SshManager>,
+    iroh_fs: OnceLock<IrohFsOpener>,
     /// Local copies of remote files, separated by filesystem connection.
     cache: PathBuf,
     edits: Mutex<HashMap<PathBuf, RemoteEdit>>,
+    writes: LocalWrites,
     pub runs: RemoteRuns,
 }
 
@@ -69,13 +77,14 @@ pub fn server(settings: &Settings, id: Option<&str>) -> IdeResult<DeploymentServ
 }
 
 /// The servers automatic upload goes to: the default server, or each server of the default group.
+/// Servers that no longer exist are left out, so a stale default uploads nothing.
 pub fn default_targets(settings: &Settings) -> Vec<String> {
     let d = &settings.deployment;
-    match d.groups.iter().find(|g| g.id == d.default_server) {
-        Some(group) => group.servers.iter().filter(|id| d.servers.iter().any(|s| &s.id == *id)).cloned().collect(),
-        None if d.default_server.is_empty() => Vec::new(),
-        None => vec![d.default_server.clone()],
-    }
+    let ids = match d.groups.iter().find(|g| g.id == d.default_server) {
+        Some(group) => group.servers.as_slice(),
+        None => std::slice::from_ref(&d.default_server),
+    };
+    ids.iter().filter(|id| d.servers.iter().any(|s| &s.id == *id)).cloned().collect()
 }
 
 /// One report for transfers to several servers, failures named after their server.
@@ -112,7 +121,19 @@ pub fn run_target(settings: &Settings, id: &str) -> IdeResult<RunTarget> {
 
 impl RemoteService {
     pub fn new(ssh: Arc<SshManager>, cache: PathBuf) -> Self {
-        Self { ssh, cache, edits: Mutex::default(), runs: RemoteRuns::new() }
+        Self {
+            ssh,
+            iroh_fs: OnceLock::new(),
+            cache,
+            edits: Mutex::default(),
+            writes: LocalWrites::default(),
+            runs: RemoteRuns::new(),
+        }
+    }
+
+    /// Registers the desktop iroh P2P filesystem opener for [`FsConnection::Iroh`].
+    pub fn set_iroh_fs(&self, opener: IrohFsOpener) {
+        let _ = self.iroh_fs.set(opener);
     }
 
     async fn fs(&self, connection: &FsConnection) -> IdeResult<RemoteFs> {
@@ -133,6 +154,15 @@ impl RemoteService {
             FsConnection::Ftp { server, secure, ftp } => {
                 let password = password.or_else(|| self.ssh.password(&ide_ssh::ftp::secret_key(server)));
                 Ok(RemoteFs::Ftp(ide_ssh::ftp::FtpFs::connect(ftp, *secure, password).await?))
+            }
+            FsConnection::Iroh { host } => {
+                if host.is_empty() {
+                    return Err(IdeError::invalid("the connection has no P2P host"));
+                }
+                let opener = self.iroh_fs.get().ok_or_else(|| {
+                    IdeError::unavailable("P2P filesystem access is only available from OpenIDEA Desktop")
+                })?;
+                opener(host).await
             }
         }
     }
@@ -178,6 +208,7 @@ impl RemoteService {
             map: &map,
             exclude: &exclude,
             preserve_time: settings.deployment.preserve_timestamps,
+            writes: Some(&self.writes),
             cancel,
         };
         let out = f(&d).await;
@@ -315,6 +346,15 @@ impl RemoteService {
         Ok(local)
     }
 
+    /// Reads a remote file into memory up to `max_bytes` without touching the edit cache or
+    /// any pending save upload.
+    pub async fn read_remote(&self, connection: &FsConnection, remote: &str, max_bytes: u64) -> IdeResult<Vec<u8>> {
+        let fs = self.fs(connection).await?;
+        let r = fs.read_bounded(remote, max_bytes).await;
+        fs.close().await;
+        r
+    }
+
     /// The remote file a local copy stands for.
     pub fn remote_of(&self, local: &Path) -> Option<(FsConnection, String)> {
         self.edits.lock().get(local).map(|e| (e.connection.clone(), e.remote.clone()))
@@ -341,6 +381,14 @@ impl RemoteService {
         r
     }
 
+    /// Resolves `path` (`~`, `~/…`, or absolute) on `connection` to an absolute remote path.
+    pub async fn resolve_path(&self, connection: &FsConnection, path: &str) -> IdeResult<String> {
+        let fs = self.fs(connection).await?;
+        let r = fs.resolve(path).await;
+        fs.close().await;
+        r
+    }
+
     /// Remote Host › Download to…: `remotes` (folders recursively) into the local folder `dir`,
     /// each under its own name, without the server path above it. Existing files are replaced.
     pub async fn download_into(
@@ -353,6 +401,22 @@ impl RemoteService {
     ) -> IdeResult<TransferReport> {
         let fs = self.fs(connection).await?;
         let r = download_into(&fs, remotes, dir, cancel, progress).await;
+        fs.close().await;
+        r
+    }
+
+    /// Downloads one remote file or folder directly to the exact local destination `dest`
+    /// (for OS file-promise drags where Finder picks the final path, including collision renames).
+    pub async fn download_entry_to(
+        &self,
+        connection: &FsConnection,
+        remote: &str,
+        dest: &Path,
+        cancel: &CancellationToken,
+        progress: &mut (dyn FnMut(&str, usize, usize) + Send),
+    ) -> IdeResult<TransferReport> {
+        let fs = self.fs(connection).await?;
+        let r = download_entry_to(&fs, remote, dest, cancel, progress).await;
         fs.close().await;
         r
     }
@@ -392,13 +456,62 @@ impl RemoteService {
         if settings.deployment.auto_upload == AutoUpload::Never || targets.is_empty() || !path.starts_with(root) {
             return None;
         }
+        Some(self.upload_to_defaults(settings, root, targets, &[path.to_path_buf()]).await)
+    }
+
+    async fn upload_to_defaults(
+        &self,
+        settings: &Settings,
+        root: &Path,
+        targets: Vec<String>,
+        paths: &[PathBuf],
+    ) -> IdeResult<TransferReport> {
         let mut reports = Vec::new();
         for id in targets {
-            let paths = [path.to_path_buf()];
-            let r = self.upload(settings, root, Some(&id), &paths, CancellationToken::new(), &mut |_, _, _| {}).await;
+            let r = self.upload(settings, root, Some(&id), paths, CancellationToken::new(), &mut |_, _, _| {}).await;
             reports.push((id, r));
         }
-        Some(merge_reports(reports))
+        merge_reports(reports)
+    }
+
+    /// The IDE just saved `path`: the watcher's report of that write is not an external change.
+    pub fn note_saved(&self, path: &Path) {
+        self.writes.finish(path);
+    }
+
+    /// Whether changes made outside the IDE are uploaded (automatic upload set to Always).
+    pub fn uploads_external(settings: &Settings) -> bool {
+        settings.deployment.auto_upload == AutoUpload::Always && !default_targets(settings).is_empty()
+    }
+
+    /// After the files `paths` changed on disk: uploads those the IDE did not write itself. Files
+    /// that change during an upload go together in the next one. `None` when nothing applies.
+    pub async fn on_external(
+        &self,
+        settings: &Settings,
+        root: &Path,
+        paths: &[PathBuf],
+    ) -> Option<IdeResult<TransferReport>> {
+        if !Self::uploads_external(settings) {
+            return None;
+        }
+        // A local deployment folder inside the project: its files are uploads themselves.
+        let deployed: Vec<PathBuf> = default_targets(settings)
+            .iter()
+            .filter_map(|id| server(settings, Some(id)).ok())
+            .filter(|server| server.kind == DeploymentType::Local && !server.root_path.is_empty())
+            .map(|server| PathBuf::from(&server.root_path))
+            .filter(|folder| folder != root && folder.starts_with(root))
+            .collect();
+        let changed: Vec<PathBuf> =
+            paths.iter().filter(|path| !deployed.iter().any(|folder| path.starts_with(folder))).cloned().collect();
+        self.writes.add_pending(root, &changed);
+        let _uploading = self.writes.uploading.lock().await;
+        let paths = self.writes.take_pending(root);
+        if paths.is_empty() {
+            return None;
+        }
+        Some(self.upload_to_defaults(settings, root, default_targets(settings), &paths).await)
     }
 
     /// After files were deleted locally: their remote copies too (automatic upload + Delete remote files).
@@ -502,6 +615,7 @@ impl RemoteService {
                         map: &map,
                         exclude: &exclude,
                         preserve_time: true,
+                        writes: None,
                         cancel: CancellationToken::new(),
                     };
                     let started = std::time::Instant::now();
@@ -606,17 +720,23 @@ async fn prepare_debug(
     debugpy_lib: Option<&Path>,
 ) -> IdeResult<(RemoteDebug, Option<SyncFn>)> {
     let node = crate::docker::node_debug(config);
-    if config.debug_adapter.as_deref() != Some("debugpy") && !node {
+    let go = crate::delve::go_debug(config);
+    if config.debug_adapter.as_deref() != Some("debugpy") && !node && !go {
         return Err(IdeError::invalid(format!(
-            "'{}' can't be debugged on an SSH run target: only Python and Node.js run configurations can",
+            "'{}' can't be debugged on an SSH run target: only Python, Node.js and Go run configurations can",
             config.name
         )));
     }
     let port = std::net::TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
-    if node {
-        let command = ssh_node_debug_command(&remote_command(config, target, root, remote_root), port)?;
+    if node || go {
+        let plain = remote_command(config, target, root, remote_root);
+        let (command, folder) = if go {
+            (crate::target::ssh_go_debug_command(&plain, port)?, crate::delve::GO_DEBUG_FOLDER)
+        } else {
+            (ssh_node_debug_command(&plain, port)?, crate::docker::NODE_DEBUG_FOLDER)
+        };
         let tunnel = forward(session, port).await?;
-        let note = Some(format!("{}{remote_root}", crate::docker::NODE_DEBUG_FOLDER));
+        let note = Some(format!("{folder}{remote_root}"));
         return Ok((RemoteDebug { command, tunnel, note }, None));
     }
     let dir = join(&fs.home().await?, DEBUG_FOLDER);
@@ -769,6 +889,7 @@ fn cache_key(connection: &FsConnection) -> String {
         FsConnection::Local => "local".to_owned(),
         FsConnection::Sftp { ssh } => format!("sftp-{ssh}"),
         FsConnection::Ftp { server, .. } => format!("ftp-{server}"),
+        FsConnection::Iroh { host } => format!("iroh-{host}"),
     }
 }
 
@@ -842,6 +963,79 @@ pub async fn download_into(
     Ok(report)
 }
 
+/// Downloads a single remote file or directory directly to the exact local path `dest`.
+/// Unlike [`download_into`], `dest` is the item's own path (including any collision rename chosen
+/// by Finder for an `NSFilePromiseProvider` drop), not the parent folder.
+pub async fn download_entry_to(
+    fs: &RemoteFs,
+    remote: &str,
+    dest: &Path,
+    cancel: &CancellationToken,
+    progress: &mut (dyn FnMut(&str, usize, usize) + Send),
+) -> IdeResult<TransferReport> {
+    if cancel.is_cancelled() {
+        return Err(IdeError::cancelled());
+    }
+    let parent = dest.parent().ok_or_else(|| IdeError::invalid(format!("invalid destination: {}", dest.display())))?;
+    let parent_root = tokio::fs::canonicalize(parent).await?;
+    if !stays_inside(&parent_root, dest).await {
+        return Err(outside(dest));
+    }
+    let entry = fs.stat(remote).await?.ok_or_else(|| IdeError::not_found(format!("{remote} does not exist")))?;
+    let mut report = TransferReport::default();
+    if !entry.is_dir {
+        progress(remote, 0, 1);
+        fs.download_cancellable(remote, dest, cancel).await?;
+        report.files = 1;
+        return Ok(report);
+    }
+    tokio::fs::create_dir_all(dest).await?;
+    let root = tokio::fs::canonicalize(dest).await?;
+    let mut entries = Vec::new();
+    remote_tree(fs, remote, cancel, &mut entries).await?;
+    let mut folders = Vec::new();
+    let mut jobs = Vec::new();
+    for child in entries {
+        match relative_download_target(dest, remote, &child.path) {
+            Some(local) if child.is_dir => folders.push(local),
+            Some(local) => jobs.push((child.path, local)),
+            None => report.skipped += 1,
+        }
+    }
+    for folder in &folders {
+        if cancel.is_cancelled() {
+            return Err(IdeError::cancelled());
+        }
+        if !stays_inside(&root, folder).await {
+            report.fail(folder.display().to_string(), outside(folder));
+        } else if let Err(e) = tokio::fs::create_dir_all(folder).await {
+            report.fail(folder.display().to_string(), e.into());
+        }
+    }
+    for (i, (remote_file, local)) in jobs.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(IdeError::cancelled());
+        }
+        progress(remote_file, i, jobs.len());
+        if !stays_inside(&root, local).await {
+            report.fail(remote_file.clone(), outside(local));
+            continue;
+        }
+        if let Some(dir) = local.parent()
+            && let Err(e) = tokio::fs::create_dir_all(dir).await
+        {
+            report.fail(remote_file.clone(), e.into());
+            continue;
+        }
+        match fs.download_cancellable(remote_file, local, cancel).await {
+            Ok(()) => report.files += 1,
+            Err(e) if e.kind == ide_core::error::ErrorKind::Cancelled => return Err(e),
+            Err(e) => report.fail(remote_file.clone(), e),
+        }
+    }
+    Ok(report)
+}
+
 async fn remote_tree(
     fs: &RemoteFs,
     dir: &str,
@@ -904,6 +1098,29 @@ fn download_target(dir: &Path, selected: &str, path: &str) -> Option<PathBuf> {
     Some(local)
 }
 
+/// Where remote `path` below `selected` lands directly inside `dest` (`dest/<rest>`).
+fn relative_download_target(dest: &Path, selected: &str, path: &str) -> Option<PathBuf> {
+    let selected = selected.trim_end_matches('/');
+    let trimmed = path.trim_end_matches('/');
+    let rest = if selected.is_empty() {
+        trimmed.strip_prefix('/')?
+    } else {
+        let rest = trimmed.strip_prefix(selected)?;
+        if !rest.is_empty() && !rest.starts_with('/') {
+            return None;
+        }
+        rest
+    };
+    let mut local = dest.to_path_buf();
+    for part in rest.split('/').filter(|p| !p.is_empty()) {
+        if matches!(part, "" | "." | "..") || part.contains('\\') || (cfg!(windows) && part.contains(':')) {
+            return None;
+        }
+        local.push(part);
+    }
+    Some(local)
+}
+
 #[cfg(test)]
 mod download_into_tests {
     use super::*;
@@ -928,6 +1145,18 @@ mod download_into_tests {
         assert_eq!(download_target(dir, "/srv/a", "/srv/ab/x"), None, "a sibling with the same prefix");
         assert_eq!(download_target(dir, "/", "/etc"), None, "the root has no name");
         assert_eq!(download_target(dir, "/srv/..", "/srv/.."), None);
+    }
+
+    #[test]
+    fn relative_targets_map_directly_under_renamed_destinations() {
+        let dest = Path::new("/Users/dev/Desktop/logs 2");
+        assert_eq!(
+            relative_download_target(dest, "/srv/app/logs", "/srv/app/logs/sub/out.txt"),
+            Some(dest.join("sub").join("out.txt"))
+        );
+        assert_eq!(relative_download_target(dest, "/srv/app/logs/", "/srv/app/logs/a.txt"), Some(dest.join("a.txt")));
+        assert_eq!(relative_download_target(dest, "/srv/app/logs", "/srv/app/logs/../escape"), None);
+        assert_eq!(relative_download_target(dest, "/srv/app/logs", "/srv/app/logs2/x"), None);
     }
 }
 

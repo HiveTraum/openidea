@@ -144,7 +144,7 @@ pub fn client_capabilities() -> Value {
             },
             "semanticTokens": {
                 "dynamicRegistration": false,
-                "requests": { "range": false, "full": true },
+                "requests": { "range": true, "full": { "delta": true } },
                 "tokenTypes": [
                     "namespace", "type", "class", "enum", "interface", "struct", "typeParameter",
                     "parameter", "variable", "property", "enumMember", "event", "function", "method",
@@ -168,7 +168,14 @@ pub fn client_capabilities() -> Value {
             "typeHierarchy": { "dynamicRegistration": false }
         },
         // rust-analyzer: report when the project has loaded (`quiescent`).
-        "experimental": { "serverStatusNotification": true },
+        // java-analyzer: Spring bean and AOP markers of open documents may have changed
+        // (`spring_beans.rs`, `spring_aop.rs`).
+        "experimental": {
+            "serverStatusNotification": true,
+            "java-analyzer/springBeanMarkersChanged": true,
+            "java-analyzer/springAopMarkersChanged": true,
+            "java-analyzer/springEventMarkersChanged": true
+        },
         // Jupyter notebooks: code cells are synced with `notebookDocument/*` (see `notebook.rs`).
         "notebookDocument": { "synchronization": { "dynamicRegistration": false, "executionSummarySupport": false } }
     })
@@ -361,6 +368,11 @@ impl Restriction {
         self.keys.as_ref().is_none_or(|k| k.contains(&key))
     }
 
+    /// Whether the server is used for go-to-implementation navigation (Spring bean markers too).
+    pub fn implementation(&self) -> bool {
+        self.allows("implementationProvider")
+    }
+
     /// Whether the server's `publishDiagnostics` are shown.
     pub fn diagnostics(&self) -> bool {
         self.allows("diagnosticProvider")
@@ -481,6 +493,16 @@ impl ServerCaps {
             Some(Value::Object(o)) => truthy(o.get("full")),
             _ => false,
         }
+    }
+
+    /// The server answers `textDocument/semanticTokens/range`.
+    pub fn semantic_tokens_range(&self) -> bool {
+        self.raw.pointer("/semanticTokensProvider/range").is_some_and(|v| truthy(Some(v)))
+    }
+
+    /// The server answers `textDocument/semanticTokens/full/delta`.
+    pub fn semantic_tokens_delta(&self) -> bool {
+        self.raw.pointer("/semanticTokensProvider/full/delta").and_then(Value::as_bool) == Some(true)
     }
 
     pub fn completion_triggers(&self) -> Vec<String> {

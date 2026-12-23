@@ -34,3 +34,24 @@ install-hint = "npm i -g yaml-language-server"
   "*.compose.*.yml",
   "*.compose.*.yaml",
 ]
+
+# PHPantom, where it is the project's PHP server: completion, navigation and
+# references of the PHP classes, services, routes and other names Symfony and
+# Drupal configuration uses, and problems for the ones nothing declares.
+[[language-servers]]
+name = "phpantom"
+command = "phpantom_lsp"
+args = []
+root-markers = ["composer.json", ".phpantom.toml", "index.php"]
+joins = "php"
+install-hint = "Install PHPantom in Settings › Languages & Frameworks › Language Servers"
+
+# java-analyzer, where it is the project's Java server: completion, hover and problems
+# of the keys in Spring Boot's configuration files.
+[[language-servers]]
+name = "java-analyzer"
+command = "java-analyzer"
+root-markers = ["java-analyzer.toml", "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "build.xml", ".project"]
+joins = "java"
+files = ["**/application*.yml", "**/application*.yaml", "**/bootstrap*.yml", "**/bootstrap*.yaml"]
+install-hint = "Install java-analyzer in Settings › Languages & Frameworks › Language Servers (https://github.com/l0ng-ai/java-analyzer)"

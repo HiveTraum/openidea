@@ -2,11 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties }
 import clsx from "clsx";
 import type { Worktree } from "@/bindings";
 import { choosePath } from "@/platform/choosePath";
+import { writeClipboardText } from "@/platform/clipboard";
 import { tx } from "@/platform/i18n";
 import { call, commands } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
 import { HighlightedText, Icon, IconButton, Menu, Tree, type MenuItem } from "@/ui";
 import { useRowHeight } from "@/ui/density";
+import { deleteShortcut, isDeleteStroke } from "./deleteKey";
 import { confirmDialog } from "./dialogs";
 import { baseName } from "./model";
 import { errorMessage } from "./ops";
@@ -38,8 +40,10 @@ interface WorktreeNode {
   children?: WorktreeNode[];
 }
 
-const folderOf = (node: WorktreeNode) =>
-  node.worktree ? baseName(node.worktree.path.replaceAll("\\", "/")) || node.worktree.path : node.label;
+const worktreeName = (tree: Worktree) => baseName(tree.path.replaceAll("\\", "/")) || tree.path;
+const folderOf = (node: WorktreeNode) => (node.worktree ? worktreeName(node.worktree) : node.label);
+
+const copyText = (text: string) => void writeClipboardText(text).catch(() => undefined);
 
 let measureContext: CanvasRenderingContext2D | null | undefined;
 /** The widest of `texts` in the UI font, so the name and branch columns line up across rows. */
@@ -260,6 +264,9 @@ export function WorktreesPanel({ className, listClassName }: { className?: strin
       },
     });
   const openSelected = (w?: Worktree) => {
+    if (w && canOpen(w)) void openWorktree(w.path);
+  };
+  const openSelectedInNewWindow = (w?: Worktree) => {
     if (w && canOpen(w)) void openWorktree(w.path, true);
   };
   const selectedReview = current?.branch && currentGroup ? reviews?.get(currentGroup.root)?.get(current.branch) : null;
@@ -269,7 +276,7 @@ export function WorktreesPanel({ className, listClassName }: { className?: strin
       label: "Open in New Window",
       icon: "folder",
       disabled: !canOpen(current),
-      run: () => openSelected(current),
+      run: () => openSelectedInNewWindow(current),
     },
     ...(selectedReview
       ? [
@@ -277,6 +284,25 @@ export function WorktreesPanel({ className, listClassName }: { className?: strin
             kind: "action" as const,
             action: OPEN_WORKTREE_REVIEW,
             arg: selectedReview,
+          },
+        ]
+      : []),
+    ...(current
+      ? [
+          {
+            label: "Copy",
+            icon: "copy" as const,
+            submenu: [
+              { label: "Copy Name", run: () => copyText(worktreeName(current)) },
+              current.branch
+                ? { label: "Copy Branch Name", run: () => copyText(current.branch!) }
+                : {
+                    label: "Copy Revision Number",
+                    disabled: !current.head,
+                    run: () => current.head && copyText(current.head),
+                  },
+              { label: "Copy Path", run: () => copyText(current.path) },
+            ],
           },
         ]
       : []),
@@ -300,6 +326,7 @@ export function WorktreesPanel({ className, listClassName }: { className?: strin
     },
     {
       label: removeLabel,
+      shortcut: deleteShortcut(),
       disabled: busy || !canRemove,
       danger: true,
       run: () => void remove(),
@@ -313,7 +340,18 @@ export function WorktreesPanel({ className, listClassName }: { className?: strin
 
   return (
     <div className={clsx(layout.panel, className)}>
-      <div className={clsx(layout.body, hasReviews && layout.hasReviews)} style={columns}>
+      <div
+        className={clsx(layout.body, hasReviews && layout.hasReviews)}
+        style={columns}
+        onKeyDown={(e) => {
+          // IDEA's Remove Working Tree takes the Delete key ($Delete) in the tree, not on the toolbar.
+          if (e.defaultPrevented || busy || !canRemove || !isDeleteStroke(e.nativeEvent)) return;
+          if (!(e.target instanceof Element) || !e.target.closest('[role="tree"]')) return;
+          e.preventDefault();
+          e.stopPropagation();
+          void remove();
+        }}
+      >
         <div className={layout.toolbar} role="toolbar" aria-label={tx("Worktrees")} aria-orientation="vertical">
           <IconButton
             icon="refresh"
@@ -352,7 +390,7 @@ export function WorktreesPanel({ className, listClassName }: { className?: strin
             title="Open in New Window"
             size="small"
             disabled={!canOpen(current)}
-            onClick={() => openSelected(current)}
+            onClick={() => openSelectedInNewWindow(current)}
           />
           <IconButton
             icon={current?.locked ? "unlock" : "lock"}

@@ -13,7 +13,7 @@ import { tx } from "@/platform/i18n";
 import { iconMarkup } from "@/ui";
 import { bookmarkLabel, sortBookmarks, updateBookmarks, useBookmarks, type Bookmark } from "./store";
 
-const ICON_SIZE = 13;
+const ICON_SIZE = "var(--openidea-gutter-icon-size, 14px)";
 
 class BookmarkMarker extends GutterMarker {
   constructor(
@@ -38,7 +38,7 @@ class BookmarkMarker extends GutterMarker {
     el.className = "cm-openidea-bookmarkMarker";
     el.setAttribute("aria-label", tx`Bookmark: ${this.label}`);
     el.title = this.label;
-    el.innerHTML = iconMarkup("bookmark", ICON_SIZE, "cm-openidea-bookmark") ?? "";
+    el.innerHTML = iconMarkup("bookmark", 14, "cm-openidea-bookmark") ?? "";
     return el;
   }
 }
@@ -47,7 +47,7 @@ class SpacerMarker extends GutterMarker {
   override toDOM() {
     const el = document.createElement("span");
     el.style.display = "inline-block";
-    el.style.width = `${ICON_SIZE}px`;
+    el.style.width = ICON_SIZE;
     return el;
   }
 }
@@ -75,7 +75,8 @@ function moveBookmarks(bookmarks: readonly Bookmark[], tr: Transaction): readonl
   changes.iterChanges((from, to, _fromB, _toB, insert) => {
     if (from < to && insert.lines === 1) removals.push({ from, to });
   });
-  const seen = new Set<number>();
+  // New line → the line its bookmark was on. Two bookmarks of one line (a rename can leave them) both stay.
+  const seen = new Map<number, number>();
   const moved: Bookmark[] = [];
   for (const bookmark of bookmarks) {
     if (bookmark.line < 0 || bookmark.line >= doc.lines) {
@@ -92,8 +93,8 @@ function moveBookmarks(bookmarks: readonly Bookmark[], tr: Transaction): readonl
     )
       continue;
     const next = newDoc.lineAt(changes.mapPos(line.from, 1));
-    if (seen.has(next.number)) continue;
-    seen.add(next.number);
+    if ((seen.get(next.number) ?? bookmark.line) !== bookmark.line) continue;
+    seen.set(next.number, bookmark.line);
     const number = next.number - 1;
     moved.push(
       number === bookmark.line ? bookmark : { ...bookmark, line: number, text: next.text.trim().slice(0, 200) },
@@ -213,20 +214,19 @@ const theme = EditorView.baseTheme({
   // Not on the empty spacer, so the column collapses fully in files without bookmarks.
   ".cm-openidea-bookmarks .cm-gutterElement:not(:empty)": { padding: "0 2px" },
   ".cm-openidea-bookmarkMarker": { display: "inline-flex", alignItems: "center" },
+  ".cm-openidea-bookmark, .cm-openidea-bookmarkMnemonic": { width: ICON_SIZE, height: ICON_SIZE },
   ".cm-openidea-bookmarkMnemonic": {
     display: "inline-flex",
     alignItems: "center",
     justifyContent: "center",
-    minWidth: "11px",
-    height: "12px",
-    padding: "0 1px",
+    boxSizing: "border-box",
     borderRadius: "2px",
     border: "1px solid var(--accent)",
     color: "var(--fg-strong)",
     background: "var(--accent-soft)",
-    fontFamily: "var(--font-ui)",
-    fontSize: "9px",
-    fontWeight: "600",
+    fontFamily: "var(--openidea-editor-font, var(--font-mono))",
+    fontSize: `calc(${ICON_SIZE} * 0.75)`,
+    fontWeight: "400",
     lineHeight: "1",
   },
 });

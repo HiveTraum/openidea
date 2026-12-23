@@ -18,14 +18,20 @@ export const DEFAULT_TOOLCHAIN: ToolchainValid = {
   name: "Default",
   kind: "system",
   path: "",
+  arch: "",
   cmake: "",
   buildTool: "",
   cCompiler: "",
   cxxCompiler: "",
   debugger: "",
+  environmentFile: "",
+  image: "",
+  dockerConnection: "",
+  runOptions: "",
+  imageUser: false,
 };
 
-const TOOLCHAIN_KINDS: ToolchainKind[] = ["system", "mingw"];
+const TOOLCHAIN_KINDS: ToolchainKind[] = ["system", "mingw", "visualStudio", "docker"];
 
 export function validateToolchains(raw: unknown): ToolchainValid[] {
   if (!Array.isArray(raw)) return [];
@@ -36,11 +42,17 @@ export function validateToolchains(raw: unknown): ToolchainValid[] {
       name: string(t.name),
       kind: TOOLCHAIN_KINDS.includes(t.kind) ? t.kind : "system",
       path: string(t.path),
+      arch: string(t.arch),
       cmake: string(t.cmake),
       buildTool: string(t.buildTool),
       cCompiler: string(t.cCompiler),
       cxxCompiler: string(t.cxxCompiler),
       debugger: string(t.debugger),
+      environmentFile: string(t.environmentFile),
+      image: string(t.image),
+      dockerConnection: string(t.dockerConnection),
+      runOptions: string(t.runOptions),
+      imageUser: t.imageUser === true,
     }));
 }
 

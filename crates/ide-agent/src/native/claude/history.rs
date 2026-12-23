@@ -171,9 +171,10 @@ fn block_ids<'a>(e: &'a Value, ty: &'a str, key: &'a str) -> impl Iterator<Item 
 }
 
 /// Whether `e` is a message that started a turn: the user's own, not a tool result, a
-/// steer, or text Claude Code added.
+/// steer, or text Claude Code added (a compaction's summary among it).
 pub(crate) fn is_turn_start(e: &Value) -> bool {
-    if kind(e) != "user" || e.get("isMeta").and_then(Value::as_bool) == Some(true) {
+    let flag = |key: &str| e.get(key).and_then(Value::as_bool) == Some(true);
+    if kind(e) != "user" || flag("isMeta") || flag("isCompactSummary") {
         return false;
     }
     if uuid(e).is_some_and(|u| u.ends_with(STEER_MARK)) {
@@ -207,6 +208,17 @@ pub(super) fn cut(chain: &[&Value], turns: usize) -> Result<Option<String>, Stri
     }
     let first_dropped = starts[starts.len() - turns];
     Ok(parent(first_dropped).map(str::to_owned))
+}
+
+/// Where to fork `chain` to keep only its first `turns` turns: the entry the last kept
+/// turn ends with, as [`cut`] reports it. `None` when the chain has fewer turns.
+pub(super) fn keep(chain: &[&Value], turns: usize) -> Option<Option<String>> {
+    let total = chain.iter().filter(|e| is_turn_start(e)).count();
+    if turns > total {
+        return None;
+    }
+    // A turn that runs now is in the chain up to where it got: it is dropped like any other.
+    cut(chain, total - turns).ok()
 }
 
 /// The newest title Claude Code gave the session.
@@ -334,6 +346,27 @@ mod tests {
         assert_eq!(ids, ["u1", "a1", "r2", "r1", steer.as_str(), "i"]);
         assert_eq!(c.iter().filter(|e| is_turn_start(e)).count(), 1);
         assert_eq!(cut(&c, 1), Ok(None));
+    }
+
+    #[test]
+    fn a_compaction_summary_starts_no_turn() {
+        let entries = vec![
+            user("u0", None, "before"),
+            json!({"type": "system", "subtype": "compact_boundary", "uuid": "b1", "parentUuid": null, "logicalParentUuid": "u0"}),
+            json!({"type": "user", "uuid": "s1", "parentUuid": "b1", "isCompactSummary": true, "isVisibleInTranscriptOnly": true,
+                "message": {"role": "user", "content": "This session is being continued from a previous conversation."}}),
+            user("u1", Some("s1"), "one"),
+            assistant("a1", "u1", json!([{"type": "text", "text": "first"}])),
+            user("u2", Some("a1"), "two"),
+            assistant("a2", "u2", json!([{"type": "text", "text": "second"}])),
+        ];
+        let c = chain(&entries, None);
+        assert_eq!(c[1]["uuid"], "s1", "the summary stays in the conversation");
+        assert_eq!(keep(&c, 1), Some(Some("a1".into())));
+        assert_eq!(keep(&c, 3), None);
+        assert_eq!(cut(&c, 2), Ok(Some("s1".into())));
+        assert!(cut(&c, 3).is_err(), "never drops the summary");
+        assert_eq!(title_source(&entries).as_deref(), Some("one\nfirst\ntwo\nsecond"));
     }
 
     #[test]

@@ -1,13 +1,20 @@
 //! Preparing (substitution, body includes) and executing requests.
 
+use crate::body::RequestBody;
+use crate::charset;
 use crate::client::{describe, with_scheme};
+use crate::cookies::RequestCookies;
 use crate::env::{Environments, Resolver};
 use crate::parse::{BodyPart, RawRequest};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use ide_core::{CancellationToken, IdeError, IdeResult};
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use std::collections::BTreeSet;
-use std::path::Path;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Instant;
 
 /// Bodies above this are cut (the full size is still reported).
@@ -34,7 +41,8 @@ pub struct PreparedRequest {
     pub method: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
-    pub body: Option<String>,
+    #[specta(type = Option<String>)]
+    pub body: Option<RequestBody>,
 }
 
 /// One followed redirect: the response and the `Location` it pointed to.
@@ -57,7 +65,8 @@ pub struct HttpResponse {
     /// Followed redirects, first hop first; empty when not redirected.
     #[serde(default)]
     pub redirects: Vec<RedirectHop>,
-    /// Body as text (lossy UTF-8); `None` for binary bodies.
+    /// Body as text, in the encoding the response declares (UTF-8 when it declares none); `None`
+    /// for binary bodies.
     pub body: Option<String>,
     /// Size in bytes as received (after decompression).
     pub size: f64,
@@ -67,8 +76,22 @@ pub struct HttpResponse {
     /// Request start → body fully read.
     pub total_ms: f64,
     /// How a gRPC call ended; `None` for HTTP requests.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grpc: Option<crate::grpc::GrpcStatus>,
+}
+
+/// Variable layers for one request run, including the dynamic-variable cache shared
+/// with a pre-request script's `tryGetSubstituted`.
+pub(crate) struct Substitution<'a> {
+    pub budget: Rc<crate::budget::Budget>,
+    pub file_vars: &'a [(String, String)],
+    pub envs: &'a Environments,
+    pub env: Option<&'a str>,
+    pub globals: &'a HashMap<String, String>,
+    pub base_dir: Option<&'a Path>,
+    pub request_vars: &'a HashMap<String, String>,
+    pub dynamic: &'a Rc<RefCell<HashMap<String, String>>>,
+    pub overrides: &'a [(String, String)],
 }
 
 /// Substitutes variables and reads `< file` includes (relative to the request
@@ -78,60 +101,303 @@ pub fn prepare(
     file_vars: &[(String, String)],
     envs: &Environments,
     env: Option<&str>,
+    globals: &HashMap<String, String>,
     base_dir: Option<&Path>,
 ) -> IdeResult<PreparedRequest> {
-    let resolver = Resolver { file_vars, env: envs.variables(env), env_first: env.is_some() };
+    let request_vars = HashMap::new();
+    let dynamic = Rc::new(RefCell::new(HashMap::new()));
+    prepare_with(
+        raw,
+        &Substitution {
+            budget: Default::default(),
+            file_vars,
+            envs,
+            env,
+            globals,
+            base_dir,
+            request_vars: &request_vars,
+            dynamic: &dynamic,
+            overrides: &[],
+        },
+    )
+}
+
+pub(crate) fn prepare_with(raw: &RawRequest, sub: &Substitution<'_>) -> IdeResult<PreparedRequest> {
+    let resolver = resolver_for(sub, raw);
     let mut missing = BTreeSet::new();
     let url = resolver.substitute(&raw.block.url, &mut missing);
-    let headers: Vec<(String, String)> =
-        raw.headers.iter().map(|(k, v)| (k.clone(), resolver.substitute(v, &mut missing))).collect();
-    let mut body_lines: Vec<String> = Vec::new();
-    for part in &raw.body {
-        match part {
-            BodyPart::Text(t) => body_lines.push(resolver.substitute(t, &mut missing)),
-            BodyPart::File(p) => {
-                let p = resolver.substitute(p, &mut missing);
-                let path = match base_dir {
-                    Some(d) if Path::new(&p).is_relative() => d.join(&p),
-                    _ => p.clone().into(),
-                };
-                let bytes = std::fs::read(&path)
-                    .map_err(|e| IdeError::not_found(format!("cannot read body file {}: {e}", path.display())))?;
-                body_lines.push(String::from_utf8_lossy(&bytes).trim_end_matches(['\r', '\n']).to_owned());
-            }
-        }
-    }
+    let mut headers = substituted_headers(raw, &resolver, &mut missing);
+    resolver.budget.check()?;
+    let body = fill_body(&raw.body, &headers, &resolver, sub.base_dir, &mut missing, false)?;
+    resolver.budget.check()?;
     if !missing.is_empty() {
         let names: Vec<_> = missing.into_iter().collect();
-        let hint = if env.is_none() { " (no environment selected)" } else { "" };
+        let hint = if sub.env.is_none() { " (no environment selected)" } else { "" };
         return Err(IdeError::invalid(format!("unresolved variable(s): {}{hint}", names.join(", "))));
     }
-    let url = if url.starts_with('/') {
-        // `GET /path` with a `Host` header.
-        match headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("host")) {
-            Some((_, host)) => format!("http://{host}{url}"),
-            None => return Err(IdeError::invalid(format!("relative URL {url} needs a Host header"))),
-        }
-    } else if raw.block.method == crate::grpc::METHOD {
-        // `grpc://` and `grpcs://` stay as written; `grpc::Target` reads them.
-        url
-    } else {
-        with_scheme(&url)
-    };
-    // Multipart bodies delimit parts with CRLF per RFC 2046 §5.1; joining
-    // with bare LF leaves servers (e.g. Tomcat) unable to find the boundary.
-    let is_multipart = headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-        .is_some_and(|(_, v)| v.to_ascii_lowercase().starts_with("multipart/"));
-    let eol = if is_multipart { "\r\n" } else { "\n" };
+    let url = finalize_url(&url, &headers)?;
+    // A gRPC body is the message as JSON, not what goes on the wire.
+    if !raw.body.is_empty() && raw.block.method != crate::grpc::METHOD {
+        infer_json_content_type(raw, &mut headers, &body);
+    }
     Ok(PreparedRequest {
         name: raw.block.name.clone(),
         method: raw.block.method.clone(),
         url,
         headers,
-        body: (!body_lines.is_empty()).then(|| body_lines.join(eol)),
+        body: (!raw.body.is_empty()).then_some(body),
     })
+}
+
+/// Infers `Content-Type: application/json` for a headerless inline JSON object or array body
+/// that parses as valid JSON; invalid bodies and explicit headers are always sent as written.
+fn infer_json_content_type(raw: &RawRequest, headers: &mut Vec<(String, String)>, body: &RequestBody) {
+    if headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        || raw.block.method.eq_ignore_ascii_case("GRAPHQL")
+        || raw.body.iter().any(|p| matches!(p, BodyPart::File(_)))
+    {
+        return;
+    }
+    let text = body.display();
+    if matches!(text.trim_start().as_bytes().first(), Some(b'{' | b'['))
+        && serde_json::from_str::<serde::de::IgnoredAny>(&text).is_ok()
+    {
+        headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
+    }
+}
+
+fn resolver_for<'a>(sub: &'a Substitution<'_>, raw: &RawRequest) -> Resolver<'a> {
+    Resolver {
+        file_vars: sub.file_vars,
+        env: Rc::new(sub.envs.variables(sub.env)),
+        globals: sub.globals,
+        request_vars: sub.request_vars,
+        env_first: sub.env.is_some(),
+        dynamic: (!raw.pre_scripts.is_empty()).then(|| Rc::clone(sub.dynamic)),
+        overrides: sub.overrides,
+        budget: Rc::clone(&sub.budget),
+    }
+}
+
+/// The body `request.body.tryGetSubstituted()` returns: what will be sent, with
+/// non-UTF-8 file bytes shown as U+FFFD. Unknown `{{name}}` stay as written.
+pub(crate) fn preview_substituted_body(
+    body: &[BodyPart],
+    headers: &[(String, String)],
+    resolver: &Resolver<'_>,
+    base_dir: Option<&Path>,
+) -> Result<String, String> {
+    if body.is_empty() {
+        return Ok(String::new());
+    }
+    let mut missing = BTreeSet::new();
+    let headers = preview_dependency(headers, "content-type", resolver);
+    let filled = fill_body(body, &headers, resolver, base_dir, &mut missing, true).map_err(|e| e.message)?;
+    Ok(filled.display())
+}
+
+/// Header value as it will be sent, including `Authorization: Basic` encoding.
+pub(crate) fn preview_header(name: &str, value: &str, resolver: &Resolver<'_>) -> String {
+    let mut missing = BTreeSet::new();
+    preview_header_missing(name, value, resolver, &mut missing)
+}
+
+/// URL as it will be sent. A relative URL without a `Host` header stays substituted.
+pub(crate) fn preview_url(raw_url: &str, raw_headers: &[(String, String)], resolver: &Resolver<'_>) -> String {
+    let mut missing = BTreeSet::new();
+    let url = resolver.substitute(raw_url, &mut missing);
+    if !url.starts_with('/') {
+        return with_scheme(&url);
+    }
+    let headers = preview_dependency(raw_headers, "host", resolver);
+    finalize_url(&url, &headers).unwrap_or(url)
+}
+
+fn preview_dependency(headers: &[(String, String)], name: &str, resolver: &Resolver<'_>) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .take_while(|_| resolver.budget.active())
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(key, value)| (key.clone(), preview_header(key, value, resolver)))
+        .into_iter()
+        .collect()
+}
+
+fn preview_header_missing(name: &str, value: &str, resolver: &Resolver<'_>, missing: &mut BTreeSet<String>) -> String {
+    let mut substitute = |text: &str| resolver.substitute(text, missing);
+    if name.eq_ignore_ascii_case("authorization")
+        && let Some(basic) = basic_credentials(value, &mut substitute, &resolver.budget)
+    {
+        return basic;
+    }
+    substitute(value)
+}
+
+fn substituted_headers(
+    raw: &RawRequest,
+    resolver: &Resolver<'_>,
+    missing: &mut BTreeSet<String>,
+) -> Vec<(String, String)> {
+    raw.headers
+        .iter()
+        .take_while(|(k, _)| resolver.budget.charge(k.len() + size_of::<(String, String)>()))
+        .map(|(k, v)| (k.clone(), preview_header_missing(k, v, resolver, missing)))
+        .collect()
+}
+
+fn finalize_url(url: &str, headers: &[(String, String)]) -> IdeResult<String> {
+    if url.starts_with('/') {
+        match headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("host")) {
+            Some((_, host)) => Ok(format!("http://{host}{url}")),
+            None => Err(IdeError::invalid(format!("relative URL {url} needs a Host header"))),
+        }
+    } else {
+        Ok(with_scheme(url))
+    }
+}
+
+fn media_type(headers: &[(String, String)]) -> String {
+    let content_type = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.to_ascii_lowercase())
+        .unwrap_or_default();
+    content_type.split(';').next().unwrap_or_default().trim().to_owned()
+}
+
+fn fill_body(
+    raw: &[BodyPart],
+    headers: &[(String, String)],
+    resolver: &Resolver<'_>,
+    base_dir: Option<&Path>,
+    missing: &mut BTreeSet<String>,
+    lossy_files: bool,
+) -> IdeResult<RequestBody> {
+    let media = media_type(headers);
+    let form;
+    let (parts, eol): (&[BodyPart], &str) = if media == "application/x-www-form-urlencoded" {
+        form = form_parts(raw, &resolver.budget)?;
+        (&form, "")
+    } else if media.starts_with("multipart/") {
+        // Multipart bodies delimit parts with CRLF per RFC 2046 §5.1; joining
+        // with bare LF leaves servers (e.g. Tomcat) unable to find the boundary.
+        (raw, "\r\n")
+    } else {
+        (raw, "\n")
+    };
+    let mut body = RequestBody::default();
+    for (i, part) in parts.iter().enumerate() {
+        resolver.budget.check()?;
+        if i > 0 {
+            resolver.budget.charge(eol.len());
+            body.push_text(eol);
+        }
+        match part {
+            BodyPart::Text(t) => {
+                let text = resolver.substitute(t, missing);
+                resolver.budget.check()?;
+                body.push_text(&text);
+            }
+            BodyPart::File(p) => {
+                let written = resolver.substitute(p, missing);
+                let path = match base_dir {
+                    Some(d) if Path::new(&written).is_relative() => d.join(&written),
+                    _ => PathBuf::from(&written),
+                };
+                let bytes = resolver.budget.read(&path)?;
+                if lossy_files {
+                    let text = String::from_utf8_lossy(&bytes);
+                    resolver.budget.charge(text.len() - bytes.len());
+                    resolver.budget.check()?;
+                    body.push_text(&text);
+                } else {
+                    body.push_file(&written, bytes);
+                }
+            }
+        }
+    }
+    Ok(body)
+}
+
+/// `Basic user password` encoded for the wire, as IntelliJ's HTTP Client does. Split before
+/// substitution: the value of a variable may contain spaces.
+fn basic_credentials(
+    value: &str,
+    mut substitute: impl FnMut(&str) -> String,
+    budget: &crate::budget::Budget,
+) -> Option<String> {
+    let mut words = vec![String::new()];
+    let mut rest = value;
+    let mut unmatched = false;
+    while let Some(c) = rest.chars().next() {
+        if words.len() > 3 || !budget.active() {
+            return None;
+        }
+        let variable = if !unmatched && rest.starts_with("{{") {
+            let end = rest.find("}}");
+            unmatched = end.is_none();
+            end.map(|end| end + 2)
+        } else {
+            None
+        };
+        let (text, after) = rest.split_at(variable.unwrap_or(c.len_utf8()));
+        rest = after;
+        match words.last_mut() {
+            Some(word) if !c.is_whitespace() => word.push_str(text),
+            Some(word) if word.is_empty() => {}
+            _ => words.push(String::new()),
+        }
+    }
+    let [scheme, user, password] = words.as_slice() else { return None };
+    if !substitute(scheme).eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let user = substitute(user);
+    let password = substitute(password);
+    let len = user.len() + 1 + password.len();
+    if !budget.charge(6 + len.div_ceil(3) * 4) {
+        return Some(String::new());
+    }
+    Some(format!("Basic {}", STANDARD.encode(format!("{user}:{password}"))))
+}
+
+/// A form's body lines, to be joined with nothing between them. Forms are laid out one parameter
+/// per line with spaces around `=` and `&` (`key1 = value1 &`, then `key2 = value2`, as IntelliJ
+/// IDEA's "Put form-urlencoded parameters on separate lines" writes them), so each run of text
+/// lines drops the whitespace around every `&` and the first `=` of a parameter. Whitespace inside
+/// names and values, variable values and included files are sent as they are.
+fn form_parts(parts: &[BodyPart], budget: &crate::budget::Budget) -> IdeResult<Vec<BodyPart>> {
+    let mut runs: Vec<BodyPart> = Vec::new();
+    for part in parts {
+        budget.check()?;
+        match (runs.last_mut(), part) {
+            (Some(BodyPart::Text(run)), BodyPart::Text(line)) => {
+                run.push('\n');
+                run.push_str(line);
+            }
+            _ => runs.push(part.clone()),
+        }
+    }
+    for run in &mut runs {
+        if let BodyPart::Text(text) = run {
+            let mut trimmed = String::new();
+            for (i, parameter) in text.split('&').enumerate() {
+                budget.check()?;
+                if i != 0 {
+                    trimmed.push('&');
+                }
+                if let Some((name, value)) = parameter.split_once('=') {
+                    trimmed.push_str(name.trim_ascii());
+                    trimmed.push('=');
+                    trimmed.push_str(value.trim_ascii());
+                } else {
+                    trimmed.push_str(parameter.trim_ascii());
+                }
+            }
+            *text = trimmed;
+        }
+    }
+    Ok(runs)
 }
 
 fn looks_textual(content_type: Option<&str>, bytes: &[u8]) -> bool {
@@ -152,34 +418,80 @@ fn looks_textual(content_type: Option<&str>, bytes: &[u8]) -> bool {
             return false;
         }
     }
-    // Valid UTF-8 up to a possibly cut last character.
-    match std::str::from_utf8(&bytes[..bytes.len().min(4096)]) {
-        Ok(_) => true,
-        Err(e) => e.error_len().is_none(),
+    // Valid text in the declared encoding (UTF-8 when none) up to a possibly cut last character.
+    let encoding = content_type.and_then(charset::from_content_type).unwrap_or(encoding_rs::UTF_8);
+    charset::starts_as_text(encoding, &bytes[..bytes.len().min(4096)])
+}
+
+/// Whether `url` has the same origin (scheme, host, and port) as `original`.
+fn same_origin(original: &reqwest::Url, url: &reqwest::Url) -> bool {
+    url.scheme() == original.scheme()
+        && url.host_str() == original.host_str()
+        && url.port_or_known_default() == original.port_or_known_default()
+}
+
+/// `headers` as sent to `url`: the sensitive ones dropped unless `keep_sensitive`, and the jar's
+/// cookies for `url` added to the `Cookie` header.
+fn headers_to(
+    headers: &[(String, String)],
+    cookies: &RequestCookies,
+    url: &reqwest::Url,
+    keep_sensitive: bool,
+) -> Vec<(String, String)> {
+    let mut headers: Vec<(String, String)> = headers
+        .iter()
+        .filter(|(k, _)| keep_sensitive || !SENSITIVE_HEADERS.iter().any(|s| k.eq_ignore_ascii_case(s)))
+        .cloned()
+        .collect();
+    let written: Vec<&str> =
+        headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("cookie")).map(|(_, v)| v.as_str()).collect();
+    if let Some(cookie) = cookies.header(url, (!written.is_empty()).then(|| written.join("; ")).as_deref()) {
+        headers.retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
+        headers.push(("Cookie".to_owned(), cookie));
+    }
+    headers
+}
+
+/// `req`'s headers as its first hop sends them, for the history.
+pub(crate) fn sent_headers(req: &PreparedRequest, cookies: &RequestCookies) -> Vec<(String, String)> {
+    match req.url.parse() {
+        Ok(url) => headers_to(&req.headers, cookies, &url, true),
+        Err(_) => req.headers.clone(),
     }
 }
 
 /// The request for one hop: `req`'s headers and body against `url`, the
-/// sensitive headers dropped when the redirect crosses to another host.
+/// sensitive headers dropped when the redirect crosses to another origin
+/// (different scheme, host, or port).
 fn request_to(
     client: &reqwest::Client,
     method: &reqwest::Method,
     req: &PreparedRequest,
-    body: Option<&str>,
+    body: Option<&RequestBody>,
+    cookies: &RequestCookies,
     original: &reqwest::Url,
     url: &reqwest::Url,
 ) -> IdeResult<reqwest::Request> {
-    let same_host = url.host_str() == original.host_str();
     let mut builder = client.request(method.clone(), url.clone());
-    for (k, v) in &req.headers {
-        if same_host || !SENSITIVE_HEADERS.iter().any(|s| k.eq_ignore_ascii_case(s)) {
-            builder = builder.header(k, v);
-        }
+    for (k, v) in headers_to(&req.headers, cookies, url, same_origin(original, url)) {
+        builder = builder.header(k, v);
     }
     if let Some(body) = body {
-        builder = builder.body(body.to_owned());
+        builder = builder.body(body.to_bytes());
     }
     builder.build().map_err(|e| IdeError::invalid(format!("invalid request: {e}")))
+}
+
+/// Fails as [`execute`] would when `req` cannot be put on the wire at all.
+pub(crate) fn check_sendable(req: &PreparedRequest) -> IdeResult<()> {
+    let client = crate::client::shared_without_redirects()?;
+    let method = reqwest::Method::from_bytes(req.method.as_bytes())
+        .map_err(|_| IdeError::invalid(format!("invalid method {}", req.method)))?;
+    let url = req.url.parse::<reqwest::Url>().map_err(|e| IdeError::invalid(format!("invalid request: {e}")))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(IdeError::invalid(format!("invalid request: unsupported URL scheme {}", url.scheme())));
+    }
+    request_to(&client, &method, req, None, &RequestCookies::default(), &url, &url).map(drop)
 }
 
 /// Sends `request`; cancelled when `cancel` fires.
@@ -201,21 +513,33 @@ async fn send(
 /// so a `POST` redirected to `https` on the same host is re-sent as a `POST`.
 /// Sensitive headers (Authorization, cookies, proxy credentials) are not
 /// re-sent across hosts. The followed hops are reported in the response.
+/// Every hop sends the `cookies` that match it and adds the ones it receives.
+/// The server's certificate goes unchecked without `verify_certificate`.
 /// Cancelled when `cancel` fires.
-pub async fn execute(req: &PreparedRequest, cancel: &CancellationToken) -> IdeResult<HttpResponse> {
-    let client = crate::client::shared_without_redirects()?;
+pub async fn execute(
+    req: &PreparedRequest,
+    cookies: &mut RequestCookies,
+    verify_certificate: bool,
+    cancel: &CancellationToken,
+) -> IdeResult<HttpResponse> {
+    let client = if verify_certificate {
+        crate::client::shared_without_redirects()?
+    } else {
+        crate::client::shared_unverified()?
+    };
     let method = reqwest::Method::from_bytes(req.method.as_bytes())
         .map_err(|_| IdeError::invalid(format!("invalid method {}", req.method)))?;
     let original = req.url.parse::<reqwest::Url>().map_err(|e| IdeError::invalid(format!("invalid request: {e}")))?;
     let mut url = original.clone();
     let mut method = method;
-    let mut body = req.body.clone();
+    let mut body = req.body.as_ref();
     let mut redirects = Vec::new();
     let started = Instant::now();
     let mut response;
     loop {
-        let request = request_to(&client, &method, req, body.as_deref(), &original, &url)?;
+        let request = request_to(&client, &method, req, body, cookies, &original, &url)?;
         response = send(&client, request, cancel).await?;
+        cookies.receive(&url, response.headers());
         let status = response.status();
         if redirects.len() >= MAX_REDIRECTS || !REDIRECT_STATUSES.contains(&status.as_u16()) {
             break;
@@ -224,14 +548,19 @@ pub async fn execute(req: &PreparedRequest, cancel: &CancellationToken) -> IdeRe
             .headers()
             .get(reqwest::header::LOCATION)
             .and_then(|v| v.to_str().ok())
-            .and_then(|location| url.join(location).ok());
+            .and_then(|location| url.join(location).ok())
+            .filter(|next| matches!(next.scheme(), "http" | "https"));
         let Some(next) = next else { break };
         redirects.push(RedirectHop {
             status: status.as_u16(),
             status_text: status.canonical_reason().unwrap_or("").to_owned(),
             location: next.to_string(),
         });
-        if status == reqwest::StatusCode::SEE_OTHER {
+        let downgrade = url.scheme() == "https" && next.scheme() == "http";
+        let cross_origin_post = !same_origin(&original, &next)
+            && method == reqwest::Method::POST
+            && matches!(status, reqwest::StatusCode::MOVED_PERMANENTLY | reqwest::StatusCode::FOUND);
+        if status == reqwest::StatusCode::SEE_OTHER || downgrade || cross_origin_post {
             method = reqwest::Method::GET;
             body = None;
         }
@@ -262,7 +591,7 @@ pub async fn execute(req: &PreparedRequest, cancel: &CancellationToken) -> IdeRe
         }
     }
     let total = started.elapsed();
-    let body = looks_textual(content_type.as_deref(), &bytes).then(|| String::from_utf8_lossy(&bytes).into_owned());
+    let body = looks_textual(content_type.as_deref(), &bytes).then(|| charset::decode(content_type.as_deref(), &bytes));
     Ok(HttpResponse {
         status: status.as_u16(),
         status_text: status.canonical_reason().unwrap_or("").to_owned(),
@@ -282,7 +611,24 @@ pub async fn execute(req: &PreparedRequest, cancel: &CancellationToken) -> IdeRe
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parse::parse;
+    fn parse(text: &str) -> crate::parse::HttpFile {
+        crate::parse::parse(text).unwrap()
+    }
+    use std::collections::HashMap;
+
+    #[test]
+    fn preflight_validates_headers_with_an_upload() {
+        let mut req = PreparedRequest {
+            name: None,
+            method: "POST".into(),
+            url: "https://example.com".into(),
+            headers: vec![],
+            body: Some("upload".to_owned().into()),
+        };
+        check_sendable(&req).unwrap();
+        req.headers.push(("Bad Header".into(), "x".into()));
+        assert!(check_sendable(&req).is_err());
+    }
 
     #[test]
     fn prepares_with_env_and_includes() {
@@ -290,11 +636,11 @@ mod tests {
         std::fs::write(tmp.path().join("body.json"), "{\"id\": \"{{id}}\"}\n").unwrap();
         let f = parse("@id = 7\nPOST {{host}}/items\nAuthorization: Bearer {{token}}\n\n< ./body.json\n");
         let envs = Environments::from_json(r#"{"dev":{"host":"https://api.test","token":"abc"}}"#, "").unwrap();
-        let p = prepare(&f.requests[0], &f.variables, &envs, Some("dev"), Some(tmp.path())).unwrap();
+        let p = prepare(f.request(0), &f.variables, &envs, Some("dev"), &HashMap::new(), Some(tmp.path())).unwrap();
         assert_eq!(p.url, "https://api.test/items");
         assert_eq!(p.headers, vec![("Authorization".into(), "Bearer abc".into())]);
         // Included files are inserted verbatim (no substitution inside them).
-        assert_eq!(p.body.as_deref(), Some("{\"id\": \"{{id}}\"}"));
+        assert_eq!(p.body, Some("{\"id\": \"{{id}}\"}\n".into()));
     }
 
     #[test]
@@ -303,16 +649,39 @@ mod tests {
         let envs =
             Environments::from_json(r#"{"$shared":{"host":"shared","name":"none"},"dev":{"host":"dev.test"}}"#, "")
                 .unwrap();
-        let url = |env| prepare(&f.requests[0], &f.variables, &envs, env, None).unwrap().url;
+        let url = |env| prepare(f.request(0), &f.variables, &envs, env, &HashMap::new(), None).unwrap().url;
         assert_eq!(url(Some("dev")), "http://dev.test/v1/x?env=none");
         // No environment: the file's value wins over `$shared`.
         assert_eq!(url(None), "http://localhost:8080/v1/x?env=none");
     }
 
     #[test]
+    fn basic_authorization_is_encoded() {
+        let envs =
+            Environments::from_json(r#"{"dev":{"user":"bob","password":"se cret","encoded":"Ym9iOng="}}"#, "").unwrap();
+        for (header, sent) in [
+            ("Authorization: Basic bob secret", "Basic Ym9iOnNlY3JldA=="),
+            ("authorization: basic  bob   secret", "Basic Ym9iOnNlY3JldA=="),
+            ("Authorization: Basic {{user}} {{ password }}", "Basic Ym9iOnNlIGNyZXQ="),
+            ("Authorization: Basic {{encoded}}", "Basic Ym9iOng="),
+            ("Authorization: Basic Ym9iOng=", "Basic Ym9iOng="),
+            ("Authorization: Bearer a b", "Bearer a b"),
+            ("X-Other: Basic bob secret", "Basic bob secret"),
+        ] {
+            let f = parse(&format!("GET https://api.test/\n{header}\n"));
+            let p = prepare(f.request(0), &f.variables, &envs, Some("dev"), &HashMap::new(), None).unwrap();
+            assert_eq!(p.headers[0].1, sent, "{header}");
+        }
+        let f = parse("GET https://api.test/\nAuthorization: Basic {{user}} {{nope}}\n");
+        let err = prepare(f.request(0), &f.variables, &envs, Some("dev"), &HashMap::new(), None).unwrap_err();
+        assert!(err.message.contains("nope"), "{}", err.message);
+    }
+
+    #[test]
     fn reports_unresolved_variables() {
         let f = parse("GET https://{{host}}/x\n");
-        let err = prepare(&f.requests[0], &f.variables, &Environments::default(), None, None).unwrap_err();
+        let err =
+            prepare(f.request(0), &f.variables, &Environments::default(), None, &HashMap::new(), None).unwrap_err();
         assert!(err.message.contains("host"), "{}", err.message);
     }
 
@@ -321,21 +690,44 @@ mod tests {
         let f = parse(
             "POST https://api.test/upload\nContent-Type: multipart/form-data; boundary=xyz\n\n--xyz\nfield\n--xyz--\n",
         );
-        let p = prepare(&f.requests[0], &f.variables, &Environments::default(), None, None).unwrap();
-        assert_eq!(p.body.as_deref(), Some("--xyz\r\nfield\r\n--xyz--"));
+        let p = prepare(f.request(0), &f.variables, &Environments::default(), None, &HashMap::new(), None).unwrap();
+        assert_eq!(p.body, Some("--xyz\r\nfield\r\n--xyz--".into()));
     }
 
     #[test]
     fn non_multipart_bodies_join_lines_with_lf() {
         let f = parse("POST https://api.test/x\nContent-Type: application/json\n\n{\n\"a\": 1\n}\n");
-        let p = prepare(&f.requests[0], &f.variables, &Environments::default(), None, None).unwrap();
-        assert_eq!(p.body.as_deref(), Some("{\n\"a\": 1\n}"));
+        let p = prepare(f.request(0), &f.variables, &Environments::default(), None, &HashMap::new(), None).unwrap();
+        assert_eq!(p.body, Some("{\n\"a\": 1\n}".into()));
+    }
+
+    #[test]
+    fn form_bodies_drop_the_whitespace_around_separators() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("rest.txt"), "c = 3\n").unwrap();
+        let envs = Environments::from_json(r#"{"dev":{"name":" Ada  Lovelace "}}"#, "").unwrap();
+        for (body, sent) in [
+            ("a = 1 &\nb = 2", "a=1&b=2"),
+            ("  a=1\n  & b=2\n  &\tc=3", "a=1&b=2&c=3"),
+            ("a = 1 & b = 2", "a=1&b=2"),
+            // Inside a name or a value, spaces, line breaks and a further `=` are sent.
+            ("q = a b & expr = x = y\nz", "q=a b&expr=x = y\nz"),
+            // So are the values of variables and the content of included files.
+            ("name = {{name}} &\nflag", "name= Ada  Lovelace &flag"),
+            ("a = 1 & b = 2 &\n< ./rest.txt", "a=1&b=2&c = 3\n"),
+        ] {
+            let f = parse(&format!(
+                "POST https://api.test/x\nContent-Type: Application/X-WWW-Form-Urlencoded; charset=UTF-8\n\n{body}\n"
+            ));
+            let p = prepare(f.request(0), &f.variables, &envs, Some("dev"), &HashMap::new(), Some(tmp.path())).unwrap();
+            assert_eq!(p.body, Some(sent.into()), "{body:?}");
+        }
     }
 
     #[test]
     fn relative_urls_use_the_host_header() {
         let f = parse("GET /status\nHost: localhost:9000\n");
-        let p = prepare(&f.requests[0], &f.variables, &Environments::default(), None, None).unwrap();
+        let p = prepare(f.request(0), &f.variables, &Environments::default(), None, &HashMap::new(), None).unwrap();
         assert_eq!(p.url, "http://localhost:9000/status");
     }
 
@@ -343,7 +735,7 @@ mod tests {
     fn urls_without_a_scheme_default_to_http() {
         let url = |text: &str| {
             let f = parse(text);
-            prepare(&f.requests[0], &f.variables, &Environments::default(), None, None).unwrap().url
+            prepare(f.request(0), &f.variables, &Environments::default(), None, &HashMap::new(), None).unwrap().url
         };
         assert_eq!(url("GET localhost:8080/health\n"), "http://localhost:8080/health");
         assert_eq!(
@@ -440,19 +832,21 @@ mod tests {
         let text = format!(
             "POST http://{addr}/echo?id={{{{id}}}}\nContent-Type: application/json\nX-Exact-Amount: {{{{amount}}}}\n\n{{\"id\":{{{{id}}}},\"amount\":{{{{amount}}}},\"tiny\":{{{{tiny}}}}}}\n"
         );
-        let input =
-            crate::RunInput { text: &text, index: 0, file: Some(&file), root: Some(tmp.path()), env: Some("dev") };
-        let exchange =
-            tokio::time::timeout(std::time::Duration::from_secs(5), crate::run(input, &CancellationToken::new()))
-                .await
-                .unwrap()
-                .unwrap();
+        let input = crate::RunInput::new(&text, 0, Some(&file), Some(tmp.path()), Some("dev"));
+        let exchange = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            crate::run(input, &HashMap::new(), &CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .0;
         let expected = r#"{"id":123456789012345678901234567890,"amount":1.0000000000000000002,"tiny":1e-400}"#;
         let (headers, body) = server.await.unwrap();
         assert_eq!(headers.lines().next().unwrap(), "POST /echo?id=123456789012345678901234567890 HTTP/1.1");
         assert!(headers.lines().any(|line| line.eq_ignore_ascii_case("x-exact-amount: 1.0000000000000000002")));
         assert_eq!(body, expected);
-        assert_eq!(exchange.request.body.as_deref(), Some(expected));
+        assert_eq!(exchange.request.body, Some(expected.into()));
         assert_eq!(exchange.response.unwrap().body.as_deref(), Some(expected));
     }
 
@@ -481,7 +875,7 @@ mod tests {
             headers: vec![("Content-Type".into(), "application/json".into())],
             body: Some("{}".into()),
         };
-        let r = execute(&req, &CancellationToken::new()).await.unwrap();
+        let r = execute(&req, &mut RequestCookies::default(), true, &CancellationToken::new()).await.unwrap();
         assert_eq!(r.status, 201);
         assert_eq!(r.status_text, "Created");
         assert_eq!(r.body.as_deref(), Some("{\"ok\":true}"));
@@ -512,7 +906,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             c.cancel();
         });
-        let err = execute(&req, &cancel).await.unwrap_err();
+        let err = execute(&req, &mut RequestCookies::default(), true, &cancel).await.unwrap_err();
         assert_eq!(err.kind, ide_core::error::ErrorKind::Cancelled);
     }
 
@@ -529,7 +923,7 @@ mod tests {
                 headers: vec![("Content-Type".into(), "application/json".into())],
                 body: Some("{\"a\":1}".into()),
             };
-            let r = execute(&req, &CancellationToken::new()).await.unwrap();
+            let r = execute(&req, &mut RequestCookies::default(), true, &CancellationToken::new()).await.unwrap();
             let seen = server.await.unwrap();
             let (head, body) = &seen[1];
             assert_eq!(head.lines().next().unwrap(), "POST /landing HTTP/1.1", "{status_line}");
@@ -560,7 +954,7 @@ mod tests {
             headers: vec![],
             body: Some("{\"a\":1}".into()),
         };
-        let r = execute(&req, &CancellationToken::new()).await.unwrap();
+        let r = execute(&req, &mut RequestCookies::default(), true, &CancellationToken::new()).await.unwrap();
         let seen = server.await.unwrap();
         assert_eq!(seen[1].0.lines().next().unwrap(), "GET /after HTTP/1.1");
         assert_eq!(seen[1].1, "");
@@ -583,13 +977,13 @@ mod tests {
             headers: vec![("Authorization".into(), "Bearer secret".into())],
             body: None,
         };
-        execute(&req, &CancellationToken::new()).await.unwrap();
+        execute(&req, &mut RequestCookies::default(), true, &CancellationToken::new()).await.unwrap();
         let seen = server.await.unwrap();
         assert!(seen[1].0.to_ascii_lowercase().contains("authorization: bearer secret"), "{}", seen[1].0);
     }
 
     #[tokio::test]
-    async fn cross_host_redirect_keeps_the_method_but_drops_authorization() {
+    async fn cross_host_301_redirect_drops_authorization_and_converts_post_to_get() {
         let (port_b, server_b) = scripted(vec![response("200 OK", "", "moved")]).await;
         let (port_a, server_a) = scripted(vec![response(
             "301 Moved Permanently",
@@ -604,16 +998,45 @@ mod tests {
             headers: vec![("Authorization".into(), "Bearer secret".into())],
             body: Some("{\"a\":1}".into()),
         };
-        let r = execute(&req, &CancellationToken::new()).await.unwrap();
+        let r = execute(&req, &mut RequestCookies::default(), true, &CancellationToken::new()).await.unwrap();
         let seen_a = server_a.await.unwrap();
         let seen_b = server_b.await.unwrap();
         assert!(seen_a[0].0.to_ascii_lowercase().contains("authorization: bearer secret"), "{}", seen_a[0].0);
-        assert_eq!(seen_b[0].0.lines().next().unwrap(), "POST /x HTTP/1.1");
+        assert_eq!(seen_b[0].0.lines().next().unwrap(), "GET /x HTTP/1.1");
         assert!(!seen_b[0].0.to_ascii_lowercase().contains("authorization"), "{}", seen_b[0].0);
-        assert_eq!(seen_b[0].1, "{\"a\":1}");
+        assert_eq!(seen_b[0].1, "");
         assert_eq!(r.status, 200);
         assert_eq!(r.body.as_deref(), Some("moved"));
         assert_eq!(r.redirects.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cross_port_redirect_on_same_host_drops_authorization() {
+        let (port_b, server_b) = scripted(vec![response("200 OK", "", "ok")]).await;
+        let (port_a, server_a) =
+            scripted(vec![response("302 Found", &format!("Location: http://127.0.0.1:{port_b}/target\r\n"), "")]).await;
+        let req = PreparedRequest {
+            name: None,
+            method: "GET".into(),
+            url: format!("http://127.0.0.1:{port_a}/start"),
+            headers: vec![("Authorization".into(), "Bearer secret".into())],
+            body: None,
+        };
+        let r = execute(&req, &mut RequestCookies::default(), true, &CancellationToken::new()).await.unwrap();
+        let seen_a = server_a.await.unwrap();
+        let seen_b = server_b.await.unwrap();
+        assert!(seen_a[0].0.to_ascii_lowercase().contains("authorization: bearer secret"), "{}", seen_a[0].0);
+        assert!(!seen_b[0].0.to_ascii_lowercase().contains("authorization"), "{}", seen_b[0].0);
+        assert_eq!(r.status, 200);
+    }
+
+    #[test]
+    fn same_origin_requires_matching_scheme_host_and_port() {
+        let https = reqwest::Url::parse("https://api.example.com/a").unwrap();
+        assert!(same_origin(&https, &reqwest::Url::parse("https://api.example.com:443/b").unwrap()));
+        assert!(!same_origin(&https, &reqwest::Url::parse("http://api.example.com/b").unwrap()));
+        assert!(!same_origin(&https, &reqwest::Url::parse("https://api.example.com:8443/b").unwrap()));
+        assert!(!same_origin(&https, &reqwest::Url::parse("https://other.example.com/b").unwrap()));
     }
 
     #[tokio::test]
@@ -627,7 +1050,7 @@ mod tests {
             headers: vec![],
             body: None,
         };
-        let r = execute(&req, &CancellationToken::new()).await.unwrap();
+        let r = execute(&req, &mut RequestCookies::default(), true, &CancellationToken::new()).await.unwrap();
         let seen = server.await.unwrap();
         assert_eq!(r.status, 301);
         assert_eq!(r.status_text, "Moved Permanently");
@@ -650,7 +1073,7 @@ mod tests {
             headers: vec![],
             body: None,
         };
-        let r = execute(&req, &CancellationToken::new()).await.unwrap();
+        let r = execute(&req, &mut RequestCookies::default(), true, &CancellationToken::new()).await.unwrap();
         let seen = server.await.unwrap();
         assert_eq!(r.status, 200);
         assert_eq!(r.body.as_deref(), Some("end"));
@@ -660,5 +1083,22 @@ mod tests {
         assert_eq!(r.redirects[1].status, 302);
         assert_eq!(r.redirects[1].location, format!("http://127.0.0.1:{port}/c"));
         assert_eq!(seen[2].0.lines().next().unwrap(), "GET /c HTTP/1.1");
+    }
+
+    #[tokio::test]
+    async fn sends_query_parameters_written_on_separate_lines() {
+        let (port, server) = scripted(vec![response("200 OK", "", "ok")]).await;
+        let text = format!(
+            "GET http://127.0.0.1:{port}/api/get/html?\n    firstname=John&\n    lastname=Doe&\n    town=Freetown\nAccept: */*\n"
+        );
+        let input = crate::RunInput::new(&text, 0, None, None, None);
+        let exchange = crate::run(input, &HashMap::new(), &CancellationToken::new()).await.unwrap().0;
+        let (head, _) = &server.await.unwrap()[0];
+        assert_eq!(
+            head.lines().next().unwrap(),
+            "GET /api/get/html?firstname=John&lastname=Doe&town=Freetown HTTP/1.1"
+        );
+        assert!(head.to_ascii_lowercase().contains("\r\naccept: */*"), "{head}");
+        assert_eq!(exchange.response.unwrap().status, 200);
     }
 }

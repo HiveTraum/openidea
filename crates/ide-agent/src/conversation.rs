@@ -10,6 +10,7 @@ use crate::model::AgentEntry;
 use crate::timeline::{Timeline, blocks_text, content_text};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 
 /// Where an entry lives: the task's own conversation (`None`) or a subagent's session.
 pub(crate) type Session = Option<String>;
@@ -19,6 +20,7 @@ pub(crate) struct Conversation {
     pub main: Timeline,
     /// In the order they started.
     subagents: Vec<Subagent>,
+    dropped: HashSet<String>,
 }
 
 struct Subagent {
@@ -41,6 +43,7 @@ impl Conversation {
     pub fn restore(main: Vec<AgentEntry>, subagents: Vec<SavedSubagent>) -> Self {
         Self {
             main: Timeline::from_entries(main),
+            dropped: HashSet::new(),
             subagents: subagents
                 .into_iter()
                 .map(|s| Subagent { id: s.id, parent: s.parent, timeline: Timeline::from_entries(s.entries) })
@@ -55,11 +58,49 @@ impl Conversation {
             .collect()
     }
 
+    /// Subagent cards, with the session whose timeline holds each one.
+    pub fn saved_subagent_cards(&self) -> Vec<(Session, AgentEntry)> {
+        let mut cards = Vec::new();
+        let mut take = |owner: Session, timeline: &Timeline| {
+            cards.extend(
+                timeline
+                    .entries
+                    .iter()
+                    .filter(|e| matches!(e, AgentEntry::Subagent { .. }))
+                    .cloned()
+                    .map(|entry| (owner.clone(), entry)),
+            );
+        };
+        take(None, &self.main);
+        for sub in &self.subagents {
+            take(Some(sub.id.clone()), &sub.timeline);
+        }
+        cards
+    }
+
+    /// Replaces the saved subagent conversations and cards, leaving the main transcript.
+    pub fn restore_subagents(&mut self, subagents: Vec<SavedSubagent>, cards: Vec<(Session, AgentEntry)>) {
+        self.subagents = subagents
+            .into_iter()
+            .map(|s| Subagent { id: s.id, parent: s.parent, timeline: Timeline::from_entries(s.entries) })
+            .collect();
+        for (owner, entry) in cards {
+            if let Some(timeline) = self.timeline_mut(&owner) {
+                timeline.upsert_subagent_card(entry);
+            }
+        }
+    }
+
     pub fn timeline(&self, session: &Session) -> Option<&Timeline> {
         match session {
             None => Some(&self.main),
             Some(id) => self.subagents.iter().find(|s| &s.id == id).map(|s| &s.timeline),
         }
+    }
+
+    /// Every subagent id and its timeline entries, in start order.
+    pub fn subagent_entries(&self) -> impl Iterator<Item = (&str, &[AgentEntry])> {
+        self.subagents.iter().map(|s| (s.id.as_str(), s.timeline.entries.as_slice()))
     }
 
     fn timeline_mut(&mut self, session: &Session) -> Option<&mut Timeline> {
@@ -103,11 +144,14 @@ impl Conversation {
                 }
                 let parent = self.parent_of(id).cloned().flatten();
                 let Some(timeline) = self.timeline_mut(&parent) else { return out };
-                let (index, stopped) = timeline.subagent(id, update, now);
+                let (index, stopped, resumed) = timeline.subagent(id, update, now);
                 out.push((parent, index));
+                if resumed && let Some(child) = self.timeline_mut(&Some(id.to_owned())) {
+                    child.seal();
+                }
                 if stopped && let Some(child) = self.timeline_mut(&Some(id.to_owned())) {
                     let id = Some(id.to_owned());
-                    out.extend(child.end_turn(None).into_iter().map(|i| (id.clone(), i)));
+                    out.extend(child.end_turn(None, &HashSet::new()).into_iter().map(|i| (id.clone(), i)));
                 }
             }
             "session_message" | "session_message_chunk" => {
@@ -156,31 +200,114 @@ impl Conversation {
         changed.map(|i| (parent, i))
     }
 
-    /// Keeps the task's first `len` entries, and the subagents still shown in them.
-    pub fn truncate(&mut self, len: usize) {
-        let mut entries = std::mem::take(&mut self.main.entries);
-        entries.truncate(len);
-        self.main = Timeline::from_entries(entries);
-        let shown = |c: &Conversation, id: &str| {
-            c.main.entries.iter().any(|e| matches!(e, AgentEntry::Subagent { id: card, .. } if card == id))
+    /// Native question and subagent identifiers may be reused by the next provider.
+    /// Give retired cards private IDs and keep their recorded conversations reachable.
+    pub fn archive_session(&mut self) -> Vec<(Session, usize)> {
+        self.dropped.clear();
+        let ids: std::collections::HashMap<_, _> = self
+            .subagents
+            .iter()
+            .filter(|s| !s.id.starts_with("openidea-history/"))
+            .map(|s| (s.id.clone(), format!("openidea-history/{}", uuid::Uuid::new_v4())))
+            .collect();
+        let mut dirty = Vec::new();
+        let mut archive = |owner: Session, timeline: &mut Timeline| {
+            timeline.archive_cards();
+            for (index, entry) in timeline.entries.iter_mut().enumerate() {
+                match entry {
+                    AgentEntry::Subagent { id, .. } if ids.contains_key(id) => *id = ids[id].clone(),
+                    AgentEntry::Question { id, chosen, .. } if !id.starts_with("openidea-history/") => {
+                        *id = format!("openidea-history/{}", uuid::Uuid::new_v4());
+                        chosen.get_or_insert_with(|| "Skipped".into());
+                    }
+                    _ => continue,
+                }
+                dirty.push((owner.clone(), index));
+            }
         };
-        let keep: Vec<bool> = self.subagents.iter().map(|s| s.parent.is_some() || shown(self, &s.id)).collect();
-        let mut keep = keep.into_iter();
-        self.subagents.retain(|_| keep.next().unwrap_or(true));
+        archive(None, &mut self.main);
+        for sub in &mut self.subagents {
+            if let Some(id) = ids.get(&sub.id) {
+                sub.id = id.clone();
+            }
+            if let Some(parent) = sub.parent.as_ref().and_then(|id| ids.get(id)) {
+                sub.parent = Some(parent.clone());
+            }
+            archive(Some(sub.id.clone()), &mut sub.timeline);
+        }
+        dirty
     }
 
-    /// Settles what an ended turn of the task left open. Subagents work on (in the background).
-    pub fn end_turn(&mut self, done: Option<f64>) -> Vec<(Session, usize)> {
-        self.main.end_turn(done).into_iter().map(|i| (None, i)).collect()
+    /// Late requests can still name a session whose card was removed.
+    pub fn is_dropped(&self, session: Option<&str>) -> bool {
+        session.is_some_and(|id| self.dropped.contains(id))
+    }
+
+    /// A parent can deliver a message on behalf of a removed subagent.
+    pub fn drops_update(&self, session: Option<&str>, kind: &str, update: &Value) -> bool {
+        let dropped = |key: &str| self.is_dropped(update[key].as_str());
+        self.is_dropped(session)
+            || match kind {
+                "subagent_update" => dropped("sessionId"),
+                "session_message" | "session_message_chunk" => {
+                    dropped("senderSessionId") || dropped("recipientSessionId")
+                }
+                _ => false,
+            }
+    }
+
+    /// Subagents whose cards occur only after the cut, together with their descendants.
+    pub fn subagents_after(&self, cut: usize) -> HashSet<String> {
+        let mut kept = HashSet::new();
+        let mut dropped = HashSet::new();
+        for (index, entry) in self.main.entries.iter().enumerate() {
+            if let AgentEntry::Subagent { id, .. } = entry {
+                if index < cut {
+                    kept.insert(id.as_str());
+                } else if !kept.contains(id.as_str()) {
+                    dropped.insert(id.clone());
+                }
+            }
+        }
+        for sub in &self.subagents {
+            let Some(parent) = sub.parent.as_deref() else { continue };
+            if kept.contains(parent) {
+                kept.insert(&sub.id);
+                dropped.remove(&sub.id);
+            } else if dropped.contains(parent) && !kept.contains(sub.id.as_str()) {
+                dropped.insert(sub.id.clone());
+            }
+        }
+        dropped
+    }
+
+    /// Keeps the task's first `len` entries, and the subagents still shown in them.
+    pub fn truncate(&mut self, len: usize) {
+        let removed = self.subagents_after(len);
+        self.main.truncate(len);
+        self.subagents.retain(|sub| !removed.contains(&sub.id));
+        self.dropped.extend(removed);
+    }
+
+    /// Records permission wait latency onto the matching tool call in `session`.
+    pub fn record_permission_wait(&mut self, session: &Session, tool_call_id: &str, wait_ms: u32) -> Option<usize> {
+        self.timeline_mut(session)?.record_permission_wait(tool_call_id, wait_ms)
+    }
+
+    /// Settles what an ended turn of the task left open. Subagents work on (in the background),
+    /// and the requests in `open`, which they asked, stay open.
+    pub fn end_turn(&mut self, done: Option<f64>, open: &HashSet<u32>) -> Vec<(Session, usize)> {
+        self.main.end_turn(done, open).into_iter().map(|i| (None, i)).collect()
     }
 
     /// Settles everything left open once the agent is gone, subagents included.
     pub fn settle(&mut self, now: f64) -> Vec<(Session, usize)> {
-        let mut out: Vec<(Session, usize)> = self.main.end_turn(None).into_iter().map(|i| (None, i)).collect();
+        let none = HashSet::new();
+        let mut out: Vec<(Session, usize)> = self.main.end_turn(None, &none).into_iter().map(|i| (None, i)).collect();
         out.extend(self.main.stop_subagents(now).into_iter().map(|i| (None, i)));
         for s in &mut self.subagents {
             let id = Some(s.id.clone());
-            let mut changed = s.timeline.end_turn(None);
+            let mut changed = s.timeline.end_turn(None, &none);
             changed.extend(s.timeline.stop_subagents(now));
             out.extend(changed.into_iter().map(|i| (id.clone(), i)));
         }
@@ -196,6 +323,89 @@ mod tests {
 
     fn card(c: &Conversation, session: &Session, index: usize) -> AgentEntry {
         c.timeline(session).unwrap().entries[index].clone()
+    }
+
+    #[test]
+    fn cursor_launch_tools_are_hidden_only_in_their_own_session() {
+        let tool = json!({"sessionUpdate": "tool_call", "toolCallId": "t", "title": "Task: Explore"});
+        let done = json!({"sessionUpdate": "tool_call_update", "toolCallId": "t", "status": "completed"});
+        let spawn = json!({"sessionUpdate": "subagent_update", "sessionId": "child", "title": "Explore",
+            "_meta": {"openidea": {"announce": true}, "cursor": {"toolCallId": "t"}}});
+        for tool_first in [false, true] {
+            let mut c = Conversation::default();
+            if tool_first {
+                c.apply(None, &tool, 1.0);
+            }
+            assert_eq!(c.apply(None, &spawn, 2.0), [(None, 0)]);
+            assert!(c.apply(None, &done, 3.0).is_empty());
+            assert!(c.apply(None, &tool, 4.0).is_empty());
+            assert!(c.apply(None, &done, 5.0).is_empty());
+            assert!(matches!(c.main.entries.as_slice(), [AgentEntry::Subagent { .. }]));
+            c.apply(Some("child"), &tool, 6.0);
+            assert!(matches!(card(&c, &Some("child".into()), 0), AgentEntry::Tool { .. }));
+            c.main.isolate_session(1);
+            assert_eq!(c.apply(None, &tool, 7.0), [(None, 1)]);
+        }
+        for cursor in [json!({}), json!({"toolCallId": ""})] {
+            let mut c = Conversation::default();
+            let mut unlinked = spawn.clone();
+            unlinked["_meta"]["cursor"] = cursor;
+            c.apply(None, &tool, 1.0);
+            assert_eq!(c.apply(None, &unlinked, 2.0), [(None, 1)]);
+            assert_eq!(c.apply(None, &done, 3.0), [(None, 0)]);
+        }
+    }
+
+    #[test]
+    fn cursor_launch_links_follow_cards_through_rollback_and_archive() {
+        let mut c = Conversation::default();
+        let spawn = |id: &str, tool: &str| {
+            json!({"sessionUpdate": "subagent_update", "sessionId": id,
+            "_meta": {"openidea": {"announce": true}, "cursor": {"toolCallId": tool}}})
+        };
+        let tool = |id: &str| json!({"sessionUpdate": "tool_call", "toolCallId": id});
+        c.apply(None, &spawn("child", "a"), 1.0);
+        c.apply(Some("child"), &tool("inner"), 2.0);
+        c.apply(None, &spawn("other", "b"), 3.0);
+        c.truncate(1);
+        assert!(c.apply(None, &tool("a"), 4.0).is_empty());
+        assert_eq!(c.apply(None, &tool("b"), 5.0), [(None, 1)]);
+        assert_eq!(c.owner(Some("other")), None);
+
+        c.archive_session();
+        let AgentEntry::Subagent { id: archived, .. } = card(&c, &None, 0) else { panic!() };
+        assert_ne!(archived, "child");
+        assert_eq!(c.apply(None, &tool("a"), 6.0), [(None, 2)]);
+        assert_eq!(c.apply(None, &spawn("child", "a"), 7.0), [(None, 2)]);
+        assert!(matches!(card(&c, &Some(archived), 0), AgentEntry::Tool { id, .. } if id == "inner"));
+        assert!(c.timeline(&Some("child".into())).unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn repeated_announcements_only_fill_missing_card_details() {
+        let mut c = Conversation::default();
+        let mut spawn = json!({"sessionUpdate": "subagent_update", "sessionId": "child",
+            "title": "", "state": {"state": "running"}, "_meta": {"openidea": {"announce": true}}});
+        c.apply(None, &spawn, 1.0);
+        let failed = json!({"sessionUpdate": "subagent_update", "sessionId": "child",
+            "state": {"state": "idle", "stopReason": "error", "error": {"message": "offline"}}});
+        c.apply(None, &failed, 2.0);
+        spawn["title"] = json!("Explore");
+        spawn["description"] = json!("Find tests");
+        c.apply(None, &spawn, 3.0);
+        spawn["title"] = json!("Other");
+        spawn["description"] = json!("Other task");
+        c.apply(None, &spawn, 4.0);
+        assert!(matches!(c.main.entries.as_slice(), [AgentEntry::Subagent {
+            title: Some(title), description: Some(description), status: AgentSubagentStatus::Failed,
+            error: Some(error), ended_ms: Some(ended), ..
+        }] if title == "Explore" && description == "Find tests" && error == "offline" && *ended == 2.0));
+        let running = json!({"sessionUpdate": "subagent_update", "sessionId": "child", "state": {"state": "running"}});
+        c.apply(None, &running, 5.0);
+        assert!(matches!(
+            c.main.entries.as_slice(),
+            [AgentEntry::Subagent { status: AgentSubagentStatus::Running, error: None, ended_ms: None, .. }]
+        ));
     }
 
     /// Claude Code's Agent tool, as `claude-agent-acp` reports it to a client with subagent sessions.
@@ -256,6 +466,63 @@ mod tests {
             }
         );
         assert_eq!(c.label("child").as_deref(), Some("Explore"));
+    }
+
+    fn child_state(state: &str) -> Value {
+        json!({"sessionUpdate": "subagent_update", "sessionId": "child", "state": {"state": state}})
+    }
+
+    #[test]
+    fn a_resumed_subagent_starts_a_new_message() {
+        let mut c = Conversation::default();
+        for text in ["one", "two"] {
+            c.apply(Some("root"), &child_state("running"), 1.0);
+            c.apply(
+                Some("child"),
+                &json!({"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": text}}),
+                2.0,
+            );
+            c.apply(Some("root"), &child_state("idle"), 3.0);
+        }
+        assert_eq!(
+            c.timeline(&Some("child".into())).unwrap().entries,
+            [AgentEntry::Agent { text: "one".into() }, AgentEntry::Agent { text: "two".into() }]
+        );
+    }
+
+    #[test]
+    fn a_second_session_message_replaces_the_reply_on_the_card() {
+        let mut c = Conversation::default();
+        for text in ["one", "two"] {
+            c.apply(Some("root"), &child_state("running"), 1.0);
+            c.apply(Some("root"), &child_state("idle"), 2.0);
+            let reply = json!({"sessionUpdate": "session_message", "messageId": "child:reply",
+                "senderSessionId": "child", "recipientSessionId": "root", "content": [{"type": "text", "text": text}]});
+            c.apply(Some("root"), &reply, 2.0);
+            let AgentEntry::Subagent { reply, .. } = card(&c, &None, 0) else { panic!() };
+            assert_eq!(reply.as_deref(), Some(text));
+        }
+    }
+
+    #[test]
+    fn a_resumed_subagent_keeps_its_start_time_and_settles_on_restart() {
+        for restart in [false, true] {
+            let mut c = Conversation::default();
+            c.apply(Some("root"), &child_state("running"), 10.0);
+            c.apply(Some("root"), &child_state("idle"), 20.0);
+            c.apply(Some("root"), &child_state("running"), 30.0);
+            assert!(matches!(card(&c, &None, 0), AgentEntry::Subagent { ended_ms: None, .. }));
+            let expected = if restart {
+                c.settle(40.0);
+                AgentSubagentStatus::Cancelled
+            } else {
+                c.apply(Some("root"), &child_state("idle"), 40.0);
+                AgentSubagentStatus::Done
+            };
+            let AgentEntry::Subagent { status, started_ms, ended_ms, .. } = card(&c, &None, 0) else { panic!() };
+            assert_eq!((status, started_ms, ended_ms), (expected, 10.0, Some(40.0)));
+        }
     }
 
     #[test]

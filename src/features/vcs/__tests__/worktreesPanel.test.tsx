@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
-const { list, add, branches, move, remove, open, confirm, windowOpenRemote } = vi.hoisted(() => ({
+const { list, add, branches, move, remove, open, confirm, windowOpenRemote, copy } = vi.hoisted(() => ({
   list: vi.fn(),
   add: vi.fn(),
   branches: vi.fn(),
@@ -10,6 +10,11 @@ const { list, add, branches, move, remove, open, confirm, windowOpenRemote } = v
   open: vi.fn(),
   confirm: vi.fn(),
   windowOpenRemote: vi.fn(),
+  copy: vi.fn(async (_text: string) => {}),
+}));
+vi.mock("@/platform/clipboard", async (original) => ({
+  ...(await original<typeof import("@/platform/clipboard")>()),
+  writeClipboardText: copy,
 }));
 vi.mock("@/platform/ipc", async (original) => {
   const real = await original<typeof import("@/platform/ipc")>();
@@ -67,6 +72,7 @@ beforeEach(() => {
   remove.mockReset();
   open.mockReset();
   confirm.mockReset().mockResolvedValue(true);
+  copy.mockClear();
   useVcs.setState({ root: "/work/app-feature", roots: ["/work/app-feature"], repo: null });
 });
 
@@ -94,11 +100,7 @@ it("creates and opens a worktree from the selected branch, requiring a new branc
     expect(screen.getByRole("textbox", { name: "Location:" })).toHaveValue("/work");
     fireEvent.click(screen.getByRole("button", { name: "Create and Open" }));
     await waitFor(() =>
-      expect(run).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({
-          arg: { path: "/work/app-feature-wt", newWindow: true },
-        }),
-      ),
+      expect(run).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ arg: "/work/app-feature-wt" })),
     );
     expect(add).toHaveBeenCalledExactlyOnceWith(
       "/work/app",
@@ -128,6 +130,22 @@ it("marks both opened roots current while grouping their repository once", async
   expect((await rowAt("/work/app")).getByRole("img", { name: "current" })).toBeInTheDocument();
   // One repository lists its worktrees without a section row.
   expect(screen.getAllByRole("treeitem")).toHaveLength(2);
+});
+
+it("copies the selected worktree's name, branch and path from its menu", async () => {
+  render(<WorktreesPanel />);
+  await rowAt("/work/app-feature");
+  for (const [label, text] of [
+    ["Copy Name", "app-feature"],
+    ["Copy Branch Name", "feature"],
+    ["Copy Path", "/work/app-feature"],
+  ] as const) {
+    fireEvent.contextMenu(screen.getByText("feature"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: label }));
+    expect(copy).toHaveBeenLastCalledWith(text);
+  }
+  expect(copy).toHaveBeenCalledTimes(3);
 });
 
 it("opens the selected branch's review and clears it after a refresh with no match", async () => {
@@ -275,7 +293,7 @@ it.each([
   fireEvent.mouseDown(row);
   if (entry === "toolbar") fireEvent.click(screen.getByRole("button", { name: "Open in New Window" }));
   else fireEvent.doubleClick(row);
-  await waitFor(() => expect(windowOpenRemote).toHaveBeenCalledExactlyOnceWith(target, "/work/app", true));
+  await waitFor(() => expect(windowOpenRemote).toHaveBeenCalledExactlyOnceWith(target, "/work/app", true, false));
   expect(useProject.getState().project?.root).toBe("/work/app-feature");
 });
 
@@ -292,11 +310,47 @@ it.each(["toolbar", "double click"])("preserves the local project open via %s", 
     else fireEvent.doubleClick(row);
     await waitFor(() =>
       expect(run).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({ arg: { path: "/work/app", newWindow: true } }),
+        expect.objectContaining(
+          entry === "toolbar" ? { arg: { path: "/work/app", newWindow: true } } : { arg: "/work/app" },
+        ),
       ),
     );
     expect(windowOpenRemote).not.toHaveBeenCalled();
   } finally {
     dispose();
   }
+});
+
+it("removes the selected worktree with the Delete key only while the tree has focus", async () => {
+  const { useKeymap } = await import("@/platform/keymap");
+  const { usePlatform } = await import("@/platform/platformInfo");
+  const keymap = useKeymap.getState();
+  const platform = usePlatform.getState();
+  usePlatform.setState({ os: "windows" });
+  useKeymap.setState({ preset: "intellij-windows", overrides: {} });
+  try {
+    useProject.setState({ project: { root: "/work/app" } as never });
+    useVcs.setState({ root: "/work/app", roots: ["/work/app"] });
+    remove.mockResolvedValue(ok(null));
+    render(<WorktreesPanel />);
+    fireEvent.mouseDown(await screen.findByText("feature"));
+    fireEvent.keyDown(screen.getByRole("button", { name: "Remove Worktree" }), { key: "Delete", code: "Delete" });
+    const tree = screen.getByRole("tree", { name: "Worktrees" });
+    fireEvent.keyDown(tree, { key: "Backspace", code: "Backspace" });
+    expect(confirm).not.toHaveBeenCalled();
+    await act(async () => fireEvent.keyDown(tree, { key: "Delete", code: "Delete" }));
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ title: "Remove Worktree" }));
+    expect(remove).toHaveBeenCalledExactlyOnceWith("/work/app", "/work/app-feature", false);
+  } finally {
+    useKeymap.setState(keymap, true);
+    usePlatform.setState(platform, true);
+  }
+});
+
+it("keeps the Delete key from removing the main worktree", async () => {
+  useProject.setState({ project: { root: "/work" } as never });
+  render(<WorktreesPanel />);
+  fireEvent.mouseDown(await screen.findByText("main"));
+  fireEvent.keyDown(screen.getByRole("tree", { name: "Worktrees" }), { key: "Delete", code: "Delete" });
+  expect(confirm).not.toHaveBeenCalled();
 });

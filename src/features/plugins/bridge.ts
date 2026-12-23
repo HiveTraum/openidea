@@ -10,7 +10,8 @@ import type { PluginEvent, PluginUpdate } from "@/bindings";
 import { useEditorRegistry } from "@/editor/api";
 import { refreshLanguageInfos } from "@/editor/core/cm/languages";
 import { clearBackoffs } from "@/editor/lsp/availability";
-import { endpointsChanged, notifications } from "@/workbench/contributions";
+import { endpointsChanged, notifications, runConfigurationsChanged } from "@/workbench/contributions";
+import { projectViewPaneId, refreshProjectView, selectInProjectView } from "@/workbench/projectViewPanes";
 import { languageListChanged } from "@/platform/languageList";
 import { executeAction } from "@/platform/actions";
 import { useProject } from "@/platform/project";
@@ -19,10 +20,12 @@ import { trackIconTheme } from "./iconThemes";
 import { defineBuiltinUiPoints } from "./points";
 import { handleRuntimeEvent, refreshEventKinds, startRuntimeUi } from "./runtimeUi";
 import {
+  compareVersions,
   grantPlugin,
-  runPluginCommand,
+  isLive,
   refreshPlugins,
   setActivePluginTheme,
+  syncPluginsAcrossWindows,
   updateAllPlugins,
   usePlugins,
 } from "./store";
@@ -60,9 +63,15 @@ function trackActiveFile(): () => void {
 
 // --- events -----------------------------------------------------------------
 
+const UPDATES_NOTICE = "plugins.updates";
+/** The updates the last notice offered, until they are installed (here or in another window). */
+let offered: readonly PluginUpdate[] = [];
+
 function announceUpdates(updates: readonly PluginUpdate[]) {
+  offered = updates;
   const names = updates.map((u) => `${u.name} ${u.version}`).join(", ");
   notifications().notify({
+    key: UPDATES_NOTICE,
     group: "plugins",
     level: "info",
     title: updates.length === 1 ? "Plugin update available" : `${updates.length} plugin updates available`,
@@ -74,7 +83,34 @@ function announceUpdates(updates: readonly PluginUpdate[]) {
   });
 }
 
+/** Hides the update notice once every update it offered is installed. */
+export function expireInstalledUpdates(): () => void {
+  return usePlugins.subscribe((s, prev) => {
+    if (s.plugins === prev.plugins || !offered.length) return;
+    const installed = (u: PluginUpdate) => {
+      const plugin = s.plugins.find((p) => p.id === u.id);
+      return !!plugin && compareVersions(plugin.version, u.version) >= 0;
+    };
+    if (!offered.every(installed)) return;
+    offered = [];
+    notifications().expire?.(UPDATES_NOTICE);
+  });
+}
+
+function isPluginDisabledInWindow(pluginId: string): boolean {
+  const plugin = usePlugins.getState().plugins.find((p) => p.id === pluginId);
+  return !!plugin && !isLive(plugin.status);
+}
+
 export function handlePluginEvent(e: PluginEvent) {
+  if (
+    "pluginId" in e &&
+    typeof e.pluginId === "string" &&
+    e.type !== "consentRequested" &&
+    isPluginDisabledInWindow(e.pluginId)
+  ) {
+    return;
+  }
   switch (e.type) {
     case "commandsChanged":
       scheduleRefresh();
@@ -82,24 +118,22 @@ export function handlePluginEvent(e: PluginEvent) {
     case "endpointsChanged":
       if (e.root === useProject.getState().project?.root) endpointsChanged();
       break;
+    case "runConfigurationsChanged":
+      if (e.root === useProject.getState().project?.root) runConfigurationsChanged();
+      break;
+    case "projectViewRefresh":
+      refreshProjectView(projectViewPaneId(e.pluginId, e.viewId), e.directory);
+      break;
+    case "projectViewSelect":
+      selectInProjectView(
+        e.viewId === "project" ? "project" : projectViewPaneId(e.pluginId, e.viewId),
+        e.path,
+        e.focus,
+      );
+      break;
     case "updatesAvailable":
       announceUpdates(e.updates);
       break;
-    case "notification": {
-      const name = usePlugins.getState().plugins.find((p) => p.id === e.pluginId)?.name ?? e.pluginId;
-      notifications().notify({
-        group: "plugins",
-        level: e.level,
-        title: e.title || name,
-        body: e.body || undefined,
-        verbatim: true,
-        actions: e.actions.map((a) => ({
-          label: a.label,
-          run: () => void runPluginCommand(e.pluginId, a.command, a.argument),
-        })),
-      });
-      break;
-    }
     case "themeChanged":
       setActivePluginTheme(e.theme);
       break;
@@ -167,6 +201,8 @@ export function startPluginBridge(): () => void {
     trackActiveFile(),
     trackActivationEvents(),
     startRuntimeUi(),
+    expireInstalledUpdates(),
+    syncPluginsAcrossWindows(),
   ];
   return () => {
     if (refreshTimer) clearTimeout(refreshTimer);

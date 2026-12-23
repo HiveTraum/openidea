@@ -4,6 +4,7 @@
  * execution point + inline values, Evaluate / View Breakpoints dialogs.
  */
 import { lazyComponent, lazyWhen } from "@/ui";
+import { onFilesMoved } from "@/platform/fileOps";
 import { onIdeEvent } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
 import { selectionValueTooltip, valueTooltip } from "./editor/valueTooltip";
@@ -20,20 +21,20 @@ import {
 import { registerDebugActions } from "./actions";
 import { registerDevToolsWindows } from "./flutter/devTools";
 import { registerDebugTabActions } from "./tabActions";
-import { loadBreakpoints } from "./breakpoints/store";
+import { loadBreakpoints, moveBreakpoints } from "./breakpoints/store";
 import { loadExceptionBreakpoints } from "./breakpoints/exceptions";
 import { loadExceptionClasses } from "./breakpoints/exceptionClasses";
 import { loadJsBreakpoints, watchPageSessions } from "./js/eventBreakpoints";
 import { watchNetworkSessions } from "./js/networkSessions";
 import { loadResponseOverrides, watchOverrideSessions } from "./js/responseOverrides";
 import { watchProfiledSessions } from "./js/profile";
-import { loadSpecialBreakpoints } from "./breakpoints/special";
+import { loadSpecialBreakpoints, moveSpecial } from "./breakpoints/special";
 import { breakpointGutter } from "./editor/breakpointGutter";
 import { executionPoint } from "./editor/execution";
 import { runToCursorInlay } from "./editor/runToCursor";
 import { installSmartStepPicking, smartStepTargets } from "./editor/smartStep";
 import { exceptionBreakpointIntention } from "./editor/exceptionBreakpointIntention";
-import { hotSwapMenuItems, installBuildHotSwap, onHotCodeReplace } from "./hotswap";
+import { hotSwapMenuItems, installAnalyzerSaveHotSwap, installBuildHotSwap, onHotCodeReplace } from "./hotswap";
 import { installFlutterHotReloadOnSave } from "./flutterReload";
 import {
   activeSession,
@@ -46,7 +47,7 @@ import {
   stopSession,
   useDebug,
 } from "./state";
-import { useOverlays } from "./ui/popoverStore";
+import { moveBreakpointPopover, useOverlays } from "./ui/popoverStore";
 import { REMOTE_TYPES } from "./remote";
 import { jsBrowserType } from "./browser";
 import { forgetInstances } from "./memory/instancesState";
@@ -72,7 +73,8 @@ const useAnyOverlay = () =>
         s.smartStep ||
         s.streamChooser ||
         s.streamAbort != null ||
-        s.tableView
+        s.tableView ||
+        s.markObject
       ),
   );
 
@@ -163,10 +165,17 @@ export function activate(): () => void {
       ],
       // Notebook code cells: breakpoints and the execution line (Debug Cell).
       cellExtensions: (ctx) => [breakpointGutter(ctx), executionPoint(ctx)],
+      findPreviewExtensions: breakpointGutter,
     }),
     installSmartStepPicking(),
     installFlutterHotReloadOnSave(),
     installBuildHotSwap(),
+    installAnalyzerSaveHotSwap(),
+    onFilesMoved((moves) => {
+      moveBreakpoints(moves);
+      moveSpecial(moves);
+      moveBreakpointPopover(moves);
+    }),
     onIdeEvent("debug", (e) => {
       if (e.event.kind === "hotCodeReplace") onHotCodeReplace(e.session, e.event);
       else handleDebugEvent(e.session, e.event);
@@ -187,7 +196,7 @@ export function activate(): () => void {
     useProject.subscribe((s, prev) => {
       const root = s.project?.root ?? null;
       if (root !== (prev.project?.root ?? null) || s.project?.trusted !== prev.project?.trusted) {
-        useOverlays.setState({ attach: null });
+        useOverlays.setState({ attach: null, markObject: null });
         resetSessions();
         loadWatches(root);
         loadBreakpoints(root);

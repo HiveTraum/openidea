@@ -61,6 +61,13 @@ export function isDiscoveredSource(source: AgentSkillSource): boolean {
   return source !== "workspace" && source !== "user" && source !== "plugin";
 }
 
+/** Path to `SKILL.md` inside the slash-separated skill directory returned by the host. */
+export function skillMarkdownPath(skillDir: string): string {
+  if (!skillDir.trim()) return "";
+  const separator = skillDir.endsWith("/") ? "" : "/";
+  return `${skillDir}${separator}SKILL.md`;
+}
+
 export interface SessionSkillItem {
   name: string;
   state: AgentSkillState;
@@ -166,6 +173,11 @@ export function useSkillsCatalogSync(eager: boolean, backend: SkillsBackend = de
       listenerAttached = true;
       onIdeEvent("settingsChanged", (e) => {
         if (!e.key || e.key.startsWith("agents.skills")) {
+          void refreshSkillsCatalog(backend);
+        }
+      });
+      onIdeEvent("indexState", (e) => {
+        if (!e.indexing) {
           void refreshSkillsCatalog(backend);
         }
       });

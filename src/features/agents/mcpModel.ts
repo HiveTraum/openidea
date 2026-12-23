@@ -23,8 +23,7 @@ import { call, commands, isTauri, nextRequestId, onIdeEvent } from "@/platform/i
 import { useProject } from "@/platform/project";
 
 export const BUILTIN_MCP_NAME = "openidea";
-export const BUILTIN_MCP_ID = "builtin::openidea";
-export const IDE_MCP_SETTINGS_PAGE = "agents.mcpServer";
+export const IDE_MCP_SETTINGS_PAGE = "agents.mcp.server";
 
 export const MCP_REGISTRY_PRESETS = [
   { id: "github", label: "GitHub MCP Registry", url: "https://api.mcp.github.com" },
@@ -323,15 +322,17 @@ export function resolveSessionMcp(
   ideMcpEnabled: boolean,
   provider: string,
   overrides: Readonly<Record<string, boolean>> = {},
+  swarm = false,
 ): ResolvedSessionMcp {
   const ideOverride = overrides[BUILTIN_MCP_NAME];
-  const ideEffective = ideMcpEnabled ? (ideOverride ?? true) : false;
+  const ideDefault = ideMcpEnabled && !swarm;
+  const ideEffective = ideMcpEnabled && (ideOverride ?? ideDefault);
   const ide: SessionMcpItem = {
     name: BUILTIN_MCP_NAME,
     level: "ide",
-    defaultEnabled: ideMcpEnabled,
+    defaultEnabled: ideDefault,
     enabled: ideEffective,
-    overridden: ideMcpEnabled && ideOverride !== undefined && ideOverride !== ideMcpEnabled,
+    overridden: ideMcpEnabled && ideOverride !== undefined && ideOverride !== ideDefault,
     shadowsGlobal: false,
     lockedReason: ideMcpEnabled ? null : "ideDisabled",
   };

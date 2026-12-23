@@ -1,20 +1,23 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { SshConfigValid } from "@/platform/remoteSettings";
+import { sshItems } from "./TerminalView";
 import { FIT_SETTLE_MS, PROCESS_RESIZE_DELAY_MS, fitScheduler, settledResize } from "./fit";
-import { isAllowedIdeShortcut, terminalKeyAction } from "./keys";
+import { isAllowedIdeAction, isAllowedIdeShortcut, terminalKeyAction } from "./keys";
 import { matchCounter } from "./FindBar";
 import { buildSearchDecorations } from "./theme";
 import { findTerminalLinks, resolvePath, trimUrl } from "./links";
 import {
   layoutGroups,
+  localizeTabName,
   nextTabName,
   removeFromLayout,
   reorderTabs,
   splitLayout,
   tabFullTitle,
   tabTitle,
-  trimMiddle,
   type TerminalTab,
 } from "./store";
+import { trimMiddle } from "./cli";
 import type { SessionSnapshot } from "./session";
 import { usePlatform } from "@/platform/platformInfo";
 import { useProject } from "@/platform/project";
@@ -97,6 +100,26 @@ describe("terminal links", () => {
     expect(loc("D:/p/a/b.ts:4")).toEqual([["D:/p/a/b.ts:4", "D:/p/a/b.ts", 4, undefined]]);
   });
 
+  it("keeps non-ASCII folder and file names in file locations", () => {
+    const loc = (text: string) =>
+      findTerminalLinks(text).map((l) => (l.kind === "file" ? [l.text, l.path, l.line, l.col] : l.text));
+    expect(loc("error at src/组件/App.tsx:12:5")).toEqual([["src/组件/App.tsx:12:5", "src/组件/App.tsx", 12, 5]]);
+    expect(loc("/home/me/проект/main.go:3")).toEqual([
+      ["/home/me/проект/main.go:3", "/home/me/проект/main.go", 3, undefined],
+    ]);
+    expect(loc("C:\\Users\\José\\app\\index.js:7:1")).toEqual([
+      ["C:\\Users\\José\\app\\index.js:7:1", "C:\\Users\\José\\app\\index.js", 7, 1],
+    ]);
+    expect(loc("~/项目/a.py:3")).toEqual([["~/项目/a.py:3", "~/项目/a.py", 3, undefined]]);
+    expect(loc("「docs/说明.md:8」")).toEqual([["docs/说明.md:8", "docs/说明.md", 8, undefined]]);
+    // The first name stays ASCII: CJK text runs into a path without a space.
+    expect(loc("在src/a.ts:3行")).toEqual([["src/a.ts:3", "src/a.ts", 3, undefined]]);
+    expect(loc("ファイルsrc/main.ts:10でエラー")).toEqual([["src/main.ts:10", "src/main.ts", 10, undefined]]);
+    expect(loc("见main.go:12")).toEqual([["main.go:12", "main.go", 12, undefined]]);
+    expect(loc("①src/a.ts:1")).toEqual([["src/a.ts:1", "src/a.ts", 1, undefined]]);
+    expect(loc("错误：src/a.ts:3，请检查")).toEqual([["src/a.ts:3", "src/a.ts", 3, undefined]]);
+  });
+
   it("ignores plain numbers and URL ports", () => {
     expect(findTerminalLinks("12:30 http://localhost:3000").map((l) => l.kind)).toEqual(["url"]);
   });
@@ -114,10 +137,30 @@ describe("terminal links", () => {
     ]);
   });
 
+  it("ends a URL at CJK punctuation, which text puts after it without a space", () => {
+    const texts = (line: string) => findTerminalLinks(line).map((l) => l.text);
+    expect(texts("本地地址：http://localhost:5173/，按 Ctrl+C 退出")).toEqual(["http://localhost:5173/"]);
+    expect(texts("请访问（https://a.dev/x?y=1）。")).toEqual(["https://a.dev/x?y=1"]);
+    expect(texts("「https://a.dev/x」を開く、https://b.dev。")).toEqual(["https://a.dev/x", "https://b.dev"]);
+    // Letters stay part of the path, and a file name may hold any punctuation.
+    expect(texts("http://localhost:8080/文档/a.html")).toEqual(["http://localhost:8080/文档/a.html"]);
+    expect(texts("file:///p/说明（新）.md:3")).toEqual(["file:///p/说明（新）.md:3"]);
+  });
+
   it("trims trailing punctuation from URLs", () => {
     expect(trimUrl("https://a.dev/x.")).toBe("https://a.dev/x");
     expect(trimUrl("https://a.dev/(x)")).toBe("https://a.dev/(x)");
     expect(trimUrl("https://a.dev/x)")).toBe("https://a.dev/x");
+  });
+
+  it("finds a file location after a long build token without stalling", () => {
+    const prefix = "a".repeat(14_000) + " ";
+    findTerminalLinks("src/main.rs:10:5"); // Warm up the matcher.
+    const t0 = performance.now();
+    const links = findTerminalLinks(prefix + "src/main.rs:10:5");
+    // Scanning the entire line took over 300 ms; skipping the first token takes under 1 ms.
+    expect(performance.now() - t0).toBeLessThan(50);
+    expect(links).toMatchObject([{ kind: "file", start: prefix.length, path: "src/main.rs", line: 10, col: 5 }]);
   });
 
   it("resolves paths against the cwd", () => {
@@ -156,6 +199,12 @@ describe("terminal keys", () => {
     expect(terminalKeyAction(key({ key: "C", code: "KeyC", ctrlKey: true, shiftKey: true }), true)).toEqual({
       kind: "copy",
     });
+    // Without a selection it reaches the shell as nothing, but a program tracking the mouse
+    // (Claude Code) keeps its own selection and copies it on ^C.
+    const ctrlShiftC = key({ key: "C", code: "KeyC", ctrlKey: true, shiftKey: true });
+    expect(terminalKeyAction(ctrlShiftC, false)).toEqual({ kind: "pass" });
+    expect(terminalKeyAction(ctrlShiftC, false, true)).toEqual({ kind: "send", data: "\x03" });
+    expect(terminalKeyAction(ctrlShiftC, true, true)).toEqual({ kind: "copy" });
     expect(terminalKeyAction(key({ key: "V", code: "KeyV", ctrlKey: true, shiftKey: true }), false)).toEqual({
       kind: "paste",
     });
@@ -285,6 +334,24 @@ describe("terminal keys", () => {
     expect(isAllowedIdeShortcut("Ctrl+E", bindings)).toBe(false);
     expect(isAllowedIdeShortcut("Ctrl+K", bindings)).toBe(false);
     expect(isAllowedIdeShortcut("Ctrl+R", bindings)).toBe(false);
+    // The key reaches only the allowed action, not another one bound to it (#7889).
+    expect(isAllowedIdeAction("terminal.new", "Ctrl+Shift+T")).toBe(true);
+    expect(isAllowedIdeAction("editor.reopenClosedTab", "Ctrl+Shift+T")).toBe(false);
+  });
+
+  it("lets Next / Previous Tab switch terminal tabs, except on the shell's Alt+Left / Alt+Right", () => {
+    const bindings: Array<[string, string]> = [
+      ["Ctrl+Right", "editor.nextTab"],
+      ["Meta+Shift+]", "editor.nextTab"],
+      ["Ctrl+Left", "editor.prevTab"],
+      ["Alt+Right", "editor.nextTab"],
+      ["Alt+Left", "editor.prevTab"],
+    ];
+    expect(isAllowedIdeShortcut("Ctrl+Right", bindings)).toBe(true);
+    expect(isAllowedIdeShortcut("Meta+Shift+]", bindings)).toBe(true);
+    expect(isAllowedIdeShortcut("Ctrl+Left", bindings)).toBe(true);
+    expect(isAllowedIdeShortcut("Alt+Right", bindings)).toBe(false);
+    expect(isAllowedIdeShortcut("Alt+Left", bindings)).toBe(false);
   });
 });
 
@@ -294,6 +361,15 @@ describe("tab names", () => {
     expect(nextTabName(["Local"])).toBe("Local (2)");
     expect(nextTabName(["Local", "Local (2)"])).toBe("Local (3)");
     expect(nextTabName(["Local"], "api")).toBe("api");
+  });
+
+  it("localizes a default name but not its duplicate counter", () => {
+    const zh = (text: string) => (text === "Local" ? "本地" : text);
+    expect(localizeTabName("Local", zh)).toBe("本地");
+    expect(localizeTabName("Local (2)", zh)).toBe("本地 (2)");
+    expect(localizeTabName("Local (12)", zh)).toBe("本地 (12)");
+    expect(localizeTabName("app (2)", zh)).toBe("app (2)");
+    expect(localizeTabName("My Tab (2) Name", zh)).toBe("My Tab (2) Name");
   });
 });
 
@@ -488,8 +564,29 @@ describe("terminalFont", () => {
   });
 });
 
+describe("new session menu", () => {
+  it("lists each saved SSH connection that has a host, by name or user@host", () => {
+    const config = (id: string, name: string, host: string) =>
+      ({ id, name, host, user: "deploy", port: null }) as unknown as SshConfigValid;
+    const items = sshItems([config("a", "Build box", "b1"), config("b", "", "b2"), config("c", "Draft", "")]);
+    expect(items).toMatchObject([
+      { action: "ssh.startSession", arg: "a", label: "Build box" },
+      { action: "ssh.startSession", arg: "b", label: "deploy@b2" },
+    ]);
+    expect(items).toHaveLength(2);
+  });
+});
+
 describe("terminal tab titles", () => {
-  const tab: TerminalTab = { id: "t1", name: "Local", customName: null, shell: null, session: "s1", group: "g1" };
+  const tab: TerminalTab = {
+    id: "t1",
+    name: "Local",
+    generatedName: true,
+    customName: null,
+    shell: null,
+    session: "s1",
+    group: "g1",
+  };
   const snap = (appTitle: string | null, commandRunning = true): Record<string, SessionSnapshot> => ({
     s1: {
       status: "running",
@@ -511,11 +608,28 @@ describe("terminal tab titles", () => {
 
   it("follows the title the running program sets, else the default name", () => {
     expect(tabTitle(tab, snap(null))).toBe("Local");
+    expect(tabTitle(tab, snap("Local"), () => "本地")).toBe("Local");
     expect(tabTitle(tab, snap("vim notes.md"))).toBe("vim notes.md");
     const long = "ssh deploy@build-server-01.internal.example.com";
     expect(tabTitle(tab, snap(long))).toHaveLength(30);
     expect(tabTitle(tab, snap(long))).toBe(trimMiddle(long, 30));
     expect(tabFullTitle(tab, snap(long))).toBe(long);
+  });
+
+  it("can keep an SSH connection's name over the remote host's title", () => {
+    const ssh = snap("deploy@build-01: ~");
+    ssh.s1!.ssh = true;
+    expect(tabTitle(tab, ssh)).toBe("deploy@build-01: ~");
+    useProject.setState({
+      settings: { terminal: { keepSshTabName: true, appTitleAsTabName: "always" } } as unknown as Settings,
+    });
+    try {
+      expect(tabTitle(tab, ssh)).toBe("Local");
+      expect(tabFullTitle(tab, ssh)).toBe("Local");
+      expect(tabTitle(tab, snap("vim notes.md"))).toBe("vim notes.md");
+    } finally {
+      useProject.setState({ settings: null });
+    }
   });
 
   it("uses the program's title always or never, per Settings › Terminal", () => {

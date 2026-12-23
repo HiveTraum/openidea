@@ -1,11 +1,95 @@
 import { Direction, repositionTooltips, type EditorView, type Rect, type TooltipView } from "@codemirror/view";
+import type { CardAction } from "@/bindings";
 import { hoverCard } from "@/editor/lsp/hover";
 import { tx } from "@/platform/i18n";
+import { gutterIconMarkup, isIconName } from "@/ui/icons";
 import { lockDragCursor } from "@/ui/dragCursor";
+import { showContextMenu } from "@/ui/Menu";
+import { markerIcon } from "./lineMarkerGutter";
+import { resolveMarkerIcon } from "./markerIcons";
 import styles from "./decorationHover.module.css";
 
 type Edge = "n" | "e" | "s" | "w" | "se";
 type Bounds = Pick<DOMRect, "left" | "top" | "width" | "height">;
+
+/** Buttons a card shows; with more actions (API 1.26), one fewer and a More Actions menu. */
+const CARD_BUTTONS = 4;
+
+/**
+ * The item's hover-card actions (API 1.21): a right-aligned row of real buttons above the
+ * Markdown. `run` dispatches the plugin's declared command (the Find Action path) and closes
+ * the card; a stale action is refused there, not here.
+ */
+export function cardActionRow(
+  plugin: string,
+  actions: CardAction[],
+  run: (action: CardAction) => void,
+): HTMLElement | null {
+  if (!actions.length) return null;
+  const row = document.createElement("div");
+  row.className = styles.actionRow!;
+  const shown = actions.length > CARD_BUTTONS ? actions.slice(0, CARD_BUTTONS - 1) : actions;
+  for (const action of shown) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = `${styles.action} cm-plugin-card-action`;
+    button.title = action.tooltip ?? action.label;
+    button.setAttribute("aria-label", action.label || action.tooltip || tx("Card action"));
+    const icon = action.icon ? gutterIconMarkup(markerIcon(action.icon)) : null;
+    if (icon) button.innerHTML = icon;
+    else {
+      const label = document.createElement("span");
+      label.className = styles.actionLabel ?? "";
+      label.textContent = action.label;
+      button.appendChild(label);
+    }
+    // A declared manifest SVG path resolves through the plugin icon registry (languageVisuals).
+    if (action.icon && !isIconName(action.icon)) {
+      void resolveMarkerIcon(plugin, action.icon).then((resolved) => {
+        const markup = resolved && isIconName(resolved) ? gutterIconMarkup(resolved) : null;
+        if (markup && button.isConnected) button.innerHTML = markup;
+      });
+    }
+    button.addEventListener("mousedown", (event) => event.preventDefault());
+    button.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      run(action);
+    });
+    row.appendChild(button);
+  }
+  const rest = actions.slice(shown.length);
+  if (rest.length) row.appendChild(moreActionsButton(rest, run));
+  return row;
+}
+
+function moreActionsButton(actions: CardAction[], run: (action: CardAction) => void): HTMLButtonElement {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = `${styles.action} cm-plugin-card-more`;
+  button.title = tx("More Actions");
+  button.setAttribute("aria-label", tx("More Actions"));
+  button.setAttribute("aria-haspopup", "menu");
+  button.innerHTML = gutterIconMarkup("more-horizontal") ?? "";
+  button.addEventListener("mousedown", (event) => event.preventDefault());
+  button.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const rect = button.getBoundingClientRect();
+    showContextMenu(
+      { x: rect.left, y: rect.bottom },
+      actions.map((action) => ({
+        label: action.label,
+        verbatim: true,
+        // A registered icon name; other icons (declared SVG paths) leave the row with its label.
+        ...(action.icon && isIconName(action.icon) ? { icon: action.icon } : {}),
+        run: () => run(action),
+      })),
+      { owner: button },
+    );
+  });
+  return button;
+}
 
 /** Keep sizing local to plugin cards; CodeMirror still owns placement and dismissal. */
 export function resizableDecorationHover(
@@ -16,6 +100,8 @@ export function resizableDecorationHover(
     position: number;
     close: () => void;
     containsSource: (event: MouseEvent) => boolean;
+    /** The item's action row (cardActionRow), drawn above the Markdown. */
+    actions?: HTMLElement;
   },
 ): TooltipView & { content: HTMLElement } {
   const content = document.createElement("div");
@@ -23,6 +109,7 @@ export function resizableDecorationHover(
   content.tabIndex = 0;
   content.setAttribute("role", "region");
   content.setAttribute("aria-label", tx("Hover card"));
+  if (options.actions) content.append(options.actions);
   content.append(markdown);
   const dom = hoverCard([content]);
   dom.classList.add(styles.card!);
@@ -166,8 +253,10 @@ export function resizableDecorationHover(
     return x >= a.left + (b.left - a.left) * fraction - 4 && x <= a.right + (b.right - a.right) * fraction + 4;
   };
   const transpose = (rect: Rect): Rect => ({ left: rect.top, right: rect.bottom, top: rect.left, bottom: rect.right });
+  // An action row's More Actions menu (API 1.26) is drawn outside the card.
+  const menuOpen = () => !!dom.querySelector("[data-context-menu-open]");
   const keepOpen = (event: MouseEvent) => {
-    if (stopDrag || options.containsSource(event)) return true;
+    if (stopDrag || menuOpen() || options.containsSource(event)) return true;
     const target = event.type === "mouseleave" ? event.relatedTarget : event.target;
     if (target instanceof Node && (dom.contains(target) || options.anchor?.()?.contains(target))) return true;
     const anchor = anchorRect();
@@ -188,11 +277,13 @@ export function resizableDecorationHover(
     if (!keepOpen(event)) options.close();
   };
   const clickOutside = (event: PointerEvent) => {
+    if (menuOpen() && event.target instanceof Element && event.target.closest('[role="menu"]')) return;
     if (!(event.target instanceof Node) || (!dom.contains(event.target) && !options.anchor?.()?.contains(event.target)))
       options.close();
   };
+  // Escape in the More Actions menu closes the menu only.
   const closeOnEscape = (event: KeyboardEvent) => {
-    if (event.key === "Escape") options.close();
+    if (event.key === "Escape" && !menuOpen()) options.close();
   };
   win.addEventListener("mousemove", moveOver, true);
   win.addEventListener("pointerdown", clickOutside, true);

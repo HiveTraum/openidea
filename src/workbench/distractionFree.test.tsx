@@ -186,6 +186,22 @@ describe("distraction free mode", () => {
         useProject.setState({ settings });
       }
     });
+
+    it("stays off once its notification is muted", () => {
+      const settings = useProject.getState().settings;
+      useProject.setState({
+        settings: {
+          ...settings,
+          notifications: { muted: [{ id: DISTRACTION_FREE_HINT_KEY, title: "Distraction Free Mode" }] },
+        } as never,
+      });
+      try {
+        setDistractionFree(true);
+        expect(hint()).toBeUndefined();
+      } finally {
+        useProject.setState({ settings });
+      }
+    });
   });
 
   it("clamps the text width setting", () => {
@@ -218,7 +234,7 @@ describe("distraction free shell", () => {
     expect(screen.queryByRole("button", { name: "Project" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Search Everywhere" })).toBeNull();
     const bar = document.querySelector("header[data-titlebar='compact']");
-    // macOS uses its own drag region attribute (window-drag.ts); jsdom reports the host OS.
+    // macOS and Windows use their own drag region attribute (window-drag.ts); jsdom reports the host OS.
     expect(bar?.hasAttribute("data-tauri-drag-region") || bar?.hasAttribute("data-window-drag-region")).toBe(true);
 
     act(() => setDistractionFree(false));

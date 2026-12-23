@@ -4,12 +4,15 @@
  * IDEA's Configurable `isModified` / `apply` / `reset` cycle.
  */
 import { create } from "zustand";
-import { overrideActions } from "@/platform/actions";
+import { executeAction, overrideActions } from "@/platform/actions";
 import { setContext } from "@/platform/context";
 import { call, commands, isTauri, type Settings } from "@/platform/ipc";
 import { loadSettings, useProject } from "@/platform/project";
 import { lastSettingsPage, rememberSettingsPage } from "./lastPage";
 import { deepEqual, getAt, putAt, setAt, validateSettings, type ValidSettings } from "./schema";
+import { createWebDescriptors } from "@/platform/projectFacets";
+import { validateProjectStructure } from "@/platform/languageSettings";
+import { isQuickListActionId, quickListActionId, validateQuickLists } from "../quickLists";
 
 export type Scope = "global" | "project";
 
@@ -122,10 +125,26 @@ export const useSettingsDialog = create<SettingsDialogState>(() => ({
 
 const stageKey = (scope: Scope, key: string) => `${scope}|${key}`;
 
+/** Legacy settings page ids redirected into their consolidated targets. */
+const PAGE_ALIASES: Record<string, string> = {
+  "agents.mcpServers": "agents.mcp.servers",
+  "agents.mcpServer": "agents.mcp.server",
+};
+
 /** `page#focus` → the page and what to select on it. */
 export function splitPageTarget(target: string): { pageId: string; focus: string | null } {
   const i = target.indexOf("#");
-  return i < 0 ? { pageId: target, focus: null } : { pageId: target.slice(0, i), focus: target.slice(i + 1) || null };
+  const rawId = i < 0 ? target : target.slice(0, i);
+  const rawFocus = i < 0 ? null : target.slice(i + 1) || null;
+  const alias = PAGE_ALIASES[rawId];
+  if (alias) {
+    const ai = alias.indexOf("#");
+    return {
+      pageId: ai < 0 ? alias : alias.slice(0, ai),
+      focus: rawFocus ?? (ai < 0 ? null : alias.slice(ai + 1) || null),
+    };
+  }
+  return { pageId: rawId, focus: rawFocus };
 }
 
 export function openSettings(pageId?: string, opts: { newProjects?: boolean; globalBase?: ValidSettings } = {}) {
@@ -409,6 +428,20 @@ export function stagedValue(s: Bases & Pick<SettingsDialogState, "staged">, scop
 }
 
 /**
+ * The value staged for `key` in `scope` by this dialog, when an edit actually covers it;
+ * `null` when the edit removes it, `undefined` when nothing is staged, so callers never see
+ * the effective fallback `stagedValue` would give them.
+ */
+export function stagedOnly(s: Bases & Pick<SettingsDialogState, "staged">, scope: Scope, key: string): unknown {
+  for (const c of mergedChanges(s)) {
+    if (c.scope !== scope) continue;
+    if (c.key === key) return c.value;
+    if (isInside(c.key, key)) return getAt(c.value, key.slice(c.key.length + 1)) ?? undefined;
+  }
+  return undefined;
+}
+
+/**
  * Stages `value` for `key`; `null` removes the key on Apply. An edit inside an
  * entry staged as a whole (a map entry just added) goes into that entry; a new
  * value for `key` drops the edits staged inside it.
@@ -527,18 +560,85 @@ export async function persistChanges(
 }
 
 /** Apply: writes pending changes; returns whether everything was saved. */
+/**
+ * When Quick Lists are removed on Apply, prune orphaned `quickList.<id>` entries from
+ * `keymapOverrides` and `customKeymaps` without mutating Keymap's staged page ownership
+ * during editing (so per-page Reset on Quick Lists and Keymap stay independent).
+ */
+function withPrunedQuickListBindings(changes: StagedChange[], state: SettingsDialogState): StagedChange[] {
+  const qlChange = changes.find((c) => c.scope === "global" && c.key === "quickLists");
+  if (!qlChange) return changes;
+  const kept = new Set(validateQuickLists(qlChange.value).map((l) => quickListActionId(l.id)));
+  const out = [...changes];
+  const replaceOrPush = (key: string, value: unknown) => {
+    const idx = out.findIndex((c) => c.scope === "global" && c.key === key);
+    const next: StagedChange = { scope: "global", key, value, page: "keymap" };
+    if (idx >= 0) out[idx] = next;
+    else out.push(next);
+  };
+
+  const overrides = stagedValue(state, "global", "keymapOverrides") as Record<string, string[]> | undefined;
+  if (overrides && Object.keys(overrides).some((id) => isQuickListActionId(id) && !kept.has(id))) {
+    const pruned = Object.fromEntries(
+      Object.entries(overrides).filter(([id]) => !isQuickListActionId(id) || kept.has(id)),
+    );
+    replaceOrPush("keymapOverrides", pruned);
+  }
+
+  const customs = stagedValue(state, "global", "customKeymaps") as
+    | Record<string, { name: string; parent: string; overrides: Record<string, string[]> }>
+    | undefined;
+  if (customs) {
+    let changed = false;
+    const prunedCustoms: typeof customs = {};
+    for (const [k, km] of Object.entries(customs)) {
+      if (Object.keys(km.overrides).some((id) => isQuickListActionId(id) && !kept.has(id))) {
+        changed = true;
+        prunedCustoms[k] = {
+          ...km,
+          overrides: Object.fromEntries(
+            Object.entries(km.overrides).filter(([id]) => !isQuickListActionId(id) || kept.has(id)),
+          ),
+        };
+      } else {
+        prunedCustoms[k] = km;
+      }
+    }
+    if (changed) replaceOrPush("customKeymaps", prunedCustoms);
+  }
+  return out;
+}
+
 export async function applySettings(deps: PersistDeps = defaultDeps()): Promise<boolean> {
   const initial = useSettingsDialog.getState();
   if (initial.saving) return false;
-  const changes = pendingChanges(initial);
+  const changes = withPrunedQuickListBindings(pendingChanges(initial), initial);
   const secrets = Object.entries(initial.stagedSecrets);
   const external = Object.entries(initial.stagedExternal);
   if (!changes.length && !secrets.length && !external.length) return true;
   useSettingsDialog.setState({ saving: true, error: null });
+  const root = useProject.getState().project?.root;
+  if (
+    deps.backend &&
+    root &&
+    changes.some(
+      (c) => c.scope === "project" && (c.key === "projectStructure" || c.key.startsWith("projectStructure.facets")),
+    )
+  ) {
+    try {
+      const ps = validateProjectStructure(stagedValue(initial, "project", "projectStructure"));
+      await createWebDescriptors(root, ps.facets);
+    } catch (e) {
+      useSettingsDialog.setState({ saving: false, error: e instanceof Error ? e.message : String(e) });
+      return false;
+    }
+  }
   const result = await persistChanges(changes, deps);
   const { written } = result;
   let { error } = result;
   const done = new Set(written);
+  // 切换渠道后立即按新渠道检查更新，省去手动点「立即检查」
+  if (done.has(stageKey("global", "general.updateChannel"))) void executeAction("app.checkForUpdates");
   const base = validateSettings(useProject.getState().settings);
   useSettingsDialog.setState((st) => ({
     base,

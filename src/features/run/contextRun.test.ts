@@ -3,10 +3,18 @@ import type { RunConfig } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
 import { menuGroupItems, registerMenuGroup } from "@/workbench/contributions";
 import type { MenuItem } from "@/ui";
-import { canDebugProduced, choiceItems, compiledDebugPlan, contextMenuItems, projectContext } from "./contextRun";
+import {
+  canDebugProduced,
+  choiceItems,
+  compiledDebugPlan,
+  contextMenuItems,
+  projectContext,
+  runContextAction,
+} from "./contextRun";
 import { OPTIMISTIC, produceContext, produceContextChoices, type ToolEnv } from "./producers";
 import { gutterTestState, markerIcon, targetMenuItems } from "./runGutter";
 import { useRun } from "./store";
+import * as store from "./store";
 import type { RunTarget } from "./targets";
 import { TestResults } from "./testing";
 import { clearTestStates, recordTestStates } from "./testing/states";
@@ -285,6 +293,55 @@ describe("run gutter popup", () => {
     });
   });
 
+  const detected: RunConfig = {
+    ...npmTest,
+    kind: "pytest",
+    id: "pytest",
+    name: "pytest",
+    command: "python",
+    args: ["-m", "pytest"],
+    debugAdapter: "debugpy",
+  };
+  const path = `${ROOT}/tests/test_example.py`;
+  const content = "class TestExample:\n    def test_selected(self): pass\n    def test_other(self): pass";
+  const method: RunTarget = { line: 1, kind: "test", name: "test_selected", path: ["TestExample", "test_selected"] };
+
+  it("runs a pytest method directly from the gutter and Run Context with multiple pytest configurations", async () => {
+    const saved = { ...detected, id: "suite", name: "Suite", detected: false, args: ["-m", "pytest", "tests", "-v"] };
+    const node = "tests/test_example.py::TestExample::test_selected";
+    const start = vi.spyOn(store, "startRun").mockResolvedValue(null);
+    const adopt = vi.spyOn(store, "adoptTemporary").mockImplementation((c) => c);
+    try {
+      useRun.setState({ configs: [detected, saved], selectedId: saved.id });
+      const [run, debug] = targetMenuItems(method, path, content);
+      expect(run).not.toHaveProperty("submenu");
+      expect(debug).toHaveProperty("submenu");
+      if (!run || !("run" in run) || !run.run) throw new Error("Missing Run action");
+      run.run();
+      const expected = expect.objectContaining({ args: ["-m", "pytest", "-v", node] });
+      expect(start).toHaveBeenNthCalledWith(1, expected);
+      useRun.setState({ selectedId: adopt.mock.calls[0]![0].id });
+      await runContextAction(false, { path, content, line: 1 });
+      expect(start).toHaveBeenNthCalledWith(2, expected);
+      useRun.setState({ selectedId: "unrelated" });
+      await runContextAction(false, { path, content, line: 1 });
+      expect(start).toHaveBeenNthCalledWith(3, expect.objectContaining({ args: ["-m", "pytest", node] }));
+      expect(saved.args).toEqual(["-m", "pytest", "tests", "-v"]);
+    } finally {
+      start.mockRestore();
+      adopt.mockRestore();
+      useRun.setState({ selectedId: null });
+    }
+  });
+
+  it("keeps the Run submenu for pytest and Django on the same method", () => {
+    const django = { ...detected, id: "django:test", name: "Django", kind: "django-test", args: ["manage.py", "test"] };
+    useRun.setState({ configs: [detected, django] });
+    const testCase =
+      "from django.test import TestCase\nclass TestExample(TestCase):\n    def test_selected(self): pass";
+    expect(targetMenuItems({ ...method, line: 2 }, path, testCase)[0]).toHaveProperty("submenu");
+  });
+
   it("icons follow the last test result", () => {
     const path = `${ROOT}/src/m.test.ts`;
     expect(markerIcon("test", gutterTestState(adds, path))).toBe("gutter-run");
@@ -297,6 +354,19 @@ describe("run gutter popup", () => {
     );
     // `main` targets never show results.
     expect(gutterTestState({ line: 0, kind: "main", name: "main", path: [] }, path)).toBeNull();
+  });
+
+  it("icons of Kotlin tests whose names differ in parentheses follow their own results", () => {
+    const path = `${ROOT}/src/test/kotlin/ParserTest.kt`;
+    const test = (name: string): RunTarget => ({ line: 1, kind: "test", name, path: ["ParserTest", name] });
+    const r = new TestResults();
+    r.apply([
+      { type: "result", path: ["com.acme.ParserTest", "parse (valid input)"], status: "passed" },
+      { type: "result", path: ["com.acme.ParserTest", "parse (empty input)"], status: "failed" },
+    ]);
+    recordTestStates(r);
+    expect(markerIcon("test", gutterTestState(test("parse (valid input)"), path))).toBe("gutter-run-passed");
+    expect(markerIcon("test", gutterTestState(test("parse (empty input)"), path))).toBe("gutter-run-failed");
   });
 });
 
@@ -317,6 +387,10 @@ describe("Debug entry", () => {
   ].join("\n");
   const zigEnv: ToolEnv = {
     tool: (n) => (n === "zig" ? { path: "/bin/zig", version: "0.17.1" } : null),
+    compileDir: "/tmp/openidea-run",
+  };
+  const cppEnv: ToolEnv = {
+    tool: (n) => (n === "g++" ? { path: "/bin/g++", version: "15.2.0" } : null),
     compileDir: "/tmp/openidea-run",
   };
 
@@ -390,6 +464,72 @@ describe("Debug entry", () => {
       /zig test src\/calc\.zig --test-filter 'adds two numbers' --test-no-exec/,
     );
     expect(plan!.debug!.config.args).toEqual([]);
+  });
+
+  it("debug of an edited cc command builds and starts what the user wrote", async () => {
+    mocks.toolEnv.value = () => cppEnv;
+    mocks.read.value = "int main() { return 0; }\n";
+    const saved = config({
+      id: "context:file:src/main.cpp",
+      kind: "cc",
+      command: "mkdir -p /tmp/build && g++ -std=c++20 -g src/main.cpp extra.cpp -o /tmp/build/run && ./run",
+      args: [],
+      cwd: null,
+      debugAdapter: "lldb-dap",
+    });
+    const plan = await compiledDebugPlan(saved);
+    expect(plan?.debug).toBeTruthy();
+    expect(plan!.debug!.build.command).toBe(
+      "mkdir -p /tmp/build && g++ -std=c++20 -g src/main.cpp extra.cpp -o /tmp/build/run",
+    );
+    expect(plan!.debug!.config).toMatchObject({ kind: "native", command: "./run", args: [] });
+  });
+
+  it("debug of an edited cc command on Windows keeps the custom build and target", async () => {
+    mocks.read.value = "int main() { return 0; }\n";
+    mocks.toolEnv.value = () => ({ ...cppEnv, windows: true });
+    const saved = config({
+      id: "context:file:main.cpp",
+      kind: "cc",
+      command: "g++ -std=c++20 -g -Wall -Wextra *.cpp -o run.exe && .\\run.exe",
+      args: [],
+      cwd: null,
+      debugAdapter: "lldb-dap",
+    });
+    const plan = await compiledDebugPlan(saved);
+    expect(plan?.debug).toBeTruthy();
+    expect(plan!.debug!.build.command).toBe("g++ -std=c++20 -g -Wall -Wextra *.cpp -o run.exe");
+    expect(plan!.debug!.config).toMatchObject({ kind: "native", command: ".\\run.exe", args: [] });
+  });
+
+  it("passes the edited run step's arguments to the debugged binary", async () => {
+    mocks.toolEnv.value = () => cppEnv;
+    mocks.read.value = "int main() { return 0; }\n";
+    const command = "g++ -g src/main.cpp -o 'my app' && './my app' --in 'a b.txt' 3";
+    const plan = await compiledDebugPlan(config({ id: "context:file:src/main.cpp", kind: "cc", command, args: [] }));
+    expect(plan!.debug!.config).toMatchObject({ command: "./my app", args: ["--in", "a b.txt", "3"] });
+  });
+
+  it.each(["run.exe", "run", ".\\run"])("starts the built binary cmd finds as %s", async (step) => {
+    mocks.toolEnv.value = () => ({ ...cppEnv, windows: true });
+    mocks.read.value = "int main() { return 0; }\n";
+    const command = `g++ -g *.cpp -o run.exe && ${step}`;
+    const plan = await compiledDebugPlan(config({ id: "context:file:main.cpp", kind: "cc", command, args: [] }));
+    expect(plan!.debug!.config.command).toBe(".\\run.exe");
+  });
+
+  it.each([
+    "g++ -g src/main.cpp -o app && ./app | tee log",
+    "g++ -g src/main.cpp -o app && ./app; echo done",
+    "g++ -g src/main.cpp -o app && DEBUG=1 ./app",
+    "g++ -g src/main.cpp -o app && ./app $HOME",
+    "g++ -g src/main.cpp -o app && echo built",
+    "cd src && g++ -g main.cpp -o app && ./app",
+  ])("an edited command that does more than start the binary keeps the generated plan: %s", async (command) => {
+    mocks.toolEnv.value = () => cppEnv;
+    mocks.read.value = "int main() { return 0; }\n";
+    const plan = await compiledDebugPlan(config({ id: "context:file:src/main.cpp", kind: "cc", command, args: [] }));
+    expect(plan!.debug!.build.command).toMatch(/^mkdir -p \/tmp\/openidea-run && \/bin\/g\+\+ -g -std=c\+\+17/);
   });
 
   it("leaves other configurations alone", async () => {

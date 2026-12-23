@@ -23,10 +23,9 @@ import { workflowSettings } from "@/platform/workflowSettings";
 import { OutputGate } from "./outputGate";
 import { fitScheduler, settledResize } from "./fit";
 import { watchWindowsPty, windowsPtyOptions } from "./windowsPty";
-import { findTerminalLinks } from "./links";
-import { LINK_HANDLER, fontFor, openExternal, openFileLink } from "./session";
+import { LINK_HANDLER, createLinkHandler, fontFor, openExternal, openFileLink } from "./session";
 import { MIN_CONTRAST_RATIO, readLinkColor, readTerminalTheme, remeasureWhenFontsLoad } from "./theme";
-import { installLinkHighlights, xtermLink, type LinkHighlightController } from "./linkHighlights";
+import { installLinkHighlights, xtermLinksAt, type LinkHighlightController } from "./linkHighlights";
 import { installModifierPathLinks, type ModifierPathLinksController } from "./pathLinks";
 import { createXterm } from "./xterm";
 
@@ -47,7 +46,7 @@ export function createEmbeddedTerminal(host: HTMLElement, opts: EmbeddedTerminal
   const font = fontFor(settings);
   const term = createXterm({
     ...windowsPtyOptions(),
-    linkHandler: LINK_HANDLER,
+    linkHandler: opts.allowUrlHandlers ? createLinkHandler(true) : LINK_HANDLER,
     fontFamily: font.family,
     fontSize: font.size,
     lineHeight: font.lineHeight,
@@ -63,6 +62,8 @@ export function createEmbeddedTerminal(host: HTMLElement, opts: EmbeddedTerminal
     drawBoldTextInBrightColors: false,
     minimumContrastRatio: MIN_CONTRAST_RATIO,
     smoothScrollDuration: 0,
+    // Same width as the IDE's scrollbars (global.css); the slider is styled to match in xtermInput.css.
+    scrollbar: { width: 10 },
     convertEol: false,
     theme: readTerminalTheme(),
   });
@@ -106,17 +107,12 @@ export function createEmbeddedTerminal(host: HTMLElement, opts: EmbeddedTerminal
     term.onBinary((d) => opts.onData(d)),
     term.registerLinkProvider({
       provideLinks(y, callback) {
-        const line = term.buffer.active.getLine(y - 1);
-        const found = line ? findTerminalLinks(line.translateToString(true)) : [];
-        if (!line || !found.length) return callback(undefined);
         callback(
-          found.map((l) =>
-            xtermLink(term, line, y, l, (event) => {
-              event.preventDefault();
-              if (l.kind === "url") void openExternal(l.url);
-              else void openFileLink(l, opts.cwd ?? useProject.getState().project?.root ?? "");
-            }),
-          ),
+          xtermLinksAt(term, y, (l, event) => {
+            event.preventDefault();
+            if (l.kind === "url") void openExternal(l.url, opts.allowUrlHandlers);
+            else void openFileLink(l, opts.cwd ?? useProject.getState().project?.root ?? "");
+          }),
         );
       },
     }),

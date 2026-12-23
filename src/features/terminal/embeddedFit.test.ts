@@ -40,7 +40,13 @@ vi.mock("@xterm/addon-fit", () => ({
     }
   },
 }));
-vi.mock("./session", () => ({ fontFor: () => ({}), LINK_HANDLER: {}, openExternal: vi.fn(), openFileLink: vi.fn() }));
+vi.mock("./session", () => ({
+  fontFor: () => ({}),
+  LINK_HANDLER: {},
+  createLinkHandler: vi.fn(() => ({})),
+  openExternal: vi.fn(),
+  openFileLink: vi.fn(),
+}));
 vi.mock("./theme", () => ({
   readTerminalTheme: () => ({}),
   readLinkColor: () => "#000000",
@@ -49,7 +55,7 @@ vi.mock("./theme", () => ({
 }));
 vi.mock("./linkHighlights", () => ({
   installLinkHighlights: () => ({ refresh() {}, update() {}, dispose() {} }),
-  xtermLink: vi.fn(),
+  xtermLinksAt: vi.fn(),
 }));
 
 beforeEach(() => {

@@ -1,6 +1,14 @@
 /** Open/close state of the debugger's overlays (rendered by `Overlays.tsx`). */
 import { create } from "zustand";
-import type { AttachableProcess, DebugSessionId, RunConfig, StepInTarget, StreamChainInfo } from "@/platform/ipc";
+import { movedPath } from "@/platform/fileOps";
+import type {
+  AttachableProcess,
+  DebugSessionId,
+  FileMove,
+  RunConfig,
+  StepInTarget,
+  StreamChainInfo,
+} from "@/platform/ipc";
 
 /** A Smart Step Into target placed on the paused line (UTF-16 offsets within the line). */
 export interface InlineStepTarget {
@@ -42,6 +50,8 @@ interface OverlayState {
   streamAbort: DebugSessionId | null;
   /** View as Table; it stays open across steps, so it lives here rather than in the Variables view. */
   tableView: { expression: string; session: DebugSessionId } | null;
+  /** Mark Object dialog: assigns a session-scoped label to a JVM object instance. */
+  markObject: { session: DebugSessionId; objectId: string; display: string } | null;
 }
 
 export const useOverlays = create<OverlayState>(() => ({
@@ -54,6 +64,7 @@ export const useOverlays = create<OverlayState>(() => ({
   streamChooser: null,
   streamAbort: null,
   tableView: null,
+  markObject: null,
 }));
 
 export function openBreakpointPopover(path: string, id: string, at: { x: number; y: number }, focusLog = false) {
@@ -64,8 +75,22 @@ export function closeBreakpointPopover() {
   useOverlays.setState({ popover: null });
 }
 
+/** The popover stays on its breakpoint when the file is renamed or moved. */
+export function moveBreakpointPopover(moves: readonly FileMove[]) {
+  const { popover } = useOverlays.getState();
+  if (popover) useOverlays.setState({ popover: { ...popover, path: movedPath(popover.path, moves) } });
+}
+
 export function openTableView(expression: string, session: DebugSessionId) {
   useOverlays.setState({ tableView: { expression, session } });
+}
+
+export function openMarkObjectDialog(target: { session: DebugSessionId; objectId: string; display: string }) {
+  useOverlays.setState({ markObject: target });
+}
+
+export function closeMarkObjectDialog() {
+  useOverlays.setState({ markObject: null });
 }
 
 export function openEvaluateDialog(expression = "") {

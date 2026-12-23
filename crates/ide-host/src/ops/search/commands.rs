@@ -120,7 +120,7 @@ fn scope_targets(
 ) -> IdeResult<Vec<ReplaceTarget>> {
     let mut query = query.clone();
     query.max_matches = u32::MAX;
-    query.exclude.extend(project.search_excludes());
+    query.exclude.extend(project.search_excludes_for(&project.root, &query.scope));
     let found = std::sync::Mutex::new(Vec::new());
     super::search_project(project, syntax, &query, cancel, &|file| found.lock().unwrap().push(file.path))?;
     let mut skip: std::collections::HashMap<_, _> = listed.into_iter().map(|t| (t.path, t.skip)).collect();
@@ -149,10 +149,11 @@ pub async fn replace_preview(
     .map_err(|e| ide_core::IdeError::internal(e.to_string()))?
 }
 
-/// Validates a query (e.g. regex syntax) while the user types.
+/// Validates a query (e.g. regex syntax), and what Replace would insert, while the user types.
 #[command(trust = always)]
-pub fn search_validate(query: SearchQuery) -> IdeResult<()> {
-    ide_search::validate_query(&query)
+pub fn search_validate(query: SearchQuery, replacement: Option<String>) -> IdeResult<()> {
+    ide_search::validate_query(&query)?;
+    replacement.map_or(Ok(()), |r| ide_search::validate_replacement(&query, &r))
 }
 
 ide_command::domain!(search_commands: replace_in_files, replace_preview, search_validate);

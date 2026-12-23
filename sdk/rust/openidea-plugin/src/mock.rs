@@ -12,6 +12,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::marker::PhantomData;
 use std::rc::Rc;
 
+mod ipc;
+pub use ipc::MockIpcConnection;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notification {
     pub level: NotificationLevel,
@@ -26,9 +29,27 @@ pub struct ActionNotification {
     pub actions: Vec<NotificationAction>,
 }
 
+/// A `message` dialog recorded by the mock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageCall {
+    pub level: NotificationLevel,
+    pub title: String,
+    pub body: String,
+}
+
+/// An anchored `pick-at` call recorded by the mock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickAtCall {
+    pub title: String,
+    pub path: String,
+    pub line: u32,
+    pub keys: Vec<String>,
+}
+
 /// A task the plugin began.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MockTask {
+    pub detached_id: Option<String>,
     pub title: String,
     /// `(done, total, message)` reports, in order.
     pub reports: Vec<(u32, Option<u32>, Option<String>)>,
@@ -48,6 +69,7 @@ struct WebSocketState {
     project: String,
     request: crate::host::WebSocketRequest,
     sent: Vec<Vec<u8>>,
+    sent_text: Vec<String>,
     incoming: VecDeque<Vec<u8>>,
     closed: bool,
 }
@@ -58,7 +80,10 @@ pub struct MockWebSocket {
     pub id: u64,
     pub project: String,
     pub request: crate::host::WebSocketRequest,
+    /// Binary frames, from `WebSocket::send`.
     pub sent: Vec<Vec<u8>>,
+    /// Text frames, from `WebSocket::send_text`.
+    pub sent_text: Vec<String>,
     pub closed: bool,
 }
 
@@ -96,9 +121,22 @@ struct Editor {
     text: String,
     version: u64,
     selections: Vec<Range>,
+    visible_lines: Option<(u32, u32)>,
 }
 
 type DatabaseSchemaKey = (String, String, Option<String>, String, String);
+
+/// A [`crate::host::start_fetch`] request in the mock.
+enum StartedFetch {
+    /// Answered at start; the outcome waits for [`MockHost::finish_fetches`].
+    Running {
+        outcome: Result<HttpResponse, Error>,
+        timer: Option<String>,
+    },
+    Finished(Result<HttpResponse, Error>),
+    /// Taken or cancelled: what later polls return.
+    Gone(Error),
+}
 
 #[derive(Default)]
 struct State {
@@ -117,19 +155,26 @@ struct State {
     dirs: BTreeSet<String>,
     editor: Option<Editor>,
     selected_paths: Vec<String>,
+    git_action_context: Option<GitActionContext>,
+    git_action_commits: Vec<GitActionCommit>,
     notifications: Vec<Notification>,
     action_notifications: Vec<ActionNotification>,
     project_notifications: Vec<(String, ActionNotification)>,
+    pick_at_calls: Vec<PickAtCall>,
+    message_calls: Vec<MessageCall>,
     logs: Vec<(LogLevel, String)>,
     status: BTreeMap<String, StatusItem>,
     window_status: BTreeMap<String, StatusItem>,
     status_menus: BTreeMap<String, Vec<StatusMenuEntry>>,
     console_rules: Vec<ConsoleRule>,
-    ipc: BTreeMap<u64, VecDeque<u8>>,
-    next_ipc: u64,
+    console_links: Vec<ConsoleLinkRule>,
+    ipc: ipc::Ipc,
     /// Open `fetch_stream` bodies, read in pieces of at most the asked size.
     streams: BTreeMap<u64, VecDeque<u8>>,
     next_stream: u64,
+    /// [`crate::host::start_fetch`] requests by id, until their handle is dropped.
+    started: BTreeMap<u64, StartedFetch>,
+    next_started: u64,
     loopbacks: BTreeSet<u64>,
     next_loopback: u64,
     output: BTreeMap<String, String>,
@@ -141,6 +186,9 @@ struct State {
     project_generations: BTreeMap<String, u64>,
     debounce_ms: BTreeMap<String, u32>,
     watched_paths: Vec<String>,
+    /// Pending [`crate::host::schedule`] timers: id → delay in milliseconds.
+    timers: BTreeMap<String, u32>,
+    call_budget: Option<CallBudget>,
     tasks: Vec<MockTask>,
     vcs: Option<RepositoryStatus>,
     repositories: Vec<RepositoryInfo>,
@@ -148,13 +196,19 @@ struct State {
     commit: Option<CommitDraft>,
     fetches: u32,
     fetch_error: Option<Error>,
+    /// Conflicted files, by project-relative path, until `vcs_mark_resolved`.
+    conflicts: BTreeSet<String>,
+    /// Paths `vcs_mark_resolved` marked resolved, in call order.
+    resolved: Vec<String>,
     clipboard: Option<String>,
     clipboard_image: Option<Vec<u8>>,
     unattended: bool,
     opened_urls: Vec<String>,
     opened_projects: Vec<(String, bool)>,
     answers: VecDeque<Option<Vec<String>>>,
+    pick_queries: VecDeque<(String, Option<String>)>,
     revealed_views: Vec<String>,
+    view_badges: BTreeMap<String, String>,
     opened_settings: Vec<Option<String>>,
     opened_permissions: usize,
     opened_as_text: Vec<String>,
@@ -165,15 +219,29 @@ struct State {
     commands: BTreeMap<String, Rc<CommandHandler>>,
     command_depth: usize,
     owned_commands: BTreeSet<String>,
+    /// Command ids the plugin declares in its manifest, which popup items may name.
+    declared_commands: BTreeSet<String>,
     search: Option<SearchHandler>,
     commits: Vec<CommitInfo>,
     build_graph: Vec<DependencyNode>,
+    maven_projects: Vec<MavenProjectInfo>,
+    maven_dependencies: BTreeMap<String, Vec<MavenDependencyNode>>,
+    maven_reloads: u32,
+    maven_runs: Vec<MavenRunRequest>,
+    project_structure: Option<ProjectStructure>,
+    script_libraries: Option<ScriptLibraries>,
+    sdks: Vec<SdkInfo>,
+    artifacts: Vec<ArtifactInfo>,
     blame: BTreeMap<String, Vec<BlameLine>>,
     patch: Option<String>,
     restricted: bool,
     decorations: BTreeMap<(String, String), Vec<Decoration>>,
     markdown_decorations: BTreeMap<(String, String), Vec<MarkdownDecoration>>,
     styled_decorations: BTreeMap<(String, String), Vec<StyledDecoration>>,
+    actionable_decorations: BTreeMap<(String, String), Vec<ActionableDecoration>>,
+    inline_labels: BTreeMap<(String, String), Vec<InlineLabel>>,
+    font_decorations: BTreeMap<(String, String), Vec<FontDecoration>>,
+    font_labels: BTreeMap<(String, String), Vec<FontInlineLabel>>,
     file_decorations: BTreeMap<(String, String), FileDecoration>,
     file_notes: BTreeMap<(String, String), (String, Option<String>)>,
     file_icons: BTreeMap<(String, String), (String, Option<String>)>,
@@ -189,6 +257,10 @@ struct State {
     children: BTreeMap<u64, ChildState>,
     next_child: u64,
     refreshed: Vec<String>,
+    line_marker_refreshes: Vec<(String, Option<String>)>,
+    rendered_doc_refreshes: Vec<(String, Option<String>)>,
+    project_view_refreshes: Vec<(String, Option<String>)>,
+    project_view_selections: Vec<(String, String, bool)>,
     view_messages: Vec<(String, String)>,
     terminals: Vec<MockTerminal>,
     terminal_sessions: BTreeMap<String, (String, crate::host::Command, String)>,
@@ -197,14 +269,38 @@ struct State {
     terminal_writes: Vec<(String, String)>,
     content_tabs: BTreeMap<String, crate::ContentTab>,
     content_replies: Vec<(String, crate::ContentTabReply)>,
+    web_tabs: BTreeMap<(String, String), crate::views::WebTab>,
+    web_tab_updates: Vec<(String, String, crate::views::WebTabPatch)>,
+    web_tab_badge_texts: BTreeMap<(String, String), String>,
+    closed_web_tabs: Vec<(String, String)>,
+    tab_messages: Vec<(String, String, String)>,
     diffs: Vec<(crate::FileDiff, Option<String>)>,
+    /// `open_file_diff_at`: index into `diffs`, line and side.
+    diff_positions: Vec<(usize, u32, crate::ReviewSide)>,
+    review_diffs: Vec<(crate::FileDiff, String, String, crate::DiffReview)>,
+    /// `open_review_diff_at`: index into `review_diffs`, line and side.
+    review_diff_positions: Vec<(usize, u32, crate::ReviewSide)>,
+    review_replies: Vec<(String, Result<crate::DiffReview, String>)>,
+    revision_comparisons: Vec<RevisionComparison>,
     database_sources: BTreeMap<(String, String), PluginDataSource>,
     database_credentials: BTreeSet<(String, String)>,
     database_connections: Vec<(String, String)>,
     database_schemas: BTreeMap<DatabaseSchemaKey, DatabaseTableSchema>,
+    database_connected_sources: BTreeMap<String, Vec<ConnectedDataSource>>,
+    database_schema_names: BTreeMap<(String, String), Vec<String>>,
+    database_tables: BTreeMap<(String, String, String), Vec<DatabaseTableSummary>>,
+    database_query_results: BTreeMap<(String, String, String), DatabaseQueryResult>,
+    opened_db_consoles: Vec<(String, String, Option<String>, Option<String>)>,
+    opened_db_tables: Vec<(String, DatabaseTableRef)>,
     lsp_responses: BTreeMap<(String, String), String>,
     lsp_requests: Vec<MockServerMessage>,
     lsp_notifications: Vec<MockServerMessage>,
+    lsp_definitions: BTreeMap<(String, String, u32, u32), Vec<Location>>,
+    lsp_type_definitions: BTreeMap<(String, String, u32, u32), Vec<Location>>,
+    lsp_implementations: BTreeMap<(String, String, u32, u32), Vec<Location>>,
+    lsp_references: BTreeMap<(String, String, u32, u32), Vec<Location>>,
+    lsp_hovers: BTreeMap<(String, String, u32, u32), String>,
+    lsp_document_symbols: BTreeMap<(String, String), Vec<SymbolInfo>>,
     mcp_stdio: Option<Vec<String>>,
     extension_points: BTreeMap<String, Vec<crate::Contribution>>,
     run_targets: BTreeMap<(String, String), crate::PluginRunTargetWithOverrides>,
@@ -215,12 +311,22 @@ struct State {
     run_remote_targets: BTreeSet<String>,
     configuration_runs: Vec<(String, String, Vec<String>, bool)>,
     configuration_run_options: Vec<(String, String, Vec<String>, crate::RunStartOptions, crate::OutputMode)>,
+    stopped_runs: Vec<String>,
+    saved_run_configs: BTreeMap<String, crate::RunConfigDraft>,
+    opened_edit_configs: Vec<Option<String>>,
+    refreshed_run_configurations: Vec<Option<String>>,
     /// `(agent, session_id, cwd)` of each `fork_agent_session` call.
     agent_forks: Vec<(String, String, String)>,
+    /// Each `start_agent_task` call's task (API 1.21).
+    agent_tasks: Vec<NewTask>,
+    /// Cached usage limits by provider id (API 1.24).
+    agent_limits: BTreeMap<String, Vec<AgentUsageLimit>>,
     log_tabs: Vec<MockLogTab>,
     locations: Vec<(String, u32, u32)>,
     settings: BTreeMap<String, String>,
     locale: Option<String>,
+    appearance: Appearance,
+    http_environments: BTreeMap<String, String>,
 }
 
 /// What the plugin sent a language server.
@@ -260,21 +366,34 @@ pub struct MockHost {
     state: Rc<RefCell<State>>,
 }
 
-/// Every capability a plugin can hold, except `process:`/`net:`/`fs.read:`.
+/// Every capability a plugin can hold that takes no value. Those with one (`net:`, `net.http:`,
+/// `process:`, `fs.read:`, `fs.write:`, `ipc:`, `lsp:`) and `net:ask` are granted with
+/// [`MockHost::with_capabilities`].
 const ALL: &[&str] = &[
     "ide.commands",
     "database.sources",
+    "database.schema",
+    "database.query",
     "project.read",
+    "project.write",
     "editor.read",
     "editor.write",
     "vcs.read",
     "vcs.write",
     "build.read",
+    "build.run",
+    "project.structure",
     "storage",
+    "secrets",
     "events",
     "events.input",
     "clipboard",
     "clipboard.read",
+    "java.agent",
+    "agents",
+    "agents.limits",
+    "run.output",
+    "code.semantics",
 ];
 
 impl MockHost {
@@ -289,6 +408,7 @@ impl MockHost {
                 project: socket.project.clone(),
                 request: socket.request.clone(),
                 sent: socket.sent.clone(),
+                sent_text: socket.sent_text.clone(),
                 closed: socket.closed,
             })
             .collect()
@@ -319,7 +439,15 @@ impl MockHost {
     pub fn on_own_command(&self, id: &str, handler: impl Fn(Option<&str>) -> Result<Option<String>, Error> + 'static) {
         let stable = format!("plugin.mock.{id}");
         self.on_command(&stable, handler);
-        self.state.borrow_mut().owned_commands.insert(stable);
+        let mut s = self.state.borrow_mut();
+        s.owned_commands.insert(stable);
+        s.declared_commands.insert(id.to_owned());
+    }
+
+    /// Sets the command ids the plugin declares in its manifest, which popup
+    /// items may name. With no ids set, every popup item names an undeclared command.
+    pub fn set_declared_commands(&self, ids: &[&str]) {
+        self.state.borrow_mut().declared_commands = ids.iter().map(|s| (*s).to_owned()).collect();
     }
 
     /// Supplies metadata of an already connected table, without any credentials or row data.
@@ -328,6 +456,22 @@ impl MockHost {
             (root.into(), table.source_id.clone(), table.catalog.clone(), table.schema.clone(), table.table.clone()),
             schema,
         );
+    }
+    /// Supplies already-connected project sources for [`crate::Project::connected_data_sources`].
+    pub fn set_connected_data_sources(&self, root: &str, sources: Vec<ConnectedDataSource>) {
+        self.state.borrow_mut().database_connected_sources.insert(root.into(), sources);
+    }
+    /// Supplies schemas of an already-connected project source for [`crate::Project::database_schemas`].
+    pub fn set_database_schemas(&self, root: &str, source_id: &str, schemas: Vec<String>) {
+        self.state.borrow_mut().database_schema_names.insert((root.into(), source_id.into()), schemas);
+    }
+    /// Supplies tables of an already-connected schema for [`crate::Project::database_tables`].
+    pub fn set_database_tables(&self, root: &str, source_id: &str, schema: &str, tables: Vec<DatabaseTableSummary>) {
+        self.state.borrow_mut().database_tables.insert((root.into(), source_id.into(), schema.into()), tables);
+    }
+    /// Supplies a canned SQL query result for [`crate::Project::database_execute_query`].
+    pub fn set_database_query_result(&self, root: &str, source_id: &str, sql: &str, result: DatabaseQueryResult) {
+        self.state.borrow_mut().database_query_results.insert((root.into(), source_id.into(), sql.into()), result);
     }
     /// Supplies search responses without duplicating the IDE search engine.
     pub fn on_search(&self, handler: impl Fn(&TextQuery, u32) -> Result<TextSearch, Error> + 'static) {
@@ -345,6 +489,40 @@ impl MockHost {
     pub fn set_build_dependencies(&self, nodes: Vec<DependencyNode>) {
         self.state.borrow_mut().build_graph = nodes;
     }
+    /// Installed interpreters, JDKs, or toolchains returned by [`crate::Project::sdks`].
+    pub fn set_sdks(&self, sdks: Vec<SdkInfo>) {
+        self.state.borrow_mut().sdks = sdks;
+    }
+    /// Project Structure › Artifacts definitions returned by [`crate::Project::artifacts`].
+    pub fn set_artifacts(&self, artifacts: Vec<ArtifactInfo>) {
+        self.state.borrow_mut().artifacts = artifacts;
+    }
+    /// Maven modules returned by [`crate::Project::maven_projects`].
+    pub fn set_maven_projects(&self, projects: Vec<MavenProjectInfo>) {
+        self.state.borrow_mut().maven_projects = projects;
+    }
+    /// Dependency tree returned by [`crate::Project::maven_dependencies`] for `pom`.
+    pub fn set_maven_dependencies(&self, pom: &str, nodes: Vec<MavenDependencyNode>) {
+        self.state.borrow_mut().maven_dependencies.insert(pom.into(), nodes);
+    }
+    /// Number of [`crate::host::reload_maven`] calls recorded.
+    pub fn maven_reloads(&self) -> u32 {
+        self.state.borrow().maven_reloads
+    }
+    /// [`crate::host::run_maven`] requests recorded.
+    pub fn maven_runs(&self) -> Vec<MavenRunRequest> {
+        self.state.borrow().maven_runs.clone()
+    }
+    /// The Project Structure last set with [`crate::Project::set_structure`]; `None` before the
+    /// first call or after an empty one.
+    pub fn project_structure(&self) -> Option<ProjectStructure> {
+        self.state.borrow().project_structure.clone()
+    }
+    /// The script libraries last set with [`crate::Project::set_script_libraries`]; `None` before
+    /// the first call or after an empty one.
+    pub fn script_libraries(&self) -> Option<ScriptLibraries> {
+        self.state.borrow().script_libraries.clone()
+    }
     /// Simulates Restricted Mode for new VCS read APIs.
     pub fn set_restricted(&self, restricted: bool) {
         self.state.borrow_mut().restricted = restricted;
@@ -360,6 +538,20 @@ impl MockHost {
     /// Styled decoration snapshots (API 1.17) keyed by (set id, absolute path), colors normalized.
     pub fn styled_decorations(&self) -> BTreeMap<(String, String), Vec<StyledDecoration>> {
         self.state.borrow().styled_decorations.clone()
+    }
+    pub fn inline_labels(&self) -> BTreeMap<(String, String), Vec<InlineLabel>> {
+        self.state.borrow().inline_labels.clone()
+    }
+    pub fn actionable_decorations(&self) -> BTreeMap<(String, String), Vec<ActionableDecoration>> {
+        self.state.borrow().actionable_decorations.clone()
+    }
+    /// Font decoration snapshots (API 1.26) keyed by (set id, absolute path).
+    pub fn font_decorations(&self) -> BTreeMap<(String, String), Vec<FontDecoration>> {
+        self.state.borrow().font_decorations.clone()
+    }
+    /// Font inline label snapshots (API 1.26) keyed by (set id, absolute path).
+    pub fn font_labels(&self) -> BTreeMap<(String, String), Vec<FontInlineLabel>> {
+        self.state.borrow().font_labels.clone()
     }
     /// Tree decoration snapshots keyed by (set id, absolute path).
     pub fn file_decorations(&self) -> BTreeMap<(String, String), FileDecoration> {
@@ -378,7 +570,7 @@ impl MockHost {
         self.state.borrow().revealed_ranges.clone()
     }
 
-    /// Installs a mock granting the usual capabilities, with project `/project`.
+    /// Installs a mock granting every capability that takes no value, with project `/project`.
     pub fn install() -> Self {
         let state = Rc::new(RefCell::new(State {
             capabilities: ALL.iter().map(|s| (*s).to_owned()).collect(),
@@ -464,8 +656,21 @@ impl MockHost {
     pub fn open_editor(&self, path: &str, language: &str, text: &str, selections: &[(u32, u32, u32, u32)]) {
         let selections =
             selections.iter().map(|&(a, b, c, d)| Range::new(Position::new(a, b), Position::new(c, d))).collect();
-        self.state.borrow_mut().editor =
-            Some(Editor { path: path.into(), language: language.into(), text: text.into(), version: 1, selections });
+        self.state.borrow_mut().editor = Some(Editor {
+            path: path.into(),
+            language: language.into(),
+            text: text.into(),
+            version: 1,
+            selections,
+            visible_lines: None,
+        });
+    }
+
+    /// Scrolls the focused editor so lines `first..=last` are on screen.
+    pub fn set_visible_lines(&self, first: u32, last: u32) {
+        if let Some(e) = self.state.borrow_mut().editor.as_mut() {
+            e.visible_lines = Some((first, last));
+        }
     }
 
     pub fn editor_text(&self) -> String {
@@ -489,6 +694,35 @@ impl MockHost {
         Invocation::__new(MockInvocation(PhantomData))
     }
 
+    /// Populates the branch-menu snapshot returned by the mock invocation.
+    pub fn with_git_action_context(self, context: GitActionContext) -> Self {
+        self.state.borrow_mut().git_action_context = Some(context);
+        self
+    }
+
+    /// Populates the `git.log.context` commit selection returned by the mock invocation.
+    /// Also fills `git_action_context` with the commits' deduplicated repositories if unset.
+    pub fn with_git_action_commits(self, commits: Vec<GitActionCommit>) -> Self {
+        let mut state = self.state.borrow_mut();
+        if state.git_action_context.is_none() && !commits.is_empty() {
+            let mut repositories = Vec::new();
+            for commit in &commits {
+                if !repositories.contains(&commit.repository) {
+                    repositories.push(commit.repository.clone());
+                }
+            }
+            state.git_action_context = Some(GitActionContext { repositories, branch: None });
+        }
+        state.git_action_commits = commits;
+        drop(state);
+        self
+    }
+
+    /// Revision comparisons requested through the mock host, in order.
+    pub fn revision_comparisons(&self) -> Vec<RevisionComparison> {
+        self.state.borrow().revision_comparisons.clone()
+    }
+
     pub fn notifications(&self) -> Vec<Notification> {
         self.state.borrow().notifications.clone()
     }
@@ -501,6 +735,16 @@ impl MockHost {
     /// Notifications sent to a project (`Project::notify`), with its root, in publication order.
     pub fn project_notifications(&self) -> Vec<(String, ActionNotification)> {
         self.state.borrow().project_notifications.clone()
+    }
+
+    /// Message dialogs, in order.
+    pub fn message_calls(&self) -> Vec<MessageCall> {
+        self.state.borrow().message_calls.clone()
+    }
+
+    /// Anchored `pick-at` calls, in order.
+    pub fn pick_at_calls(&self) -> Vec<PickAtCall> {
+        self.state.borrow().pick_at_calls.clone()
     }
 
     pub fn logs(&self) -> Vec<(LogLevel, String)> {
@@ -522,6 +766,43 @@ impl MockHost {
         self.state.borrow().console_rules.clone()
     }
 
+    pub fn opened_db_consoles(&self) -> Vec<(String, String, Option<String>, Option<String>)> {
+        self.state.borrow().opened_db_consoles.clone()
+    }
+
+    pub fn opened_db_tables(&self) -> Vec<(String, DatabaseTableRef)> {
+        self.state.borrow().opened_db_tables.clone()
+    }
+
+    /// The clickable link rules of the last successful [`crate::host::set_console_links`] (API 1.21).
+    pub fn console_links(&self) -> Vec<ConsoleLinkRule> {
+        self.state.borrow().console_links.clone()
+    }
+
+    pub fn set_lsp_definition(&self, root: &str, path: &str, at: Position, locs: Vec<Location>) {
+        self.state.borrow_mut().lsp_definitions.insert((root.into(), path.into(), at.line, at.character), locs);
+    }
+
+    pub fn set_lsp_type_definition(&self, root: &str, path: &str, at: Position, locs: Vec<Location>) {
+        self.state.borrow_mut().lsp_type_definitions.insert((root.into(), path.into(), at.line, at.character), locs);
+    }
+
+    pub fn set_lsp_implementations(&self, root: &str, path: &str, at: Position, locs: Vec<Location>) {
+        self.state.borrow_mut().lsp_implementations.insert((root.into(), path.into(), at.line, at.character), locs);
+    }
+
+    pub fn set_lsp_references(&self, root: &str, path: &str, at: Position, locs: Vec<Location>) {
+        self.state.borrow_mut().lsp_references.insert((root.into(), path.into(), at.line, at.character), locs);
+    }
+
+    pub fn set_lsp_hover(&self, root: &str, path: &str, at: Position, markdown: &str) {
+        self.state.borrow_mut().lsp_hovers.insert((root.into(), path.into(), at.line, at.character), markdown.into());
+    }
+
+    pub fn set_lsp_document_symbols(&self, root: &str, path: &str, symbols: Vec<SymbolInfo>) {
+        self.state.borrow_mut().lsp_document_symbols.insert((root.into(), path.into()), symbols);
+    }
+
     pub fn context_keys(&self) -> BTreeMap<String, ContextValue> {
         self.state.borrow().context.clone()
     }
@@ -539,8 +820,39 @@ impl MockHost {
         self.state.borrow().watched_paths.clone()
     }
 
+    /// The pending [`crate::host::schedule`] timers: id → the delay they were set with.
+    pub fn timers(&self) -> BTreeMap<String, u32> {
+        self.state.borrow().timers.clone()
+    }
+
+    /// Finishes every request started with [`crate::host::start_fetch`] (the `on_fetch`
+    /// handler answered it when it started) and returns the completion timer events to
+    /// hand to the plugin's handler, as the IDE fires them.
+    pub fn finish_fetches(&self) -> Vec<crate::Event> {
+        let mut s = self.state.borrow_mut();
+        let mut events = Vec::new();
+        for started in s.started.values_mut() {
+            if let StartedFetch::Running { outcome, timer } = started {
+                events.extend(timer.take().map(crate::Event::Timer));
+                *started = StartedFetch::Finished(outcome.clone());
+            }
+        }
+        events
+    }
+
+    /// Fires timer `id` as the IDE would: it is no longer pending, and the event to hand
+    /// to the plugin's handler is returned (`None` when no such timer is pending).
+    pub fn fire_timer(&self, id: &str) -> Option<crate::Event> {
+        self.state.borrow_mut().timers.remove(id).map(|_| crate::Event::Timer(id.to_owned()))
+    }
+
     pub fn subscriptions(&self) -> BTreeSet<EventKind> {
         self.state.borrow().subscriptions.clone()
+    }
+
+    /// Sets a fixed snapshot for `host::call_budget`. The mock does not run a clock.
+    pub fn set_call_budget(&self, answer_ms: Option<u32>, interrupt_ms: u32) {
+        self.state.borrow_mut().call_budget = Some(CallBudget { answer_ms, interrupt_ms });
     }
 
     pub fn tasks(&self) -> Vec<MockTask> {
@@ -550,7 +862,9 @@ impl MockHost {
     /// The user cancels every open task.
     pub fn cancel_tasks(&self) {
         for t in &mut self.state.borrow_mut().tasks {
-            t.cancelled = true;
+            if !t.ended {
+                t.cancelled = true;
+            }
         }
     }
 
@@ -592,17 +906,46 @@ impl MockHost {
         self.state.borrow().opened_urls.clone()
     }
 
-    /// The answer the next [`crate::host::pick`], [`crate::host::input`] or
-    /// [`crate::host::confirm`] gets: the chosen keys, the text (one element),
-    /// anything for OK, or `None` for dismissed. Unscripted prompts are dismissed.
+    /// The answer the next [`crate::host::pick`], [`crate::host::input`],
+    /// [`crate::host::confirm`] or [`crate::host::message`] gets: the chosen keys,
+    /// the text (one element), anything for OK, or `None` for dismissed.
+    /// Unscripted prompts are dismissed.
     pub fn answer_next_prompt(&self, answer: Option<&[&str]>) {
         let answer = answer.map(|a| a.iter().map(|&s| s.to_owned()).collect());
         self.state.borrow_mut().answers.push_back(answer);
     }
 
+    /// Script a lookup before the next search picker's final answer.
+    pub fn queue_pick_query(&self, text: &str, cursor: Option<&str>) {
+        self.state.borrow_mut().pick_queries.push_back((text.to_owned(), cursor.map(str::to_owned)));
+    }
+
     /// Views brought forward with [`crate::host::reveal_view`], in order.
     pub fn revealed_views(&self) -> Vec<String> {
         self.state.borrow().revealed_views.clone()
+    }
+
+    /// Active stripe badges set with [`crate::host::set_view_badge`], by view id.
+    pub fn view_badges(&self) -> BTreeMap<String, String> {
+        self.state.borrow().view_badges.clone()
+    }
+
+    /// Project roots and optional paths passed to [`crate::Project::refresh_line_markers`], in order.
+    pub fn line_marker_refreshes(&self) -> Vec<(String, Option<String>)> {
+        self.state.borrow().line_marker_refreshes.clone()
+    }
+
+    /// Project roots and optional paths passed to [`crate::Project::refresh_rendered_docs`], in order.
+    pub fn rendered_doc_refreshes(&self) -> Vec<(String, Option<String>)> {
+        self.state.borrow().rendered_doc_refreshes.clone()
+    }
+
+    pub fn project_view_refreshes(&self) -> Vec<(String, Option<String>)> {
+        self.state.borrow().project_view_refreshes.clone()
+    }
+
+    pub fn project_view_selections(&self) -> Vec<(String, String, bool)> {
+        self.state.borrow().project_view_selections.clone()
     }
 
     /// Settings pages opened with [`crate::host::open_settings`], in order.
@@ -648,6 +991,16 @@ impl MockHost {
 
     pub fn fetches(&self) -> u32 {
         self.state.borrow().fetches
+    }
+
+    /// Files in conflict (project-relative paths): what `Project::vcs_mark_resolved` accepts.
+    pub fn set_conflicts(&self, paths: &[&str]) {
+        self.state.borrow_mut().conflicts = paths.iter().map(|p| (*p).to_owned()).collect();
+    }
+
+    /// Project-relative paths `Project::vcs_mark_resolved` marked resolved, in call order.
+    pub fn resolved_conflicts(&self) -> Vec<String> {
+        self.state.borrow().resolved.clone()
     }
 
     /// Diagnostics the plugin published, per path.
@@ -706,6 +1059,18 @@ impl MockHost {
         Some(provider.completion_list(&document, at, trigger))
     }
 
+    /// Asks a provider for ghost text at `at` in the mock editor's document, as the host
+    /// does: [`Providers::inline_completions`](crate::providers::Providers::inline_completions),
+    /// keeping the first 8. `None` without an editor.
+    pub fn inline_completions(
+        &self,
+        provider: &mut impl crate::providers::Providers,
+        at: crate::Position,
+    ) -> Option<Vec<crate::providers::InlineSuggestion>> {
+        let document = self.provider_document()?;
+        Some(provider.inline_completions(&document, at).into_iter().take(8).collect())
+    }
+
     /// Runs a diagnostics provider against the current mock editor snapshot.
     /// This explicit call replaces the real host's debounce; it needs no capability.
     pub fn refresh_diagnostics(&self, provider: &mut impl crate::diagnostics::DiagnosticsProvider) {
@@ -739,6 +1104,31 @@ impl MockHost {
     /// `(view, message)` the plugin posted to its views' frames.
     pub fn view_messages(&self) -> Vec<(String, String)> {
         self.state.borrow().view_messages.clone()
+    }
+
+    /// Open plugin web tabs keyed by `(tab_id, key)` (`host::open_web_tab`, API 1.23).
+    pub fn web_tabs(&self) -> BTreeMap<(String, String), crate::views::WebTab> {
+        self.state.borrow().web_tabs.clone()
+    }
+
+    /// `(tab_id, key, patch)` calls recorded by `host::update_web_tab` (API 1.23).
+    pub fn web_tab_updates(&self) -> Vec<(String, String, crate::views::WebTabPatch)> {
+        self.state.borrow().web_tab_updates.clone()
+    }
+
+    /// Active pill badge text per `(tab_id, key)` set by `host::set_web_tab_badge` (API 1.24).
+    pub fn web_tab_badge_texts(&self) -> BTreeMap<(String, String), String> {
+        self.state.borrow().web_tab_badge_texts.clone()
+    }
+
+    /// `(tab_id, key)` calls recorded by `host::close_web_tab` (API 1.23).
+    pub fn closed_web_tabs(&self) -> Vec<(String, String)> {
+        self.state.borrow().closed_web_tabs.clone()
+    }
+
+    /// `(tab_id, key, message)` calls recorded by `host::post_tab_message` (API 1.23).
+    pub fn tab_messages(&self) -> Vec<(String, String, String)> {
+        self.state.borrow().tab_messages.clone()
     }
 
     pub fn opened_locations(&self) -> Vec<(String, u32, u32)> {
@@ -780,9 +1170,43 @@ impl MockHost {
     ) -> Vec<(String, String, Vec<String>, crate::RunStartOptions, crate::OutputMode)> {
         self.state.borrow().configuration_run_options.clone()
     }
+    /// Run ids stopped via `host::stop_run` (API 1.21).
+    pub fn stopped_runs(&self) -> Vec<String> {
+        self.state.borrow().stopped_runs.clone()
+    }
+    /// Saved configurations created/updated via `host::upsert_run_configuration` (API 1.21).
+    pub fn saved_run_configs(&self) -> BTreeMap<String, crate::RunConfigDraft> {
+        self.state.borrow().saved_run_configs.clone()
+    }
+    /// Calls recorded to `host::open_edit_configurations` (API 1.21).
+    pub fn opened_edit_configurations(&self) -> Vec<Option<String>> {
+        self.state.borrow().opened_edit_configs.clone()
+    }
+    /// Calls recorded to `host::refresh_run_configurations` as target project root or `None` (API 1.24).
+    pub fn refreshed_run_configurations(&self) -> Vec<Option<String>> {
+        self.state.borrow().refreshed_run_configurations.clone()
+    }
     /// Recorded `fork_agent_session` calls as `(agent, session_id, cwd)` (API 1.18).
     pub fn agent_forks(&self) -> Vec<(String, String, String)> {
         self.state.borrow().agent_forks.clone()
+    }
+    /// Recorded `start_agent_task` calls (API 1.21).
+    pub fn agent_tasks(&self) -> Vec<NewTask> {
+        self.state.borrow().agent_tasks.clone()
+    }
+    /// Sets the cached usage-limit windows returned by `agent_usage_limits(provider)` (API 1.24).
+    /// Passing an empty list clears the provider's cached limits.
+    pub fn set_agent_usage_limits(&self, provider: &str, limits: Vec<AgentUsageLimit>) {
+        let mut s = self.state.borrow_mut();
+        if limits.is_empty() {
+            s.agent_limits.remove(provider);
+        } else {
+            s.agent_limits.insert(provider.into(), limits);
+        }
+    }
+    /// Clears cached usage-limit windows for `provider` (API 1.24).
+    pub fn clear_agent_usage_limits(&self, provider: &str) {
+        self.state.borrow_mut().agent_limits.remove(provider);
     }
     /// Makes the language server `server` run and answer `method` with `result` (JSON).
     /// A server with no answer set is not running: requests to it are not-found.
@@ -869,9 +1293,26 @@ impl MockHost {
                 .unwrap(),
         })
     }
+    pub fn opened_review_diffs(&self) -> Vec<(crate::FileDiff, String, String, crate::DiffReview)> {
+        self.state.borrow().review_diffs.clone()
+    }
+    /// Where `open_review_diff_at` scrolled each review diff: its index in
+    /// [`opened_review_diffs`](Self::opened_review_diffs), the line and side.
+    pub fn opened_review_diff_positions(&self) -> Vec<(usize, u32, crate::ReviewSide)> {
+        self.state.borrow().review_diff_positions.clone()
+    }
+    pub fn diff_review_replies(&self) -> Vec<(String, Result<crate::DiffReview, String>)> {
+        self.state.borrow().review_replies.clone()
+    }
+
     /// Diffs the plugin opened (`open_diff` sides are always `Some`), with their file names.
     pub fn opened_diffs(&self) -> Vec<(crate::FileDiff, Option<String>)> {
         self.state.borrow().diffs.clone()
+    }
+
+    /// Where `open_file_diff_at` scrolled each diff: its index in [`opened_diffs`](Self::opened_diffs), the line and side.
+    pub fn opened_diff_positions(&self) -> Vec<(usize, u32, crate::ReviewSide)> {
+        self.state.borrow().diff_positions.clone()
     }
 
     /// Terminals the plugin opened.
@@ -892,6 +1333,11 @@ impl MockHost {
     /// The UI language [`crate::host::locale`] reports (`en` by default).
     pub fn set_locale(&self, tag: &str) {
         self.state.borrow_mut().locale = Some(tag.into());
+    }
+
+    /// The appearance [`crate::host::appearance`] reports ([`Appearance::Light`] by default).
+    pub fn set_appearance(&self, appearance: Appearance) {
+        self.state.borrow_mut().appearance = appearance;
     }
 
     /// Registers the result of a stable action or plugin command.
@@ -1001,6 +1447,7 @@ impl Drop for MockTaskRes {
 #[doc(hidden)]
 pub mod current {
     //! The host functions, backed by the installed mock.
+    pub use super::ipc::{ConnectionRes, ipc_close, ipc_connect, ipc_read, ipc_write};
     use super::*;
     use crate::host::{WebSocketBatch, WebSocketRequest};
 
@@ -1141,6 +1588,34 @@ pub mod current {
         Ok(())
     }
 
+    /// `pick` anchored at 0-based `line` of `path`: records the anchor and
+    /// resolves from the queued answers, like `pick`.
+    pub fn pick_at(title: &str, path: &str, line: u32, items: &[PickItem]) -> Result<Option<String>, Error> {
+        let b = path.as_bytes();
+        let absolute = path.starts_with('/')
+            || path.starts_with("\\")
+            || (b.first().is_some_and(u8::is_ascii_alphabetic)
+                && b.get(1) == Some(&b':')
+                && matches!(b.get(2), Some(b'/' | b'\\')));
+        if !absolute || path.len() > 8192 || path.chars().any(char::is_control) {
+            return Err(Error::Invalid("expected an absolute UI path of at most 8192 bytes".into()));
+        }
+        let keys = pick_many(title, items)?;
+        let chosen = match keys {
+            Some(keys) if keys.len() > 1 => return Err(Error::Invalid("more than one item chosen".into())),
+            keys => keys.and_then(|keys| keys.into_iter().next()),
+        };
+        with(|s| {
+            s.pick_at_calls.push(PickAtCall {
+                title: title.into(),
+                path: path.into(),
+                line,
+                keys: chosen.clone().into_iter().collect(),
+            });
+        });
+        Ok(chosen)
+    }
+
     /// The checks of `notify_with_actions`; a project no longer open is `NotFound`.
     pub fn notify_project(
         p: &ProjectRes,
@@ -1218,6 +1693,29 @@ pub mod current {
         Ok(())
     }
 
+    pub fn set_console_links(rules: &[ConsoleLinkRule]) -> Result<(), Error> {
+        if rules.len() > 100 {
+            return Err(Error::Invalid("at most 100 console link rules".into()));
+        }
+        if let Some(i) = rules.iter().position(|r| r.pattern.is_empty() || r.pattern.len() > 512) {
+            return Err(Error::Invalid(format!("console link rule {i}: a pattern is 1-512 bytes")));
+        }
+        with(|s| {
+            for r in rules {
+                if r.command.is_empty() {
+                    return Err(Error::Invalid("console link rule: command must be non-empty".into()));
+                }
+                let declared = s.owned_commands.contains(&r.command)
+                    || s.owned_commands.contains(&format!("plugin.mock.{}", r.command));
+                if !declared {
+                    return Err(Error::Invalid(format!("undeclared command `{}`", r.command)));
+                }
+            }
+            s.console_links = rules.to_vec();
+            Ok(())
+        })
+    }
+
     pub fn set_window_status_item(id: &str, item: &StatusItem) -> Result<(), Error> {
         with(|s| {
             s.window_status.insert(id.into(), item.clone());
@@ -1245,57 +1743,6 @@ pub mod current {
         let result = handler(arg);
         with(|s| s.command_depth -= 1);
         result
-    }
-    pub struct ConnectionRes {
-        id: u64,
-        owner: Rc<RefCell<State>>,
-    }
-    impl Drop for ConnectionRes {
-        fn drop(&mut self) {
-            self.owner.borrow_mut().ipc.remove(&self.id);
-        }
-    }
-    pub fn ipc_connect(name: &str) -> Result<ConnectionRes, Error> {
-        with(|s| {
-            let cap = format!("ipc:{name}");
-            let granted = s.capabilities.iter().any(|g| {
-                g == &cap
-                    || g.strip_prefix("ipc:").is_some_and(|pattern| {
-                        let Some((base, tail)) = pattern.rsplit_once('/') else { return false };
-                        let Some((parent, file)) = name.rsplit_once('/') else { return false };
-                        base == parent && tail.strip_suffix('*').is_some_and(|prefix| file.starts_with(prefix))
-                    })
-            });
-            if !granted {
-                return Err(Error::Denied(cap));
-            }
-            if s.ipc.len() >= 8 {
-                return Err(Error::Invalid("at most eight IPC connections".into()));
-            }
-            s.next_ipc += 1;
-            s.ipc.insert(s.next_ipc, VecDeque::new());
-            let owner = CURRENT.with(|c| c.borrow().as_ref().unwrap().clone());
-            Ok(ConnectionRes { id: s.next_ipc, owner })
-        })
-    }
-    pub fn ipc_write(c: &ConnectionRes, bytes: &[u8]) -> Result<(), Error> {
-        if bytes.len() > 1 << 20 {
-            return Err(Error::Invalid("at most 1 MiB".into()));
-        }
-        let mut s = c.owner.borrow_mut();
-        let data = s.ipc.get_mut(&c.id).ok_or_else(|| Error::NotFound("connection".into()))?;
-        data.extend(bytes);
-        Ok(())
-    }
-    pub fn ipc_read(c: &ConnectionRes, max: u32, _timeout: u32) -> Result<Vec<u8>, Error> {
-        let mut s = c.owner.borrow_mut();
-        let data = s.ipc.get_mut(&c.id).ok_or_else(|| Error::NotFound("connection".into()))?;
-        let count = data.len().min(max as usize).min(1 << 20);
-        Ok(data.drain(..count).collect())
-    }
-    pub fn ipc_close(c: &ConnectionRes) -> Result<(), Error> {
-        c.owner.borrow_mut().ipc.remove(&c.id);
-        Ok(())
     }
     pub fn remove_status_item(id: &str) {
         with(|s| s.status.remove(id));
@@ -1333,6 +1780,35 @@ pub mod current {
 
     pub fn locale() -> String {
         with(|s| s.locale.clone().unwrap_or_else(|| "en".into()))
+    }
+
+    pub fn appearance() -> Appearance {
+        with(|s| s.appearance)
+    }
+
+    pub fn http_environment(path: Option<&str>) -> Option<String> {
+        with(|s| {
+            if let Some(p) = path
+                && let Some(v) = s.http_environments.get(p)
+            {
+                return Some(v.clone());
+            }
+            s.http_environments.get("").cloned()
+        })
+    }
+
+    pub fn set_http_environment(path: Option<&str>, environment: Option<&str>) -> Result<(), Error> {
+        with(|s| {
+            let key = path.unwrap_or("").to_owned();
+            if let Some(env) = environment.filter(|e| !e.is_empty()) {
+                s.http_environments.insert(key, env.to_owned());
+                s.http_environments.insert(String::new(), env.to_owned());
+            } else {
+                s.http_environments.remove(&key);
+                s.http_environments.remove("");
+            }
+            Ok(())
+        })
     }
 
     pub fn open_url(url: &str) -> Result<(), Error> {
@@ -1389,6 +1865,21 @@ pub mod current {
         }
     }
 
+    pub fn pick_search(
+        title: &str,
+        initial: &[PickItem],
+        multiple: bool,
+        mut search: impl FnMut(&str, Option<&str>) -> Result<crate::PickPage, Error>,
+    ) -> Result<Option<Vec<String>>, Error> {
+        let mut items = initial.to_vec();
+        while let Some((text, cursor)) = with(|s| s.pick_queries.pop_front()) {
+            if let Ok(page) = search(&text, cursor.as_deref()) {
+                items.extend(page.items);
+            }
+        }
+        if multiple { pick_many(title, &items) } else { Ok(pick(title, &items)?.map(|key| vec![key])) }
+    }
+
     pub fn pick_many(_title: &str, items: &[PickItem]) -> Result<Option<Vec<String>>, Error> {
         let answer = with(|s| s.answers.pop_front().flatten());
         let Some(keys) = answer else { return Ok(None) };
@@ -1410,8 +1901,54 @@ pub mod current {
         Ok(with(|s| s.answers.pop_front().flatten()).is_some())
     }
 
+    pub fn message(kind: NotificationLevel, title: &str, body: &str) -> Result<(), Error> {
+        with(|s| {
+            s.message_calls.push(MessageCall { level: kind, title: title.into(), body: body.into() });
+            let _ = s.answers.pop_front();
+        });
+        Ok(())
+    }
+
     pub fn reveal_view(view: &str) -> Result<(), Error> {
         with(|s| s.revealed_views.push(view.to_owned()));
+        Ok(())
+    }
+
+    pub fn set_view_badge(view: &str, badge: Option<&str>) -> Result<(), Error> {
+        let normalized = match badge {
+            None => None,
+            Some(raw) => {
+                if raw.chars().count() > 4 {
+                    return Err(Error::Invalid("view badge is limited to 4 characters".into()));
+                }
+                if raw.chars().any(char::is_control) {
+                    return Err(Error::Invalid("view badge must not contain control characters".into()));
+                }
+                let text = raw.trim();
+                if text.is_empty() {
+                    None
+                } else if text.bytes().all(|b| b.is_ascii_digit()) {
+                    let count: u32 = text.parse().unwrap_or(u32::MAX);
+                    if count == 0 {
+                        None
+                    } else if count > 99 {
+                        Some("99+".to_owned())
+                    } else {
+                        Some(count.to_string())
+                    }
+                } else {
+                    Some(text.to_owned())
+                }
+            }
+        };
+        with(|s| match normalized {
+            Some(value) => {
+                s.view_badges.insert(view.to_owned(), value);
+            }
+            None => {
+                s.view_badges.remove(view);
+            }
+        });
         Ok(())
     }
 
@@ -1637,6 +2174,26 @@ pub mod current {
         })
     }
 
+    pub fn fs_read_range(path: &str, offset: u64, max: u32) -> Result<crate::host::fs::ByteRange, Error> {
+        with(|s| {
+            check_external(s, "fs.read", path)?;
+            let bytes =
+                s.external_bytes.get(path).map(Vec::as_slice).or_else(|| s.external.get(path).map(String::as_bytes));
+            let Some(bytes) = bytes else {
+                return if path == PLUGIN_DIR || has_children(s, path) {
+                    Err(Error::Invalid(format!("{path}: not a file")))
+                } else {
+                    Err(Error::NotFound(path.into()))
+                };
+            };
+            let size = bytes.len() as u64;
+            let offset = offset.min(size);
+            let len = u64::from(max).min(16 << 20).min(size - offset);
+            let data = bytes[offset as usize..(offset + len) as usize].to_vec();
+            Ok(crate::host::fs::ByteRange { offset, data, size })
+        })
+    }
+
     pub fn fs_stat(path: &str) -> Result<FileStat, Error> {
         with(|s| {
             check_external(s, "fs.read", path)?;
@@ -1725,6 +2282,14 @@ pub mod current {
         with(|s| s.selected_paths.clone())
     }
 
+    pub fn invocation_git_action_context(_: InvocationRef<'_>) -> Option<GitActionContext> {
+        with(|s| require(s, "vcs.read").ok().and_then(|()| s.git_action_context.clone()))
+    }
+
+    pub fn invocation_git_action_commits(_: InvocationRef<'_>) -> Vec<GitActionCommit> {
+        with(|s| require(s, "vcs.read").ok().map(|()| s.git_action_commits.clone()).unwrap_or_default())
+    }
+
     pub fn editor_path(_: &EditorRes) -> String {
         editor(|_, e| e.path.clone())
     }
@@ -1744,6 +2309,13 @@ pub mod current {
         editor(|s, e| {
             require(s, "editor.read")?;
             Ok(e.selections.clone())
+        })
+    }
+
+    pub fn editor_visible_lines(_: &EditorRes) -> Result<Option<(u32, u32)>, Error> {
+        editor(|s, e| {
+            require(s, "editor.read")?;
+            Ok(e.visible_lines)
         })
     }
 
@@ -1790,6 +2362,16 @@ pub mod current {
             }
             Ok(Document { version: e.version, text: e.text.clone() })
         })
+    }
+
+    pub fn project_refresh_line_markers(p: &ProjectRes, path: Option<&str>) -> Result<(), Error> {
+        with(|s| s.line_marker_refreshes.push((p.root.clone(), path.map(str::to_owned))));
+        Ok(())
+    }
+
+    pub fn project_refresh_rendered_docs(p: &ProjectRes, path: Option<&str>) -> Result<(), Error> {
+        with(|s| s.rendered_doc_refreshes.push((p.root.clone(), path.map(str::to_owned))));
+        Ok(())
     }
 
     pub fn project_apply_document_edits(
@@ -1861,6 +2443,7 @@ pub mod current {
                 text,
                 version: 1,
                 selections: selection.into_iter().collect(),
+                visible_lines: None,
             });
         });
         Ok(())
@@ -1944,8 +2527,8 @@ pub mod current {
                 | "muted"
         )
     }
-    /// Plain, Markdown and styled sets share the set-id namespace and the per-file limit: the last
-    /// call for a (set, path) replaces whichever kind was there.
+    /// Plain, Markdown, styled and actionable sets share the set-id namespace and the per-file
+    /// limit: the last call for a (set, path) replaces whichever kind was there.
     fn replace_decorations(
         s: &mut State,
         set: &str,
@@ -1956,22 +2539,50 @@ pub mod current {
             map.iter().filter(|((_, p), _)| p == path).map(|(_, i)| i.len()).sum()
         }
         let key = (set.to_owned(), path.to_owned());
-        let saved = (s.decorations.clone(), s.markdown_decorations.clone(), s.styled_decorations.clone());
+        let saved = (
+            s.decorations.clone(),
+            s.markdown_decorations.clone(),
+            s.styled_decorations.clone(),
+            s.actionable_decorations.clone(),
+            s.inline_labels.clone(),
+            s.font_decorations.clone(),
+            s.font_labels.clone(),
+        );
         s.decorations.remove(&key);
         s.markdown_decorations.remove(&key);
         s.styled_decorations.remove(&key);
+        s.actionable_decorations.remove(&key);
+        s.inline_labels.remove(&key);
+        s.font_decorations.remove(&key);
+        s.font_labels.remove(&key);
         insert(s, key);
         let names = (s.decorations.keys())
             .chain(s.markdown_decorations.keys())
             .chain(s.styled_decorations.keys())
+            .chain(s.actionable_decorations.keys())
+            .chain(s.inline_labels.keys())
+            .chain(s.font_decorations.keys())
+            .chain(s.font_labels.keys())
             .map(|(set, _)| set)
             .collect::<BTreeSet<_>>()
             .len();
         let count = per_file(&s.decorations, path)
             + per_file(&s.markdown_decorations, path)
-            + per_file(&s.styled_decorations, path);
+            + per_file(&s.styled_decorations, path)
+            + per_file(&s.actionable_decorations, path)
+            + per_file(&s.inline_labels, path)
+            + per_file(&s.font_decorations, path)
+            + per_file(&s.font_labels, path);
         if set.is_empty() || set.len() > 128 || names > 50 || count > 10_000 {
-            (s.decorations, s.markdown_decorations, s.styled_decorations) = saved;
+            (
+                s.decorations,
+                s.markdown_decorations,
+                s.styled_decorations,
+                s.actionable_decorations,
+                s.inline_labels,
+                s.font_decorations,
+                s.font_labels,
+            ) = saved;
             return Err(Error::Invalid("decoration limit".into()));
         }
         Ok(())
@@ -2026,12 +2637,146 @@ pub mod current {
             })
         })
     }
+    /// The host's checks, except that the commands are declared (the mock has no manifest).
+    pub fn set_actionable_decorations(path: &str, set: &str, items: &[ActionableDecoration]) -> Result<(), Error> {
+        with(|s| {
+            require(s, "project.read")?;
+            let path = decoration_path(s, path)?;
+            let mut kept = Vec::new();
+            for item in items {
+                let mut item = item.clone();
+                if let Some(c) = &mut item.colors {
+                    c.foreground = c.foreground.as_deref().map(color).transpose()?;
+                    c.background = c.background.as_deref().map(color).transpose()?;
+                }
+                item.colors = item.colors.filter(|c| c.foreground.is_some() || c.background.is_some());
+                check_card_actions(&item.actions)?;
+                if style(&item.style) || (item.style.is_empty() && item.colors.is_some()) {
+                    kept.push(item);
+                }
+            }
+            replace_decorations(s, set, &path, |s, key| {
+                s.actionable_decorations.insert(key, kept);
+            })
+        })
+    }
+    /// The host's checks: labels are 1-8 characters on one line, colors as for styled items.
+    pub fn set_inline_labels(path: &str, set: &str, items: &[InlineLabel]) -> Result<(), Error> {
+        with(|s| {
+            require(s, "project.read")?;
+            let path = decoration_path(s, path)?;
+            let mut kept = Vec::new();
+            for item in items {
+                let mut item = item.clone();
+                let n = item.text.chars().count();
+                if !(1..=8).contains(&n)
+                    || item.text.trim().is_empty()
+                    || item.text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+                {
+                    return Err(Error::Invalid("a label is 1-8 characters on one line".into()));
+                }
+                if let Some(c) = &mut item.colors {
+                    c.foreground = c.foreground.as_deref().map(color).transpose()?;
+                    c.background = c.background.as_deref().map(color).transpose()?;
+                }
+                item.colors = item.colors.filter(|c| c.foreground.is_some() || c.background.is_some());
+                kept.push(item);
+            }
+            replace_decorations(s, set, &path, |s, key| {
+                s.inline_labels.insert(key, kept);
+            })
+        })
+    }
+    fn font(font: &mut Option<DecorationFont>) -> Result<(), Error> {
+        if let Some(f) = font {
+            if let Some(size) = f.size_percent
+                && !(50..=200).contains(&size)
+            {
+                return Err(Error::Invalid("decoration font size must be 50-200 percent".into()));
+            }
+            if f.family.is_none() && f.size_percent.is_none() && f.weight.is_none() && f.style.is_none() {
+                *font = None;
+            }
+        }
+        Ok(())
+    }
+    pub fn set_font_decorations(path: &str, set: &str, items: &[FontDecoration]) -> Result<(), Error> {
+        with(|s| {
+            require(s, "project.read")?;
+            let path = decoration_path(s, path)?;
+            let mut kept = Vec::new();
+            for item in items {
+                let mut item = item.clone();
+                if let Some(c) = &mut item.colors {
+                    c.foreground = c.foreground.as_deref().map(color).transpose()?;
+                    c.background = c.background.as_deref().map(color).transpose()?;
+                }
+                item.colors = item.colors.filter(|c| c.foreground.is_some() || c.background.is_some());
+                check_card_actions(&item.actions)?;
+                font(&mut item.font)?;
+                if style(&item.style) || (item.style.is_empty() && (item.colors.is_some() || item.font.is_some())) {
+                    kept.push(item);
+                }
+            }
+            replace_decorations(s, set, &path, |s, key| {
+                s.font_decorations.insert(key, kept);
+            })
+        })
+    }
+    pub fn set_font_labels(path: &str, set: &str, items: &[FontInlineLabel]) -> Result<(), Error> {
+        with(|s| {
+            require(s, "project.read")?;
+            let path = decoration_path(s, path)?;
+            let mut kept = Vec::new();
+            for item in items {
+                let mut item = item.clone();
+                let n = item.text.chars().count();
+                if !(1..=8).contains(&n)
+                    || item.text.trim().is_empty()
+                    || item.text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+                {
+                    return Err(Error::Invalid("a label is 1-8 characters on one line".into()));
+                }
+                if let Some(c) = &mut item.colors {
+                    c.foreground = c.foreground.as_deref().map(color).transpose()?;
+                    c.background = c.background.as_deref().map(color).transpose()?;
+                }
+                item.colors = item.colors.filter(|c| c.foreground.is_some() || c.background.is_some());
+                font(&mut item.font)?;
+                kept.push(item);
+            }
+            replace_decorations(s, set, &path, |s, key| {
+                s.font_labels.insert(key, kept);
+            })
+        })
+    }
+    fn check_card_actions(actions: &[CardAction]) -> Result<(), Error> {
+        if actions.len() > 8 {
+            return Err(Error::Invalid("at most 8 actions per decoration".into()));
+        }
+        for a in actions {
+            if a.label.is_empty() || a.label.len() > 64 || a.label.chars().any(char::is_control) {
+                return Err(Error::Invalid("action label must be 1-64 bytes without control characters".into()));
+            }
+            if a.tooltip.as_ref().is_some_and(|t| t.len() > 256) {
+                return Err(Error::Invalid("action tooltip is at most 256 bytes".into()));
+            }
+            if a.argument.as_ref().is_some_and(|s| s.len() > 4096) {
+                return Err(Error::Invalid("action argument is at most 4 KiB".into()));
+            }
+        }
+        Ok(())
+    }
     pub fn clear_decorations(set: &str) -> Result<(), Error> {
         with(|s| {
             require(s, "project.read")?;
             s.decorations.retain(|(id, _), _| id != set);
             s.markdown_decorations.retain(|(id, _), _| id != set);
             s.styled_decorations.retain(|(id, _), _| id != set);
+            s.actionable_decorations.retain(|(id, _), _| id != set);
+            s.inline_labels.retain(|(id, _), _| id != set);
+            s.font_decorations.retain(|(id, _), _| id != set);
+            s.font_labels.retain(|(id, _), _| id != set);
             Ok(())
         })
     }
@@ -2215,6 +2960,21 @@ pub mod current {
         })
     }
 
+    pub fn vcs_mark_resolved(p: &ProjectRes, path: &str) -> Result<(), Error> {
+        with(|s| {
+            require(s, "vcs.write")?;
+            if s.restricted {
+                return Err(Error::Failed("project is in Restricted Mode".into()));
+            }
+            let rel = rel_in_root(p, path)?.to_owned();
+            if !s.conflicts.remove(&rel) {
+                return Err(Error::Invalid(format!("{path} is not in conflict")));
+            }
+            s.resolved.push(rel);
+            Ok(())
+        })
+    }
+
     pub fn vcs_remotes(_: &ProjectRes) -> Result<Vec<(String, String)>, Error> {
         with(|s| {
             require(s, "vcs.read")?;
@@ -2372,11 +3132,17 @@ pub mod current {
     pub fn subscribe(kind: EventKind) -> Result<(), Error> {
         with(|s| {
             let cap = match kind {
-                EventKind::ActionPerformed | EventKind::InputModeChanged => Some("events.input"),
+                EventKind::ActionPerformed | EventKind::InputModeChanged | EventKind::InputMethodChanged => {
+                    Some("events.input")
+                }
+                EventKind::RunOutput => Some("run.output"),
+                EventKind::AgentLimitsChanged => Some("agents.limits"),
                 EventKind::Scheduled
+                | EventKind::RunStarted
                 | EventKind::RunExited
                 | EventKind::TerminalExited
-                | EventKind::ContentTabAction => None,
+                | EventKind::ContentTabAction
+                | EventKind::DiffReviewAction => None,
                 _ => Some("events"),
             };
             if let Some(cap) = cap {
@@ -2397,6 +3163,28 @@ pub mod current {
         with(|s| {
             s.path_subscriptions.remove(kind.name());
             s.subscriptions.remove(&kind);
+        });
+    }
+
+    pub fn schedule(id: &str, after_ms: u32) -> Result<(), Error> {
+        with(|s| {
+            if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
+                return Err(Error::Invalid("timer id must be 1-128 bytes without control characters".into()));
+            }
+            if !(250..=86_400_000).contains(&after_ms) {
+                return Err(Error::Invalid("a timer fires 250 ms to 86400000 ms from now".into()));
+            }
+            if !s.timers.contains_key(id) && s.timers.len() >= 16 {
+                return Err(Error::Invalid("at most 16 timers may be pending: cancel one first".into()));
+            }
+            s.timers.insert(id.to_owned(), after_ms);
+            Ok(())
+        })
+    }
+
+    pub fn cancel_schedule(id: &str) {
+        with(|s| {
+            s.timers.remove(id);
         });
     }
 
@@ -2445,6 +3233,58 @@ pub mod current {
             || name.get(.."sec-websocket-".len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case("sec-websocket-"))
     }
 
+    fn encode_form_secret(input: &str, standard: bool) -> String {
+        use std::fmt::Write;
+        let mut out = String::with_capacity(input.len());
+        for byte in input.bytes() {
+            match byte {
+                b' ' if standard => out.push('+'),
+                b'*' if standard => out.push('*'),
+                b'~' if !standard => out.push('~'),
+                b'-' | b'_' | b'.' => out.push(byte as char),
+                byte if byte.is_ascii_alphanumeric() => out.push(byte as char),
+                byte => {
+                    let _ = write!(&mut out, "%{byte:02X}");
+                }
+            }
+        }
+        out
+    }
+
+    fn json_escape_non_ascii(input: &str, uppercase: bool) -> String {
+        use std::fmt::Write;
+        let mut output = String::with_capacity(input.len());
+        for character in input.chars() {
+            if character.is_ascii() {
+                output.push(character);
+            } else {
+                for unit in character.encode_utf16(&mut [0; 2]) {
+                    if uppercase {
+                        let _ = write!(output, "\\u{unit:04X}");
+                    } else {
+                        let _ = write!(output, "\\u{unit:04x}");
+                    }
+                }
+            }
+        }
+        output
+    }
+
+    fn redact_fetch_echoes(bytes: &[u8], patterns: &[(String, String)]) -> Vec<u8> {
+        let mut rest = bytes;
+        let mut out = Vec::with_capacity(bytes.len());
+        while let Some((first, tail)) = rest.split_first() {
+            if let Some((value, placeholder)) = patterns.iter().find(|(value, _)| rest.starts_with(value.as_bytes())) {
+                out.extend_from_slice(placeholder.as_bytes());
+                rest = &rest[value.len()..];
+            } else {
+                out.push(*first);
+                rest = tail;
+            }
+        }
+        out
+    }
+
     pub fn fetch(req: &HttpRequest) -> Result<HttpResponse, Error> {
         with(|s| {
             let host = net_host(&req.url).ok_or_else(|| Error::Invalid(format!("{:?} is not a URL", req.url)))?;
@@ -2462,23 +3302,165 @@ pub mod current {
             }) {
                 return Err(Error::Denied(cap));
             }
+            const MAX_REQUEST_BODY: usize = 8 << 20;
             let mut sent = req.clone();
-            for (_, value) in &mut sent.headers {
-                while let Some(i) = value.find("{{secret:") {
+            if sent.body.as_ref().is_some_and(|b| b.len() > MAX_REQUEST_BODY) {
+                return Err(Error::Invalid("request body larger than 8 MiB".into()));
+            }
+            let mut used = BTreeMap::new();
+            let mut fill = |input: &str, encode_form: bool, max_len: Option<usize>| -> Result<String, Error> {
+                let mut out = String::with_capacity(input.len().min(max_len.unwrap_or(usize::MAX)));
+                let push_bounded = |buf: &mut String, piece: &str| -> Result<(), Error> {
+                    if let Some(limit) = max_len
+                        && buf.len().saturating_add(piece.len()) > limit
+                    {
+                        return Err(Error::Invalid("request body larger than 8 MiB after secret expansion".into()));
+                    }
+                    buf.push_str(piece);
+                    Ok(())
+                };
+                let mut rest = input;
+                while let Some(i) = rest.find("{{secret:") {
                     require(s, "secrets")?;
-                    let end = value[i..].find("}}").ok_or_else(|| Error::Invalid("unterminated secret".into()))? + i;
-                    let name = value[i + 9..end].to_owned();
+                    push_bounded(&mut out, &rest[..i])?;
+                    let after = &rest[i + 9..];
+                    let end = after.find("}}").ok_or_else(|| Error::Invalid("unterminated secret".into()))?;
+                    let name = &after[..end];
                     let secret =
-                        s.secrets.get(&name).cloned().ok_or_else(|| Error::NotFound(format!("secret {name:?}")))?;
-                    value.replace_range(i..end + 2, &secret);
+                        s.secrets.get(name).cloned().ok_or_else(|| Error::NotFound(format!("secret {name:?}")))?;
+                    if let Some(limit) = max_len
+                        && out.len().saturating_add(secret.len()) > limit
+                    {
+                        return Err(Error::Invalid("request body larger than 8 MiB after secret expansion".into()));
+                    }
+                    used.entry(name.to_owned()).or_insert_with(|| secret.clone());
+                    if encode_form {
+                        push_bounded(&mut out, &encode_form_secret(&secret, false))?;
+                    } else {
+                        push_bounded(&mut out, &secret)?;
+                    }
+                    rest = &after[end + 2..];
                 }
+                push_bounded(&mut out, rest)?;
+                Ok(out)
+            };
+            for (_, value) in &mut sent.headers {
+                *value = fill(value, false, None)?;
+            }
+            if let Some(body) = sent.body.as_mut()
+                && let Ok(text) = std::str::from_utf8(body)
+                && text.contains("{{secret:")
+            {
+                let is_form = sent.headers.iter().any(|(name, value)| {
+                    name.eq_ignore_ascii_case("content-type")
+                        && value
+                            .split(';')
+                            .next()
+                            .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/x-www-form-urlencoded"))
+                });
+                let filled = fill(text, is_form, Some(MAX_REQUEST_BODY))?;
+                *body = filled.into_bytes();
+                sent.headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-length"));
             }
             s.requests.push(sent.clone());
-            match &s.net {
-                Some(handler) => handler(&sent),
-                None => Err(Error::Failed("no network in the mock (MockHost::on_fetch)".into())),
+            let handler =
+                s.net.as_ref().ok_or_else(|| Error::Failed("no network in the mock (MockHost::on_fetch)".into()))?;
+            let response = handler(&sent);
+            let mut patterns = Vec::new();
+            for (name, value) in used {
+                if !value.is_empty() {
+                    let placeholder = format!("{{{{secret:{name}}}}}");
+                    let escaped = serde_json::Value::String(value.clone()).to_string();
+                    let escaped = &escaped[1..escaped.len() - 1];
+                    for pattern in [
+                        encode_form_secret(&value, false),
+                        encode_form_secret(&value, true),
+                        json_escape_non_ascii(escaped, false),
+                        json_escape_non_ascii(escaped, true),
+                        escaped.to_owned(),
+                        value,
+                    ] {
+                        patterns.push((pattern, placeholder.clone()));
+                    }
+                }
             }
+            if patterns.is_empty() {
+                return response;
+            }
+            patterns.sort_by_key(|(value, _)| std::cmp::Reverse(value.len()));
+            let mut response = response.map_err(|_| Error::Failed("HTTP request using secrets failed".into()))?;
+            response.body = redact_fetch_echoes(&response.body, &patterns);
+            for (name, value) in &mut response.headers {
+                *name = String::from_utf8_lossy(&redact_fetch_echoes(name.as_bytes(), &patterns)).into_owned();
+                *value = String::from_utf8_lossy(&redact_fetch_echoes(value.as_bytes(), &patterns)).into_owned();
+            }
+            Ok(response)
         })
+    }
+
+    pub struct PendingResponseRes {
+        id: u64,
+        owner: Rc<RefCell<State>>,
+    }
+    impl Drop for PendingResponseRes {
+        fn drop(&mut self) {
+            self.owner.borrow_mut().started.remove(&self.id);
+        }
+    }
+    /// Checked and answered like `fetch` when it starts; the outcome waits for
+    /// `MockHost::finish_fetches`.
+    pub fn start_fetch(req: &HttpRequest, timer: Option<&str>) -> Result<PendingResponseRes, Error> {
+        let pending = with(|s| s.started.values().filter(|f| !matches!(f, StartedFetch::Gone(_))).count());
+        if pending >= 8 {
+            return Err(Error::Invalid(
+                "at most eight started requests may be pending per plugin: poll or cancel one first".into(),
+            ));
+        }
+        if timer.is_some_and(|id| id.is_empty() || id.len() > 128 || id.chars().any(char::is_control)) {
+            return Err(Error::Invalid("timer id must be 1-128 bytes without control characters".into()));
+        }
+        let sent = with(|s| s.requests.len());
+        let outcome = fetch(req);
+        // Refused before anything was sent: fails at start, like the IDE.
+        if with(|s| s.requests.len()) == sent
+            && let Err(error) = outcome
+        {
+            return Err(error);
+        }
+        with(|s| {
+            s.next_started += 1;
+            let id = s.next_started;
+            s.started.insert(id, StartedFetch::Running { outcome, timer: timer.map(str::to_owned) });
+            let owner = CURRENT.with(|c| c.borrow().as_ref().unwrap().clone());
+            Ok(PendingResponseRes { id, owner })
+        })
+    }
+    pub fn pending_response_id(p: &PendingResponseRes) -> u64 {
+        p.id
+    }
+    pub fn pending_response_poll(p: &PendingResponseRes) -> Option<Result<HttpResponse, Error>> {
+        let mut s = p.owner.borrow_mut();
+        let started = s.started.get_mut(&p.id)?;
+        match started {
+            StartedFetch::Running { .. } => None,
+            StartedFetch::Finished(_) => {
+                let StartedFetch::Finished(outcome) = std::mem::replace(
+                    started,
+                    StartedFetch::Gone(Error::Invalid("the outcome of this request was already taken".into())),
+                ) else {
+                    unreachable!()
+                };
+                Some(outcome)
+            }
+            StartedFetch::Gone(error) => Some(Err(error.clone())),
+        }
+    }
+    pub fn pending_response_cancel(p: &PendingResponseRes) {
+        if let Some(started @ (StartedFetch::Running { .. } | StartedFetch::Finished(_))) =
+            p.owner.borrow_mut().started.get_mut(&p.id)
+        {
+            *started = StartedFetch::Gone(Error::Cancelled);
+        }
     }
 
     pub struct ResponseStreamRes {
@@ -2566,6 +3548,7 @@ pub mod current {
                     project: project.root.clone(),
                     request,
                     sent: Vec::new(),
+                    sent_text: Vec::new(),
                     incoming: VecDeque::new(),
                     closed: false,
                 },
@@ -2585,6 +3568,18 @@ pub mod current {
                 .filter(|socket| !socket.closed)
                 .ok_or_else(|| Error::NotFound("WebSocket connection".into()))?;
             socket.sent.push(bytes.to_vec());
+            Ok(())
+        })
+    }
+
+    pub fn websocket_send_text(connection: &WebSocketRes, text: &str) -> Result<(), Error> {
+        with(|s| {
+            let socket = s
+                .websockets
+                .get_mut(connection)
+                .filter(|socket| !socket.closed)
+                .ok_or_else(|| Error::NotFound("WebSocket connection".into()))?;
+            socket.sent_text.push(text.into());
             Ok(())
         })
     }
@@ -2640,17 +3635,25 @@ pub mod current {
         }
     }
     pub fn begin_loopback(path: &str) -> Result<LoopbackRes, Error> {
+        begin_loopback_port(path, 0)
+    }
+    pub fn begin_loopback_port(path: &str, port: u16) -> Result<LoopbackRes, Error> {
+        if port != 0 && port < 1024 {
+            return Err(Error::Invalid("loopback port must be 0 or 1024..=65535".into()));
+        }
         with(|s| {
             if s.loopbacks.len() >= 2 {
                 return Err(Error::Invalid("at most two loopbacks".into()));
             }
             s.next_loopback += 1;
             s.loopbacks.insert(s.next_loopback);
-            Ok(LoopbackRes {
-                id: s.next_loopback,
-                owner: CURRENT.with(|c| c.borrow().as_ref().unwrap().clone()),
-                uri: format!("http://127.0.0.1:{}/{}", 49152 + s.next_loopback, path.trim_start_matches('/')),
-            })
+            let clean = path.trim_start_matches('/');
+            let uri = if port == 0 {
+                format!("http://127.0.0.1:{}/{clean}", 49152 + s.next_loopback)
+            } else {
+                format!("http://localhost:{port}/{clean}")
+            };
+            Ok(LoopbackRes { id: s.next_loopback, owner: CURRENT.with(|c| c.borrow().as_ref().unwrap().clone()), uri })
         })
     }
     pub fn loopback_uri(l: &LoopbackRes) -> String {
@@ -2698,6 +3701,22 @@ pub mod current {
         with(|s| s.refreshed.push(view.into()))
     }
 
+    pub fn refresh_project_view(view_id: &str, directory: Option<&str>) -> Result<(), Error> {
+        with(|s| {
+            require(s, "project.read")?;
+            s.project_view_refreshes.push((view_id.into(), directory.map(str::to_owned)));
+            Ok(())
+        })
+    }
+
+    pub fn select_in_project_view(view_id: &str, path: &str, focus: Option<bool>) -> Result<(), Error> {
+        with(|s| {
+            require(s, "project.read")?;
+            s.project_view_selections.push((view_id.into(), path.into(), focus.unwrap_or(true)));
+            Ok(())
+        })
+    }
+
     pub fn post_view_message(view: &str, message: &str) -> Result<(), Error> {
         with(|s| s.view_messages.push((view.into(), message.into())));
         Ok(())
@@ -2719,6 +3738,67 @@ pub mod current {
                 ))
                 .cloned()
                 .ok_or_else(|| Error::NotFound("no connected table".into()))
+        })
+    }
+    pub fn database_connected_sources(project: &ProjectRes) -> Result<Vec<ConnectedDataSource>, Error> {
+        with(|s| {
+            require(s, "database.schema")?;
+            if s.restricted {
+                return Err(Error::Denied("project is not trusted".into()));
+            }
+            Ok(s.database_connected_sources.get(&project.root).cloned().unwrap_or_default())
+        })
+    }
+    pub fn database_list_schemas(project: &ProjectRes, source_id: &str) -> Result<Vec<String>, Error> {
+        with(|s| {
+            require(s, "database.schema")?;
+            if s.restricted {
+                return Err(Error::Denied("project is not trusted".into()));
+            }
+            s.database_schema_names
+                .get(&(project.root.clone(), source_id.into()))
+                .cloned()
+                .ok_or_else(|| Error::Invalid("Connect the data source in the Database tool window first".into()))
+        })
+    }
+    pub fn database_list_tables(
+        project: &ProjectRes,
+        source_id: &str,
+        schema: &str,
+    ) -> Result<Vec<DatabaseTableSummary>, Error> {
+        with(|s| {
+            require(s, "database.schema")?;
+            if s.restricted {
+                return Err(Error::Denied("project is not trusted".into()));
+            }
+            s.database_tables
+                .get(&(project.root.clone(), source_id.into(), schema.into()))
+                .cloned()
+                .ok_or_else(|| Error::Invalid("Connect the data source in the Database tool window first".into()))
+        })
+    }
+    pub fn database_execute_query(
+        project: &ProjectRes,
+        source_id: &str,
+        sql: &str,
+        max_rows: Option<u32>,
+    ) -> Result<DatabaseQueryResult, Error> {
+        with(|s| {
+            require(s, "database.query")?;
+            if s.restricted {
+                return Err(Error::Denied("project is not trusted".into()));
+            }
+            let mut res = s
+                .database_query_results
+                .get(&(project.root.clone(), source_id.into(), sql.into()))
+                .cloned()
+                .ok_or_else(|| Error::Invalid("Connect the data source in the Database tool window first".into()))?;
+            let cap = max_rows.unwrap_or(100).clamp(1, 1000) as usize;
+            if res.rows.len() > cap {
+                res.rows.truncate(cap);
+                res.has_more = true;
+            }
+            Ok(res)
         })
     }
     pub fn database_upsert(project: &ProjectRes, source: &PluginDataSource) -> Result<(), Error> {
@@ -2785,6 +3865,36 @@ pub mod current {
             Ok(())
         })
     }
+    pub fn database_open_console(
+        project: &ProjectRes,
+        source_id: &str,
+        sql: Option<&str>,
+        schema: Option<&str>,
+    ) -> Result<(), Error> {
+        with(|s| {
+            require(s, "database.schema")?;
+            if s.restricted {
+                return Err(Error::Denied("project is not trusted".into()));
+            }
+            s.opened_db_consoles.push((
+                project.root.clone(),
+                source_id.into(),
+                sql.map(str::to_owned),
+                schema.map(str::to_owned),
+            ));
+            Ok(())
+        })
+    }
+    pub fn database_open_table_data(project: &ProjectRes, table: &DatabaseTableRef) -> Result<(), Error> {
+        with(|s| {
+            require(s, "database.query")?;
+            if s.restricted {
+                return Err(Error::Denied("project is not trusted".into()));
+            }
+            s.opened_db_tables.push((project.root.clone(), table.clone()));
+            Ok(())
+        })
+    }
     /// The host's rule: only a server's own methods, none of LSP's.
     fn lsp_method_allowed(method: &str) -> bool {
         const LSP: [&str; 14] = [
@@ -2835,6 +3945,75 @@ pub mod current {
             answer.ok_or_else(|| Error::Failed(format!("{server}: method not found: {method}")))
         })
     }
+    pub fn lsp_definition(project: &ProjectRes, path: &str, at: Position) -> Result<Vec<Location>, Error> {
+        with(|s| {
+            require(s, "code.semantics")?;
+            if s.restricted {
+                return Err(Error::Denied("project is not trusted".into()));
+            }
+            Ok(s.lsp_definitions
+                .get(&(project.root.clone(), path.into(), at.line, at.character))
+                .cloned()
+                .unwrap_or_default())
+        })
+    }
+    pub fn lsp_type_definition(project: &ProjectRes, path: &str, at: Position) -> Result<Vec<Location>, Error> {
+        with(|s| {
+            require(s, "code.semantics")?;
+            if s.restricted {
+                return Err(Error::Denied("project is not trusted".into()));
+            }
+            Ok(s.lsp_type_definitions
+                .get(&(project.root.clone(), path.into(), at.line, at.character))
+                .cloned()
+                .unwrap_or_default())
+        })
+    }
+    pub fn lsp_implementations(project: &ProjectRes, path: &str, at: Position) -> Result<Vec<Location>, Error> {
+        with(|s| {
+            require(s, "code.semantics")?;
+            if s.restricted {
+                return Err(Error::Denied("project is not trusted".into()));
+            }
+            Ok(s.lsp_implementations
+                .get(&(project.root.clone(), path.into(), at.line, at.character))
+                .cloned()
+                .unwrap_or_default())
+        })
+    }
+    pub fn lsp_references(project: &ProjectRes, path: &str, at: Position, limit: u32) -> Result<Vec<Location>, Error> {
+        with(|s| {
+            require(s, "code.semantics")?;
+            if s.restricted {
+                return Err(Error::Denied("project is not trusted".into()));
+            }
+            let mut out = s
+                .lsp_references
+                .get(&(project.root.clone(), path.into(), at.line, at.character))
+                .cloned()
+                .unwrap_or_default();
+            out.truncate(limit as usize);
+            Ok(out)
+        })
+    }
+    pub fn lsp_hover_info(project: &ProjectRes, path: &str, at: Position) -> Result<Option<String>, Error> {
+        with(|s| {
+            require(s, "code.semantics")?;
+            if s.restricted {
+                return Err(Error::Denied("project is not trusted".into()));
+            }
+            Ok(s.lsp_hovers.get(&(project.root.clone(), path.into(), at.line, at.character)).cloned())
+        })
+    }
+    pub fn lsp_document_symbols(project: &ProjectRes, path: &str) -> Result<Vec<SymbolInfo>, Error> {
+        with(|s| {
+            require(s, "code.semantics")?;
+            if s.restricted {
+                return Err(Error::Denied("project is not trusted".into()));
+            }
+            Ok(s.lsp_document_symbols.get(&(project.root.clone(), path.into())).cloned().unwrap_or_default())
+        })
+    }
     /// The module roots matching `module` (`group:artifact`, or a Gradle path) and what is
     /// under them, with `parent` renumbered.
     pub fn build_dependencies(_project: &ProjectRes, module: Option<&str>) -> Result<Vec<DependencyNode>, Error> {
@@ -2875,6 +4054,116 @@ pub mod current {
             }
         })
     }
+    pub fn build_sdks(_project: &ProjectRes, kind: Option<&str>) -> Result<Vec<SdkInfo>, Error> {
+        const VALID_KINDS: [&str; 14] = [
+            "jdk",
+            "maven",
+            "python",
+            "node",
+            "php",
+            "package-manager",
+            "rust",
+            "go",
+            "typescript",
+            "ruby",
+            "zig",
+            "dotnet",
+            "flutter",
+            "xcode",
+        ];
+        if let Some(k) = kind
+            && !VALID_KINDS.contains(&k)
+        {
+            return Err(Error::Invalid(format!("unknown SDK kind `{k}`")));
+        }
+        with(|s| {
+            require(s, "build.read")?;
+            if s.restricted {
+                return Err(Error::Denied("project is not trusted".into()));
+            }
+            Ok(s.sdks.iter().filter(|sdk| kind.is_none_or(|k| sdk.kind == k)).cloned().collect())
+        })
+    }
+    pub fn set_project_structure(_project: &ProjectRes, structure: &ProjectStructure) -> Result<(), Error> {
+        with(|s| {
+            require(s, "project.structure")?;
+            if s.restricted {
+                return Err(Error::Denied("project is not trusted".into()));
+            }
+            s.project_structure = (*structure != ProjectStructure::default()).then(|| structure.clone());
+            Ok(())
+        })
+    }
+    /// Checks the names only: the host also refuses files that are missing or not readable.
+    pub fn set_script_libraries(_project: &ProjectRes, libraries: &ScriptLibraries) -> Result<(), Error> {
+        with(|s| {
+            require(s, "project.structure")?;
+            if s.restricted {
+                return Err(Error::Denied("project is not trusted".into()));
+            }
+            for file in &libraries.files {
+                check_absolute(file)?;
+                if !(file.ends_with(".d.ts") || file.ends_with(".js")) {
+                    return Err(Error::Invalid(format!("{file}: not a .d.ts or .js file")));
+                }
+            }
+            s.script_libraries = (*libraries != ScriptLibraries::default()).then(|| libraries.clone());
+            Ok(())
+        })
+    }
+    pub fn build_artifacts(_project: &ProjectRes) -> Result<Vec<ArtifactInfo>, Error> {
+        with(|s| {
+            require(s, "build.read")?;
+            if s.restricted {
+                return Err(Error::Denied("project is not trusted".into()));
+            }
+            Ok(s.artifacts.clone())
+        })
+    }
+    pub fn build_maven_projects(_project: &ProjectRes) -> Result<Vec<MavenProjectInfo>, Error> {
+        with(|s| {
+            require(s, "build.read")?;
+            if s.restricted {
+                return Err(Error::Denied("project is not trusted".into()));
+            }
+            Ok(s.maven_projects.clone())
+        })
+    }
+    pub fn build_maven_dependencies(_project: &ProjectRes, pom: &str) -> Result<Vec<MavenDependencyNode>, Error> {
+        with(|s| {
+            require(s, "build.read")?;
+            if s.restricted {
+                return Err(Error::Denied("project is not trusted".into()));
+            }
+            s.maven_dependencies
+                .get(pom)
+                .cloned()
+                .ok_or_else(|| Error::NotFound(format!("no Maven module `{pom}` in this project")))
+        })
+    }
+    pub fn reload_maven() -> Result<(), Error> {
+        with(|s| {
+            require(s, "build.run")?;
+            if s.restricted {
+                return Err(Error::Denied("project is not trusted".into()));
+            }
+            s.maven_reloads += 1;
+            Ok(())
+        })
+    }
+    pub fn run_maven(request: &MavenRunRequest) -> Result<(), Error> {
+        with(|s| {
+            require(s, "build.run")?;
+            if s.restricted {
+                return Err(Error::Denied("project is not trusted".into()));
+            }
+            if request.pom.trim().is_empty() || request.goals.is_empty() {
+                return Err(Error::Invalid("invalid Maven run request".into()));
+            }
+            s.maven_runs.push(request.clone());
+            Ok(())
+        })
+    }
     pub fn lsp_notify(_project: &ProjectRes, server: &str, method: &str, params: Option<&str>) -> Result<(), Error> {
         with(|s| {
             let message = lsp_message(s, server, method, params)?;
@@ -2899,6 +4188,24 @@ pub mod current {
             let id = format!("mock-agent-task-{}", s.agent_forks.len());
             s.agent_forks.push((agent.into(), session_id.into(), cwd.into()));
             Ok(id)
+        })
+    }
+    pub fn start_agent_task(task: &NewTask) -> Result<String, Error> {
+        with(|s| {
+            require(s, "agents")?;
+            let id = format!("mock-agent-task-{}", s.agent_tasks.len());
+            s.agent_tasks.push(task.clone());
+            Ok(id)
+        })
+    }
+    pub fn agent_usage_limits(provider: &str) -> Result<Vec<AgentUsageLimit>, Error> {
+        with(|s| {
+            require(s, "agents.limits")?;
+            let provider = provider.trim();
+            if provider.is_empty() {
+                return Err(Error::Invalid("provider must not be empty".into()));
+            }
+            Ok(s.agent_limits.get(provider).cloned().unwrap_or_default())
         })
     }
 
@@ -2993,6 +4300,49 @@ pub mod current {
             Ok(id)
         })
     }
+    pub fn stop_run(id: &str) -> Result<(), Error> {
+        with(|s| {
+            if !s.configuration_runs.iter().any(|(run_id, ..)| run_id == id) {
+                return Err(Error::NotFound(format!("no active run `{id}`")));
+            }
+            s.stopped_runs.push(id.to_owned());
+            Ok(())
+        })
+    }
+    pub fn upsert_run_configuration(draft: &crate::RunConfigDraft) -> Result<String, Error> {
+        with(|s| {
+            if draft.name.trim().is_empty() || draft.type_id.trim().is_empty() {
+                return Err(Error::Invalid("configuration name and type_id are required".into()));
+            }
+            let id = draft
+                .id
+                .clone()
+                .unwrap_or_else(|| format!("plugin:mock:{}:{}", draft.type_id, s.saved_run_configs.len() + 1));
+            s.saved_run_configs.insert(id.clone(), draft.clone());
+            Ok(id)
+        })
+    }
+    pub fn open_edit_configurations(config_id: Option<&str>) -> Result<(), Error> {
+        with(|s| {
+            s.opened_edit_configs.push(config_id.map(str::to_owned));
+            Ok(())
+        })
+    }
+    pub fn refresh_run_configurations(project: Option<&ProjectRes>) -> Result<(), Error> {
+        with(|s| {
+            if s.restricted {
+                return Err(Error::Denied("project is not trusted".into()));
+            }
+            if let Some(p) = project {
+                let cur_gen = s.project_generations.get(&p.root).copied().unwrap_or(1);
+                if p.generation < cur_gen {
+                    return Err(Error::Stale);
+                }
+            }
+            s.refreshed_run_configurations.push(project.map(|p| p.root.clone()));
+            Ok(())
+        })
+    }
     pub fn open_terminal_session(key: &str, title: &str, cmd: &crate::host::Command) -> Result<String, Error> {
         command_env(cmd)?;
         with(|s| {
@@ -3043,20 +4393,331 @@ pub mod current {
         });
         Ok(())
     }
+
+    fn validate_web_tab_icon(icon: &str, allow_empty: bool) -> Result<(), Error> {
+        if allow_empty && icon.is_empty() {
+            return Ok(());
+        }
+        if icon.trim().is_empty() || icon.chars().any(char::is_control) {
+            return Err(Error::Invalid(
+                "web tab icon must be a non-empty built-in icon name or relative package .svg path".into(),
+            ));
+        }
+        if icon.contains('/') || icon.contains('\\') || icon.contains('.') || icon.contains(':') {
+            if icon.len() > 256 || !icon.ends_with(".svg") || icon.contains('\\') || icon.contains(':') {
+                return Err(Error::Invalid(
+                    "web tab icon must be a built-in icon name or a relative package .svg path".into(),
+                ));
+            }
+            let path = std::path::Path::new(icon);
+            if path.as_os_str().is_empty() || !path.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+                return Err(Error::Invalid("web tab icon must be a relative path inside the plugin".into()));
+            }
+            return Ok(());
+        }
+        if icon.len() > 128 {
+            return Err(Error::Invalid("web tab icon is up to 128 bytes without control characters".into()));
+        }
+        Ok(())
+    }
+
+    /// Checks the shape of `icon-data`: a base64 `data:image/<png|jpeg|gif|webp>` URI of at most
+    /// 32 KiB whose bytes start with the declared format's signature. The host also decodes the
+    /// image and limits it to 256×256 px; the mock leaves that to the host.
+    fn validate_web_tab_icon_data(data_url: &str, allow_empty: bool) -> Result<(), Error> {
+        const MAX_DECODED_BYTES: usize = 32 << 10;
+        const SHAPE: &str = "web tab icon-data must be a data:image/<png|jpeg|gif|webp>;base64,... URI";
+        if allow_empty && data_url.is_empty() {
+            return Ok(());
+        }
+        let (signature, payload): (&[&[u8]], &str) = if let Some(p) = data_url.strip_prefix("data:image/png;base64,") {
+            (&[b"\x89PNG\r\n\x1a\n"], p)
+        } else if let Some(p) = data_url.strip_prefix("data:image/jpeg;base64,") {
+            (&[b"\xff\xd8\xff"], p)
+        } else if let Some(p) = data_url.strip_prefix("data:image/gif;base64,") {
+            (&[b"GIF87a", b"GIF89a"], p)
+        } else if let Some(p) = data_url.strip_prefix("data:image/webp;base64,") {
+            (&[b"RIFF"], p)
+        } else {
+            return Err(Error::Invalid(SHAPE.into()));
+        };
+        let bytes = payload.as_bytes();
+        let pad = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+        let valid = !bytes.is_empty()
+            && bytes.len().is_multiple_of(4)
+            && pad <= 2
+            && bytes[..bytes.len() - pad].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/');
+        if !valid || bytes.len() / 4 * 3 - pad > MAX_DECODED_BYTES {
+            return Err(Error::Invalid(format!(
+                "web tab icon-data must be valid base64 decoding to at most {} KiB",
+                MAX_DECODED_BYTES >> 10
+            )));
+        }
+        // The first 16 base64 characters decode to the first 12 bytes, enough for every signature.
+        let head = decode_base64_prefix(&payload[..payload.len().min(16)]);
+        let webp = !data_url.starts_with("data:image/webp") || head.get(8..12) == Some(b"WEBP".as_slice());
+        if !webp || !signature.iter().any(|s| head.starts_with(s)) {
+            return Err(Error::Invalid("web tab icon-data does not match its declared image type".into()));
+        }
+        Ok(())
+    }
+
+    fn decode_base64_prefix(text: &str) -> Vec<u8> {
+        let val = |c: u8| match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            _ => 63,
+        };
+        let mut out = Vec::new();
+        for chunk in text.as_bytes().as_chunks::<4>().0 {
+            let n = chunk.iter().filter(|&&c| c != b'=').fold(0u32, |n, &c| (n << 6) | u32::from(val(c)));
+            let n = n << (6 * chunk.iter().filter(|&&c| c == b'=').count());
+            out.extend_from_slice(&n.to_be_bytes()[1..]);
+        }
+        out
+    }
+
+    pub fn open_web_tab(tab: &crate::views::WebTab) -> Result<(), Error> {
+        if tab.tab_id.trim().is_empty()
+            || tab.tab_id.len() > 64
+            || tab.tab_id.chars().any(char::is_control)
+            || tab.key.trim().is_empty()
+            || tab.key.len() > 128
+            || tab.key.chars().any(char::is_control)
+            || tab.title.trim().is_empty()
+            || tab.title.len() > 256
+            || tab.title.chars().any(char::is_control)
+            || tab.params.as_deref().is_some_and(|p| p.len() > (256 << 10))
+            || tab
+                .badge_tooltip
+                .as_deref()
+                .is_some_and(|t| t.trim().is_empty() || t.len() > 128 || t.chars().any(char::is_control))
+        {
+            return Err(Error::Invalid("invalid web tab".into()));
+        }
+        if let Some(icon) = tab.icon.as_deref() {
+            validate_web_tab_icon(icon, false)?;
+        }
+        if let Some(icon_data) = tab.icon_data.as_deref() {
+            validate_web_tab_icon_data(icon_data, false)?;
+        }
+        with(|s| {
+            s.web_tabs.insert((tab.tab_id.clone(), tab.key.clone()), tab.clone());
+        });
+        Ok(())
+    }
+
+    pub fn update_web_tab(tab_id: &str, key: &str, patch: &crate::views::WebTabPatch) -> Result<(), Error> {
+        if tab_id.trim().is_empty()
+            || key.trim().is_empty()
+            || key.len() > 128
+            || key.chars().any(char::is_control)
+            || patch
+                .title
+                .as_deref()
+                .is_some_and(|t| t.trim().is_empty() || t.len() > 256 || t.chars().any(char::is_control))
+            || patch.params.as_deref().is_some_and(|p| p.len() > (256 << 10))
+            || patch.badge_tooltip.as_deref().is_some_and(|t| t.len() > 128 || t.chars().any(char::is_control))
+        {
+            return Err(Error::Invalid("invalid web tab patch".into()));
+        }
+        if let Some(icon) = patch.icon.as_deref() {
+            validate_web_tab_icon(icon, true)?;
+        }
+        if let Some(icon_data) = patch.icon_data.as_deref() {
+            validate_web_tab_icon_data(icon_data, true)?;
+        }
+        with(|s| {
+            s.web_tab_updates.push((tab_id.to_owned(), key.to_owned(), patch.clone()));
+            if let Some(tab) = s.web_tabs.get_mut(&(tab_id.to_owned(), key.to_owned())) {
+                if let Some(title) = &patch.title {
+                    tab.title = title.clone();
+                }
+                if let Some(icon) = &patch.icon {
+                    tab.icon = if icon.is_empty() { None } else { Some(icon.clone()) };
+                }
+                if let Some(icon_data) = &patch.icon_data {
+                    tab.icon_data = if icon_data.is_empty() { None } else { Some(icon_data.clone()) };
+                }
+                if let Some(params) = &patch.params {
+                    tab.params = if params.is_empty() { None } else { Some(params.clone()) };
+                }
+                if let Some(badge) = patch.badge {
+                    tab.badge = Some(badge);
+                    if badge == crate::views::TabBadge::None {
+                        s.web_tab_badge_texts.remove(&(tab_id.to_owned(), key.to_owned()));
+                    }
+                }
+                if let Some(tooltip) = &patch.badge_tooltip {
+                    tab.badge_tooltip = if tooltip.is_empty() { None } else { Some(tooltip.clone()) };
+                }
+            }
+        });
+        Ok(())
+    }
+
+    pub fn set_web_tab_badge(
+        tab_id: &str,
+        key: &str,
+        mut tone: crate::views::TabBadge,
+        text: Option<&str>,
+        tooltip: Option<&str>,
+    ) -> Result<(), Error> {
+        if tab_id.trim().is_empty()
+            || tab_id.len() > 64
+            || tab_id.chars().any(char::is_control)
+            || key.trim().is_empty()
+            || key.len() > 128
+            || key.chars().any(char::is_control)
+            || tooltip.is_some_and(|t| t.len() > 128 || t.chars().any(char::is_control))
+        {
+            return Err(Error::Invalid("invalid web tab badge".into()));
+        }
+        let mut normalized_text: Option<String> = None;
+        if tone != crate::views::TabBadge::None
+            && let Some(raw) = text
+            && !raw.is_empty()
+        {
+            if raw.chars().count() > 4 || raw.chars().any(char::is_control) {
+                return Err(Error::Invalid("view badge is limited to 4 non-control characters".into()));
+            }
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                    let count: u32 = trimmed.parse().unwrap_or(u32::MAX);
+                    if count == 0 {
+                        tone = crate::views::TabBadge::None;
+                    } else {
+                        normalized_text = Some(if count > 99 { "99+".into() } else { count.to_string() });
+                    }
+                } else {
+                    normalized_text = Some(trimmed.to_owned());
+                }
+            }
+        }
+        let eff_tooltip =
+            if tone == crate::views::TabBadge::None { String::new() } else { tooltip.unwrap_or_default().to_owned() };
+        with(|s| {
+            let k = (tab_id.to_owned(), key.to_owned());
+            if let Some(label) = normalized_text {
+                s.web_tab_badge_texts.insert(k.clone(), label);
+            } else {
+                s.web_tab_badge_texts.remove(&k);
+            }
+            let patch = crate::views::WebTabPatch {
+                badge: Some(tone),
+                badge_tooltip: Some(eff_tooltip.clone()),
+                ..Default::default()
+            };
+            s.web_tab_updates.push((tab_id.to_owned(), key.to_owned(), patch));
+            if let Some(tab) = s.web_tabs.get_mut(&k) {
+                tab.badge = Some(tone);
+                tab.badge_tooltip = if eff_tooltip.is_empty() { None } else { Some(eff_tooltip) };
+            }
+        });
+        Ok(())
+    }
+
+    pub fn close_web_tab(tab_id: &str, key: &str) -> Result<(), Error> {
+        if tab_id.trim().is_empty() || key.trim().is_empty() || key.len() > 128 || key.chars().any(char::is_control) {
+            return Err(Error::Invalid("invalid web tab key".into()));
+        }
+        with(|s| {
+            let k = (tab_id.to_owned(), key.to_owned());
+            s.web_tabs.remove(&k);
+            s.web_tab_badge_texts.remove(&k);
+            s.closed_web_tabs.push(k);
+        });
+        Ok(())
+    }
+
+    pub fn post_tab_message(tab_id: &str, key: &str, message: &str) -> Result<(), Error> {
+        if tab_id.trim().is_empty()
+            || key.trim().is_empty()
+            || key.len() > 128
+            || key.chars().any(char::is_control)
+            || message.len() > (8 << 20)
+        {
+            return Err(Error::Invalid("invalid tab message".into()));
+        }
+        with(|s| {
+            s.tab_messages.push((tab_id.to_owned(), key.to_owned(), message.to_owned()));
+        });
+        Ok(())
+    }
     pub fn reply_content_tab(request: &str, reply: &crate::ContentTabReply) -> Result<(), Error> {
         with(|s| s.content_replies.push((request.into(), reply.clone())));
+        Ok(())
+    }
+    pub fn open_review_diff(
+        diff: &crate::FileDiff,
+        key: &str,
+        path: &str,
+        review: &crate::DiffReview,
+    ) -> Result<(), Error> {
+        validate_diff_sides(diff)?;
+        with(|s| s.review_diffs.push((diff.clone(), key.into(), path.into(), review.clone())));
+        Ok(())
+    }
+    pub fn open_review_diff_at(
+        diff: &crate::FileDiff,
+        key: &str,
+        path: &str,
+        review: &crate::DiffReview,
+        line: u32,
+        side: crate::ReviewSide,
+    ) -> Result<(), Error> {
+        open_review_diff(diff, key, path, review)?;
+        with(|s| s.review_diff_positions.push((s.review_diffs.len() - 1, line, side)));
+        Ok(())
+    }
+    pub fn reply_diff_review(request: &str, reply: Result<&crate::DiffReview, &str>) -> Result<(), Error> {
+        with(|s| s.review_replies.push((request.into(), reply.cloned().map_err(String::from))));
         Ok(())
     }
     pub fn open_diff(diff: &crate::ContentDiff, file_name: Option<&str>) -> Result<(), Error> {
         open_file_diff(&diff.clone().into(), file_name)
     }
     pub fn open_file_diff(diff: &crate::FileDiff, file_name: Option<&str>) -> Result<(), Error> {
+        validate_diff_sides(diff)?;
+        with(|s| s.diffs.push((diff.clone(), file_name.map(Into::into))));
+        Ok(())
+    }
+    pub fn open_file_diff_at(
+        diff: &crate::FileDiff,
+        file_name: Option<&str>,
+        line: u32,
+        side: crate::ReviewSide,
+    ) -> Result<(), Error> {
+        open_file_diff(diff, file_name)?;
+        with(|s| s.diff_positions.push((s.diffs.len() - 1, line, side)));
+        Ok(())
+    }
+    fn validate_diff_sides(diff: &crate::FileDiff) -> Result<(), Error> {
         let sides = [&diff.left, &diff.right];
         if sides.iter().all(|s| s.is_none()) || sides.into_iter().flatten().any(|s| s.contains('\0')) {
             return Err(Error::Invalid("invalid diff".into()));
         }
-        with(|s| s.diffs.push((diff.clone(), file_name.map(Into::into))));
         Ok(())
+    }
+    fn validate_revision_comparison(s: &State, comparison: &RevisionComparison) -> Result<(), Error> {
+        require(s, "vcs.read")?;
+        if [&comparison.left, &comparison.right]
+            .into_iter()
+            .any(|id| !matches!(id.len(), 40 | 64) || !id.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(Error::Invalid("expected full Git commit object IDs".into()));
+        }
+        Ok(())
+    }
+    pub fn open_revision_comparison(comparison: &RevisionComparison) -> Result<(), Error> {
+        with(|s| {
+            validate_revision_comparison(s, comparison)?;
+            s.revision_comparisons.push(comparison.clone());
+            Ok(())
+        })
     }
     pub fn open_terminal(title: &str, program: &str, args: &[String]) -> Result<(), Error> {
         with(|s| {
@@ -3312,10 +4973,25 @@ pub mod current {
         })
     }
 
+    pub fn call_budget() -> CallBudget {
+        with(|s| s.call_budget.unwrap_or(CallBudget { answer_ms: None, interrupt_ms: 5000 }))
+    }
+
     pub fn begin_task(title: &str, _cancellable: bool) -> TaskRes {
         with(|s| {
             s.tasks.push(MockTask { title: title.into(), ..MockTask::default() });
             MockTaskRes { index: s.tasks.len() - 1 }
+        })
+    }
+
+    pub fn begin_detached_task(id: &str, title: &str) -> Result<TaskRes, Error> {
+        with(|s| {
+            let open = s.tasks.iter().filter(|t| !t.ended).filter_map(|t| t.detached_id.as_deref());
+            if !(1..=128).contains(&id.len()) || open.clone().any(|key| key == id) || open.count() >= 4 {
+                return Err(Error::Invalid("invalid or unavailable detached task id".into()));
+            }
+            s.tasks.push(MockTask { detached_id: Some(id.into()), title: title.into(), ..MockTask::default() });
+            Ok(MockTaskRes { index: s.tasks.len() - 1 })
         })
     }
 
@@ -3349,6 +5025,36 @@ mod tests {
     use crate::host::{self, WebSocket, WebSocketRequest};
 
     #[test]
+    fn call_budget_is_a_fixed_snapshot_without_capabilities() {
+        let mock = MockHost::install().with_capabilities(&[]);
+        assert_eq!(host::call_budget(), CallBudget { answer_ms: None, interrupt_ms: 5000 });
+        mock.set_call_budget(Some(0), 450);
+        for _ in 0..2 {
+            assert_eq!(host::call_budget(), CallBudget { answer_ms: Some(0), interrupt_ms: 450 });
+        }
+        mock.set_call_budget(None, 0);
+        assert_eq!(host::call_budget(), CallBudget { answer_ms: None, interrupt_ms: 0 });
+    }
+
+    #[test]
+    fn install_grants_every_capability_the_mock_checks_by_name() {
+        let source = include_str!("mock.rs");
+        let mut checked: Vec<&str> = source
+            .split("require(s, \"")
+            .skip(1)
+            .chain(source.split("c == \"").skip(1))
+            .filter_map(|rest| rest.split_once('"').map(|(name, _)| name))
+            .filter(|name| !name.contains(':'))
+            .collect();
+        checked.sort_unstable();
+        checked.dedup();
+        assert!(checked.contains(&"project.write") && checked.contains(&"secrets"), "{checked:?}");
+        for name in checked {
+            assert!(ALL.contains(&name), "MockHost::install() does not grant {name:?}, which the mock requires");
+        }
+    }
+
+    #[test]
     fn background_websocket_mock_records_transport_and_resource_lifecycle() {
         let mock = MockHost::install().with_capabilities(&["project.read", "secrets", "net:relay.example"]);
         mock.declare_secret("token");
@@ -3364,12 +5070,14 @@ mod tests {
         )
         .unwrap();
         socket.send(b"outbound").unwrap();
+        socket.send_text("outbound text").unwrap();
         mock.push_websocket_message(socket.id(), b"inbound").unwrap();
         assert_eq!(socket.drain(8).unwrap().messages, [b"inbound"]);
 
         let recorded = &mock.websockets()[0];
         assert_eq!(recorded.request.headers[0].1, "Bearer member-secret");
         assert_eq!(recorded.sent, [b"outbound"]);
+        assert_eq!(recorded.sent_text, ["outbound text"]);
 
         mock.close_websocket(socket.id()).unwrap();
         assert!(socket.drain(8).unwrap().closed);
@@ -3484,6 +5192,14 @@ mod tests {
         assert_eq!(host::pick("Pick", &items).unwrap().as_deref(), Some("b"));
         mock.answer_next_prompt(Some(&["a", "b"]));
         assert_eq!(host::pick_many("Pick", &items).unwrap(), Some(vec!["a".to_owned(), "b".to_owned()]));
+        mock.queue_pick_query("other", None);
+        mock.answer_next_prompt(Some(&["a", "other"]));
+        let picked = host::pick_search("Find", &items, true, |text, cursor| {
+            assert!(cursor.is_none());
+            Ok(crate::PickPage { items: vec![PickItem::new(text, text)], next: None })
+        })
+        .unwrap();
+        assert_eq!(picked.unwrap(), ["a", "other"]);
         mock.answer_next_prompt(Some(&["zzz"]));
         assert!(matches!(host::pick_many("Pick", &items), Err(Error::Invalid(_))));
         mock.answer_next_prompt(Some(&["x.txt"]));
@@ -3501,6 +5217,9 @@ mod tests {
         assert_eq!(host::locale(), "en");
         mock.set_locale("zh-CN");
         assert_eq!(host::locale(), "zh-CN");
+        assert_eq!(host::appearance(), Appearance::Light);
+        mock.set_appearance(Appearance::Dark);
+        assert_eq!(host::appearance(), Appearance::Dark);
         {
             let task = host::begin_task("Work", true);
             task.report(1, Some(2), None);
@@ -3508,6 +5227,20 @@ mod tests {
             assert!(task.is_cancelled());
         }
         assert!(mock.tasks()[0].ended);
+    }
+
+    #[test]
+    fn detached_tasks_hold_their_ids_until_dropped() {
+        let mock = MockHost::install().with_capabilities(&[]);
+        let task = host::begin_detached_task("build", "Build").unwrap();
+        task.report(1, Some(2), None);
+        mock.cancel_tasks();
+        assert!(task.is_cancelled());
+        assert_eq!(mock.tasks()[0].reports, [(1, Some(2), None)]);
+        assert!(matches!(host::begin_detached_task("build", "Again"), Err(Error::Invalid(_))));
+        drop(task);
+        assert!(mock.tasks()[0].ended);
+        assert!(host::begin_detached_task("build", "Again").is_ok());
     }
 
     #[test]
@@ -3707,8 +5440,97 @@ mod tests {
         mock.on_fetch(|r| Ok(HttpResponse { status: 200, headers: vec![], body: r.headers[0].1.clone().into_bytes() }));
         let r = host::fetch(&HttpRequest::get("https://api.x.io/v1").header("Authorization", "Bearer {{secret:key}}"))
             .unwrap();
-        assert_eq!(r.text(), "Bearer s3cr3t");
+        assert_eq!(r.text(), "Bearer {{secret:key}}");
         assert!(host::secret_is_set("key"));
+
+        // Request body secret substitution (form-urlencoded percent-encoding + raw JSON + binary pass-through).
+        mock.set_secret("refresh", "xoxe-1+a/b=c&d");
+        mock.on_fetch(|r| Ok(HttpResponse { status: 200, headers: vec![], body: r.body.clone().unwrap_or_default() }));
+        let form = host::fetch(&HttpRequest {
+            method: "POST".into(),
+            url: "https://api.x.io/oauth/token".into(),
+            headers: vec![("Content-Type".into(), "application/x-www-form-urlencoded".into())],
+            body: Some(b"grant_type=refresh_token&refresh_token={{secret:refresh}}".to_vec()),
+            timeout_ms: None,
+        })
+        .unwrap();
+        assert_eq!(form.text(), "grant_type=refresh_token&refresh_token={{secret:refresh}}");
+        assert_eq!(
+            mock.requests().last().unwrap().body.as_deref(),
+            Some(b"grant_type=refresh_token&refresh_token=xoxe-1%2Ba%2Fb%3Dc%26d".as_slice())
+        );
+        mock.set_secret("reflected", "form *~");
+        mock.on_fetch(|_| Ok(HttpResponse { status: 200, headers: vec![], body: b"form+*%7E".to_vec() }));
+        let reflected =
+            host::fetch(&HttpRequest::post("https://api.x.io/oauth/token", b"{{secret:reflected}}".as_slice()))
+                .unwrap();
+        assert_eq!(reflected.text(), "{{secret:reflected}}");
+        mock.set_secret("unicode", "é😀");
+        mock.on_fetch(|_| {
+            Ok(HttpResponse { status: 200, headers: vec![], body: br#"["\u00e9\ud83d\ude00"]"#.to_vec() })
+        });
+        let reflected =
+            host::fetch(&HttpRequest::post("https://api.x.io/oauth/token", b"{{secret:unicode}}".as_slice())).unwrap();
+        assert_eq!(reflected.text(), r#"["{{secret:unicode}}"]"#);
+        mock.on_fetch(|r| Ok(HttpResponse { status: 200, headers: vec![], body: r.body.clone().unwrap_or_default() }));
+        let json = host::fetch(&HttpRequest {
+            method: "POST".into(),
+            url: "https://api.x.io/json".into(),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: Some(br#"{"key":"{{secret:key}}"}"#.to_vec()),
+            timeout_ms: None,
+        })
+        .unwrap();
+        assert_eq!(json.text(), r#"{"key":"{{secret:key}}"}"#);
+        let bin = vec![0x89, b'P', b'N', b'G', 0xff, 0x00];
+        let raw = host::fetch(&HttpRequest {
+            method: "POST".into(),
+            url: "https://api.x.io/upload".into(),
+            headers: vec![],
+            body: Some(bin.clone()),
+            timeout_ms: None,
+        })
+        .unwrap();
+        assert_eq!(raw.body, bin);
+
+        let no_secrets = MockHost::install().with_capabilities(&["net:api.x.io"]);
+        no_secrets.set_secret("refresh", "tok");
+        assert_eq!(
+            host::fetch(&HttpRequest {
+                method: "POST".into(),
+                url: "https://api.x.io/oauth/token".into(),
+                headers: vec![("Content-Type".into(), "application/x-www-form-urlencoded".into())],
+                body: Some(b"refresh_token={{secret:refresh}}".to_vec()),
+                timeout_ms: None,
+            }),
+            Err(Error::Denied("secrets".into()))
+        );
+        // Binary bodies are never treated as secret templates, even if a marker is present.
+        no_secrets
+            .on_fetch(|request| Ok(HttpResponse { status: 200, headers: vec![], body: request.body.clone().unwrap() }));
+        let binary_template = b"\xFF{{secret:refresh}}".to_vec();
+        let response = host::fetch(&HttpRequest {
+            method: "POST".into(),
+            url: "https://api.x.io/oauth/token".into(),
+            headers: vec![],
+            body: Some(binary_template.clone()),
+            timeout_ms: None,
+        })
+        .unwrap();
+        assert_eq!(response.body, binary_template);
+        // Expanded body exceeding 8 MiB is rejected in MockHost just like production.
+        let mock = MockHost::install().with_capabilities(&["net:api.x.io", "secrets", "project.read", "process:java"]);
+        mock.set_secret("big", &"a".repeat(4096));
+        assert!(matches!(
+            host::fetch(&HttpRequest {
+                method: "POST".into(),
+                url: "https://api.x.io/big".into(),
+                headers: vec![],
+                body: Some("{{secret:big}}".repeat((8 << 20) / 4096 + 2).into_bytes()),
+                timeout_ms: None,
+            }),
+            Err(Error::Invalid(_))
+        ));
         mock.on_process("java", |args, _| {
             Ok(ProcessOutput { status: Some(0), stdout: args.join(" "), stderr: String::new() })
         });
@@ -3836,6 +5658,33 @@ mod tests {
     }
 
     #[test]
+    fn a_file_diff_can_open_at_a_line() {
+        let mock = MockHost::install();
+        let diff = crate::FileDiff { left: Some("a\n".into()), right: Some("b\n".into()), ..Default::default() };
+        host::open_file_diff_at(&diff, Some("src/lib.rs"), 41, crate::ReviewSide::Right).unwrap();
+        assert_eq!(mock.opened_diffs(), vec![(diff, Some("src/lib.rs".into()))]);
+        assert_eq!(mock.opened_diff_positions(), vec![(0, 41, crate::ReviewSide::Right)]);
+        assert!(matches!(
+            host::open_file_diff_at(&crate::FileDiff::default(), None, 0, crate::ReviewSide::Left),
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn fs_read_range_slices_disk_bytes_with_the_read_grant() {
+        use host::fs::{ByteRange, read_range};
+
+        let mock = MockHost::install().with_capabilities(&["fs.read:/logs"]);
+        let path = "/logs/build.log";
+        mock.add_external_file(path, "abcd");
+        assert_eq!(read_range(path, 1, 2).unwrap(), ByteRange { offset: 1, data: b"bc".to_vec(), size: 4 });
+        assert_eq!(read_range(path, u64::MAX, 2).unwrap(), ByteRange { offset: 4, data: Vec::new(), size: 4 });
+        assert!(matches!(read_range("/logs", 0, 0), Err(Error::Invalid(_))));
+        assert!(matches!(read_range("/logs/missing", 0, 1), Err(Error::NotFound(_))));
+        assert_eq!(read_range("/other/log", 0, 1), Err(Error::Denied("fs.read:/other/log".into())));
+    }
+
+    #[test]
     fn fs_write_needs_a_grant_of_its_own() {
         // `fs.read` does not let a plugin write.
         let mock = MockHost::install().with_capabilities(&["fs.read:/opt/seeyon"]);
@@ -3878,7 +5727,7 @@ mod tests {
 #[cfg(test)]
 mod project_ui_tests {
     use super::MockHost;
-    use crate::host;
+    use crate::{Error, host};
     #[test]
     fn folder_choices_and_project_requests_need_no_capability() {
         let mock = MockHost::install().with_capabilities(&[]);
@@ -3891,5 +5740,70 @@ mod project_ui_tests {
         for path in ["relative", "C:relative", "/bad\npath", ""] {
             assert!(host::open_project(path, false).is_err());
         }
+    }
+
+    #[test]
+    fn project_structure_is_recorded_and_needs_its_capability() {
+        let mock = MockHost::install().with_capabilities(&["project.read"]);
+        let proj = mock.invocation().project().unwrap();
+        let structure = crate::ProjectStructure { excluded: vec!["bazel-out".into()], ..Default::default() };
+        assert!(matches!(proj.set_structure(&structure), Err(Error::Denied(c)) if c == "project.structure"));
+        let mock = MockHost::install().with_capabilities(&["project.structure"]);
+        let proj = mock.invocation().project().unwrap();
+        proj.set_structure(&structure).unwrap();
+        assert_eq!(mock.project_structure(), Some(structure));
+        proj.set_structure(&Default::default()).unwrap();
+        assert_eq!(mock.project_structure(), None);
+    }
+
+    #[test]
+    fn script_libraries_are_recorded_and_need_their_capability() {
+        let libraries = crate::ScriptLibraries {
+            files: vec!["/types/host.d.ts".into()],
+            lib: vec!["ES2020".into()],
+            shared_globals: true,
+        };
+        let mock = MockHost::install().with_capabilities(&["project.read"]);
+        let proj = mock.invocation().project().unwrap();
+        assert!(matches!(proj.set_script_libraries(&libraries), Err(Error::Denied(c)) if c == "project.structure"));
+        let mock = MockHost::install().with_capabilities(&["project.structure"]);
+        let proj = mock.invocation().project().unwrap();
+        for file in ["types/host.d.ts", "/types/host.css"] {
+            let bad = crate::ScriptLibraries { files: vec![file.into()], ..Default::default() };
+            assert!(matches!(proj.set_script_libraries(&bad), Err(Error::Invalid(_))), "{file}");
+        }
+        proj.set_script_libraries(&libraries).unwrap();
+        assert_eq!(mock.script_libraries(), Some(libraries));
+        proj.set_script_libraries(&Default::default()).unwrap();
+        assert_eq!(mock.script_libraries(), None);
+    }
+
+    #[test]
+    fn maven_read_and_run_capabilities_are_enforced() {
+        let mock = MockHost::install().with_capabilities(&["build.read"]);
+        mock.set_maven_projects(vec![]);
+        mock.set_maven_dependencies("pom.xml", vec![]);
+        let proj = mock.invocation().project().unwrap();
+        assert!(proj.maven_projects().unwrap().is_empty());
+        assert!(proj.maven_dependencies("pom.xml").unwrap().is_empty());
+        assert!(matches!(host::reload_maven(), Err(Error::Denied(_))));
+        let req = crate::MavenRunRequest {
+            pom: "pom.xml".into(),
+            goals: vec!["test".into()],
+            debug: false,
+            name: None,
+            save_configuration: false,
+        };
+        assert!(matches!(host::run_maven(&req), Err(Error::Denied(_))));
+
+        let mock = MockHost::install().with_capabilities(&["build.run"]);
+        host::reload_maven().unwrap();
+        host::run_maven(&req).unwrap();
+        assert_eq!(mock.maven_reloads(), 1);
+        assert_eq!(mock.maven_runs(), vec![req.clone()]);
+
+        mock.set_restricted(true);
+        assert!(matches!(host::reload_maven(), Err(Error::Denied(_))));
+        assert!(matches!(host::run_maven(&req), Err(Error::Denied(_))));
     }
 }

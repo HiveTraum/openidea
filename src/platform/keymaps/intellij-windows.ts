@@ -3,6 +3,8 @@
  * keymap. Same action ids as `intellij-macos`; actions IDEA leaves unbound
  * there stay unbound here.
  */
+const jumpToSource = ["F4"];
+
 export const intellijWindows: Record<string, string[]> = {
   "editor.addOrRemoveCaret": ["Alt+Shift+Button1"],
   "editor.createRectangularSelectionOnMouseDrag": ["Alt+Button1", "Button2"],
@@ -29,6 +31,8 @@ export const intellijWindows: Record<string, string[]> = {
   "navigate.prevError": ["Shift+F2"],
   "navigate.callHierarchy": ["Ctrl+Alt+H"],
   "navigate.typeHierarchy": ["Ctrl+H"],
+  // Shared with Shelve Silently, which only takes it in the Commit and Git tool windows.
+  "navigate.methodHierarchy": ["Ctrl+Shift+H"],
   "navigate.toggleBookmark": ["F11"],
   "navigate.showBookmarks": ["Shift+F11"],
   "navigate.toggleBookmarkWithMnemonic": ["Ctrl+F11"],
@@ -83,6 +87,7 @@ export const intellijWindows: Record<string, string[]> = {
   // Code
   "code.completion": ["Ctrl+Space"],
   "code.smartTypeCompletion": ["Ctrl+Shift+Space"],
+  "editor.chooseLookupItemReplace": ["Tab"],
   "editor.inlineCompletion.trigger": ["Alt+\\"],
   "editor.inlineCompletion.accept": ["Tab"],
   "editor.inlineCompletion.acceptWord": ["Ctrl+Right"],
@@ -148,12 +153,16 @@ export const intellijWindows: Record<string, string[]> = {
   "editor.right": [],
   "editor.lineStart": [],
   "editor.lineEnd": [],
+  "editor.textStart": [],
+  "editor.textEnd": [],
   "editor.upWithSelection": [],
   "editor.downWithSelection": [],
   "editor.leftWithSelection": [],
   "editor.rightWithSelection": [],
   "editor.lineStartWithSelection": [],
   "editor.lineEndWithSelection": [],
+  "editor.textStartWithSelection": [],
+  "editor.textEndWithSelection": [],
   "editor.scrollToCenter": ["Ctrl+M"],
   "tree.scrollToCenter": [],
   "editor.scrollUp": ["Ctrl+Up"],
@@ -220,6 +229,7 @@ export const intellijWindows: Record<string, string[]> = {
   "code.fillParagraph": [],
   "code.convertIndentsToSpaces": [],
   "code.convertIndentsToTabs": [],
+  "code.escapeEntities": [],
   "code.unwrap": ["Ctrl+Shift+Delete"],
   "code.foldSelection": ["Ctrl+."],
   "editor.toggleColumnSelection": ["Alt+Shift+Insert"],
@@ -279,6 +289,8 @@ export const intellijWindows: Record<string, string[]> = {
   "window.previous": ["Ctrl+Alt+["],
   "file.reloadFromDisk": ["Ctrl+Alt+Y"],
   // Before the project view's Ctrl+Shift+C (Copy Absolute Path), which wins there.
+  "editor.copyPathWithLineNumber": [],
+  "editor.copyAbsolutePathWithLineNumber": [],
   "editor.copyPath": [],
   "editor.copyPathReference": ["Ctrl+Shift+C"],
 
@@ -293,7 +305,8 @@ export const intellijWindows: Record<string, string[]> = {
   "project.cut": ["Ctrl+X", "Shift+Delete"],
   "project.paste": ["Ctrl+V", "Shift+Insert"],
   "project.copyAbsolutePath": ["Ctrl+Shift+C"],
-  "project.open": ["F4"],
+  "view.jumpToSource": jumpToSource,
+  "project.open": jumpToSource,
   "project.quickPreview": ["Space"],
   "project.openInRightSplit": ["Shift+Enter"],
   "project.findUsages": ["Alt+F7"],
@@ -321,6 +334,7 @@ export const intellijWindows: Record<string, string[]> = {
   "toolwindow.terminal": ["Alt+F12"],
   "toolwindow.hideAll": ["Ctrl+Shift+F12"],
   "toolwindow.maximize": ["Ctrl+Shift+'"],
+  "window.maximizeActiveView": [],
   "layout.restoreCurrent": ["Shift+F12"],
   "layout.restoreDefault": [],
   "toolwindow.jumpToLast": ["F12"],
@@ -340,6 +354,7 @@ export const intellijWindows: Record<string, string[]> = {
   "editor.toggleLocalGutterIcons": [],
   "editor.toggleLocalIndentGuides": [],
   "editor.toggleBreadcrumbs": [],
+  "editor.highlightingLevel": ["Ctrl+Alt+Shift+H"],
 
   // Build
   "build.buildProject": ["Ctrl+F9"],
@@ -386,7 +401,11 @@ export const intellijWindows: Record<string, string[]> = {
   "debug.toggleTemporaryBreakpoint": ["Ctrl+Alt+Shift+F8"],
   "debug.attachToProcess": ["Ctrl+Alt+F5"],
   "debug.setValue": ["F2"],
-  "debug.jumpToSource": ["F4"],
+  "debug.markObject": ["F11"],
+  "debug.moveWatchUp": ["Alt+Shift+Up"],
+  "debug.moveWatchDown": ["Alt+Shift+Down"],
+  "debug.jumpToTypeSource": ["Shift+F4"],
+  "debug.jumpToSource": jumpToSource,
   "debug.evaluate": ["Alt+F8"],
   "debug.quickEvaluate": ["Ctrl+Alt+F8", "Alt+Button1"],
   "debug.browseConsoleHistory": ["Ctrl+Alt+E"],
@@ -398,6 +417,7 @@ export const intellijWindows: Record<string, string[]> = {
   "vcs.commitAndPush": ["Ctrl+Alt+K"],
   "vcs.toggleAmend": ["Alt+M"],
   "vcs.showMessageHistory": ["Ctrl+M"],
+  "vcs.reformatCommitMessage": ["Ctrl+Alt+L"],
   "vcs.update": ["Ctrl+T"],
   "vcs.rollback": ["Ctrl+Alt+Z"],
   "vcs.addToVcs": ["Ctrl+Alt+A"],
@@ -417,6 +437,7 @@ export const intellijWindows: Record<string, string[]> = {
   "vcs.annotate": [],
   "vcs.localHistory": [],
   "localHistory.recentChanges": ["Alt+Shift+C"],
+  "localHistory.showSelectionHistory": [],
   // Run Anything (⌃⌃) and View › Quick Switch Scheme… (⌃`)
   "runAnything.show": ["Ctrl Ctrl"],
   "view.quickSwitchScheme": ["Ctrl+`"],
@@ -428,6 +449,7 @@ export const intellijWindows: Record<string, string[]> = {
   "vcs.log.copyRevision": ["Ctrl+Alt+Shift+C"],
   "vcs.log.maximizeCommitMessage": [],
   "vcs.log.copyCommitSubject": [],
+  "vcs.log.copyCommitMessage": [],
   "vcs.log.goToRef": ["Ctrl+F"],
   "vcs.log.editMessage": ["F2", "Shift+F6"],
   "vcs.log.newBranch": ["Ctrl+Alt+N"],
@@ -444,15 +466,21 @@ export const intellijWindows: Record<string, string[]> = {
   "editor.increaseFontSizeAll": ["Alt+Shift+."],
   "editor.decreaseFontSizeAll": ["Alt+Shift+,"],
   // Diff viewer (after Debug: F7 / ⇧F7 / F4 there win while a diff is focused)
+  "editor.resetFontSize": [],
+  "editor.resetFontSizeAll": [],
   "diff.nextDifference": ["F7"],
   "diff.prevDifference": ["Shift+F7"],
-  "diff.jumpToSource": ["F4"],
+  "diff.jumpToSource": jumpToSource,
   "diff.applyLeftSide": ["Ctrl+Alt+R"],
   "diff.applyRightSide": ["Ctrl+Alt+A"],
   "diff.nextFile": ["Alt+Shift+Right"],
   "diff.prevFile": ["Alt+Shift+Left"],
   "diff.showSettings": ["Ctrl+Shift+D"],
   "diff.focusOppositePane": ["Ctrl+Shift+Tab"],
+  // Compare Directories (DirDiffMenu): Enter opens the selected file's diff; the table takes Undo.
+  "diff.dirs.synchronizeAll": ["Ctrl+Enter"],
+  "diff.dirs.showDiff": ["Ctrl+D"],
+  "analysis.duplicates.showDiff": ["Ctrl+D"],
   // After Show Diff: Ctrl+D is Compare With… in the project view.
   "project.compareWith": ["Ctrl+D"],
   "diff.compareFileWithEditor": [],
@@ -473,7 +501,11 @@ export const intellijWindows: Record<string, string[]> = {
   "image.actualSize": ["Ctrl+/"],
   "image.fitToWindow": [],
   "image.toggleChessboard": [],
+  "image.toggleGrid": [],
+  "image.copyImage": [],
+  "image.showColorPicker": [],
   "markdown.editorOnly": [],
+  "markdown.livePreview": [],
   "markdown.editorAndPreview": [],
   "markdown.previewOnly": [],
   // HTTP Client / Database console: run the request or statement at the caret.
@@ -487,6 +519,10 @@ export const intellijWindows: Record<string, string[]> = {
   "db.openValueWindow": [],
   "db.findInValue": ["Ctrl+F"],
   "db.execute": ["Ctrl+Enter"],
+  // Notebook (keyWhen: notebookFocus); Alt+Enter stays Show Intentions.
+  "notebook.runCell": ["Ctrl+Enter"],
+  "notebook.runCellSelectBelow": ["Shift+Enter"],
+  "notebook.runCellInsertBelow": [],
   "python.console.executeSelection": ["Alt+Shift+E"],
   "db.nextResultTab": ["Alt+Right"],
   "db.previousResultTab": ["Alt+Left"],
@@ -501,12 +537,14 @@ export const intellijWindows: Record<string, string[]> = {
   "db.nextPage": ["Ctrl+Alt+Down"],
   "db.lastPage": [],
   "db.addRow": ["Alt+Insert"],
+  "db.duplicateRows": ["Ctrl+D"],
   "db.deleteRows": ["Ctrl+Y", "Alt+Delete"],
   "db.restoreRows": [],
   // Revert Selected takes ⌥⌘Z while the selected rows have changes; Revert (everything) otherwise.
   "db.revertSelected": ["Ctrl+Alt+Z"],
   "db.copyAggregationResult": ["Ctrl+Shift+C"],
   "db.exportData": [],
+  "db.goToRelatedRows": [],
   "db.editCell": [],
   "db.showToolWindow": [],
   "agents.newTask": ["Ctrl+Alt+Shift+I"],
@@ -527,6 +565,7 @@ export const intellijWindows: Record<string, string[]> = {
   // Pull Requests tool window (Create in its title bar, Refresh per tab) and the review's viewed toggle.
   "github.createPullRequest": ["Alt+Insert"],
   "github.refresh": ["Ctrl+F5"],
+  "github.issue.refresh": ["Ctrl+F5"],
   "github.pullRequest.refresh": ["Ctrl+F5"],
   "github.pullRequest.timeline.refresh": ["Ctrl+F5"],
   // Git Log / File History (IDEA's Vcs.Log.Refresh takes Refresh's shortcut).
@@ -568,7 +607,7 @@ export const intellijWindows: Record<string, string[]> = {
   // selection keys, so these win while the popup is open.
   "find.popup.nextResult": ["F3", "Ctrl+L"],
   "find.popup.previousResult": ["Shift+F3", "Ctrl+Shift+L"],
-  "find.popup.openResult": ["F4"],
+  "find.popup.openResult": jumpToSource,
   "find.popup.recentSearches": ["Alt+Down"],
   // Search fields (find bar, Find in Files): last, so they win over editor keys while one is focused.
   "find.openInWindow": ["Alt+F7"],

@@ -1,3 +1,6 @@
+import "./semantic/java";
+import "./semantic/javascript";
+import "./semantic/python";
 import { describe, expect, it } from "vitest";
 import { Text } from "@codemirror/state";
 import type { CodeAction } from "@/bindings";
@@ -32,7 +35,9 @@ describe("semanticRanges", () => {
     expect(semanticRanges(doc, input, false, "python")[0]?.className).toBe(
       "cm-sem-property cm-sem-static cm-sem-python-static",
     );
-    expect(semanticRanges(doc, input, false, "java")[0]?.className).toBe("cm-sem-property cm-sem-static");
+    expect(semanticRanges(doc, input, false, "java")[0]?.className).toBe(
+      "cm-sem-property cm-sem-static cm-sem-java-static-field",
+    );
   });
 
   it("routes Python library symbols through its built-in name colour", () => {

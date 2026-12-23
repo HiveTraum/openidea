@@ -1,4 +1,4 @@
-/** IDEA's Change Signature dialog for Java methods (`signature.ts`). */
+/** IDEA's Change Signature dialog for Java methods and PyCharm's for Python functions (`signature.ts`). */
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import type { MethodSignature } from "@/bindings";
 import { Checkbox, Dialog, IconButton, Input, Select, Spinner, T, Toolbar } from "@/ui";
@@ -26,6 +26,9 @@ export function ChangeSignatureDialog() {
 function ChangeSignatureDialogInner({ request }: { request: SignatureRequest }) {
   const tx = useTx();
   const { info } = request;
+  const python = request.language === "python";
+  const go = request.language === "go";
+  const constructor = !python && !go && info.isConstructor;
   const [modifier, setModifier] = useState(info.modifier);
   const [returnType, setReturnType] = useState(info.returnType);
   const [methodName, setMethodName] = useState(info.methodName);
@@ -50,14 +53,21 @@ function ChangeSignatureDialogInner({ request }: { request: SignatureRequest }) 
     modifier,
     returnType: returnType.trim(),
     methodName: methodName.trim(),
-    parameters: rows.map(({ key: _, ...p }) => ({ ...p, type: p.type.trim(), name: p.name.trim() })),
+    parameters: rows.map(({ key: _, ...p }) => ({
+      ...p,
+      type: p.type.trim(),
+      name: p.name.trim(),
+    })),
   };
-  const problem = signatureProblem(signature);
+  const problem = signatureProblem(signature, request.language);
   const ready = !busy && !problem && signatureChanged(info, signature);
   const current = Math.min(selected, rows.length - 1);
-  const hasNewParameters = rows.some((row) => row.originalIndex < 0);
+  const hasNewParameters = python || rows.some((row) => row.originalIndex < 0);
   useLayoutEffect(() => {
-    selectedRow.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    selectedRow.current?.scrollIntoView({
+      block: "nearest",
+      inline: "nearest",
+    });
   }, [current, rows.length]);
 
   // Closing the dialog cancels a refactoring still being checked: it applies nothing.
@@ -112,8 +122,18 @@ function ChangeSignatureDialogInner({ request }: { request: SignatureRequest }) 
       maxHeight={640}
       resizable="both"
       buttons={[
-        { label: "Preview", role: "extra", disabled: !ready, onClick: () => void submit(true) },
-        { label: "Refactor", role: "default", disabled: !ready, onClick: () => void submit(false) },
+        {
+          label: "Preview",
+          role: "extra",
+          disabled: !ready,
+          onClick: () => void submit(true),
+        },
+        {
+          label: "Refactor",
+          role: "default",
+          disabled: !ready,
+          onClick: () => void submit(false),
+        },
         { label: "Cancel", role: "cancel" },
       ]}
       footerStart={
@@ -126,20 +146,33 @@ function ChangeSignatureDialogInner({ request }: { request: SignatureRequest }) 
       }
     >
       <div className={styles.body} style={codeStyle}>
-        <div className={styles.header}>
-          <label className={styles.field}>
-            <T>Visibility:</T>
-            <Select
-              aria-label="Visibility"
-              value={modifier}
-              options={VISIBILITIES.map((v) => ({ value: v, label: v || tx("package-private") }))}
-              onChange={setModifier}
-            />
-          </label>
-          <label className={styles.field}>
-            <T>Return type:</T>
-            <Input className={styles.code} mono value={returnType} onChange={(e) => setReturnType(e.target.value)} />
-          </label>
+        <div className={python ? styles.field : go ? `${styles.header} ${styles.headerTwo}` : styles.header}>
+          {!python && !go && (
+            <label className={styles.field}>
+              <T>Visibility:</T>
+              <Select
+                aria-label="Visibility"
+                value={modifier}
+                options={VISIBILITIES.map((v) => ({
+                  value: v,
+                  label: v || tx("package-private"),
+                }))}
+                onChange={setModifier}
+              />
+            </label>
+          )}
+          {!python && !constructor && (
+            <label className={styles.field}>
+              <T>Return type:</T>
+              <Input
+                className={styles.code}
+                mono
+                readOnly={go}
+                value={returnType}
+                onChange={(e) => setReturnType(e.target.value)}
+              />
+            </label>
+          )}
           <label className={styles.field}>
             <T>Name:</T>
             <Input
@@ -147,6 +180,7 @@ function ChangeSignatureDialogInner({ request }: { request: SignatureRequest }) 
               mono
               data-autofocus
               autoSelect
+              readOnly={constructor || go}
               value={methodName}
               onChange={(e) => setMethodName(e.target.value)}
             />
@@ -154,7 +188,7 @@ function ChangeSignatureDialogInner({ request }: { request: SignatureRequest }) 
         </div>
         <div className={styles.parameters}>
           <Toolbar aria-label={tx("Parameters")} className={styles.toolbar}>
-            <IconButton icon="plus" title={tx("Add")} onClick={add} />
+            {!go && <IconButton icon="plus" title={tx("Add")} onClick={add} />}
             <IconButton icon="minus" title={tx("Remove")} disabled={current < 0} onClick={remove} />
             <IconButton icon="arrow-up" title={tx("Move Up")} disabled={current <= 0} onClick={() => move(-1)} />
             <IconButton
@@ -168,9 +202,11 @@ function ChangeSignatureDialogInner({ request }: { request: SignatureRequest }) 
             <table className={styles.table} aria-label={tx("Parameters")}>
               <thead>
                 <tr>
-                  <th scope="col">
-                    <T>Type</T>
-                  </th>
+                  {!python && (
+                    <th scope="col">
+                      <T>Type</T>
+                    </th>
+                  )}
                   <th scope="col">
                     <T>Name</T>
                   </th>
@@ -190,32 +226,39 @@ function ChangeSignatureDialogInner({ request }: { request: SignatureRequest }) 
                     aria-selected={i === current}
                     onFocusCapture={() => setSelected(i)}
                   >
-                    <td>
-                      <Input
-                        className={styles.code}
-                        mono
-                        variant="bare"
-                        aria-label={tx("Type")}
-                        value={row.type}
-                        title={row.type}
-                        autoFocus={row.originalIndex < 0 && !row.type}
-                        onChange={(e) => update(row.key, { type: e.target.value })}
-                      />
-                    </td>
+                    {!python && (
+                      <td>
+                        <Input
+                          className={styles.code}
+                          mono
+                          variant="bare"
+                          aria-label={tx("Type")}
+                          readOnly={go}
+                          value={row.type}
+                          title={row.type}
+                          autoFocus={row.originalIndex < 0 && !row.type}
+                          onChange={(e) => update(row.key, { type: e.target.value })}
+                        />
+                      </td>
+                    )}
                     <td>
                       <Input
                         className={styles.code}
                         mono
                         variant="bare"
                         aria-label={tx("Name")}
+                        readOnly={go}
                         value={row.name}
                         title={row.name}
+                        autoFocus={python && row.originalIndex < 0 && !row.name}
                         onChange={(e) => update(row.key, { name: e.target.value })}
                       />
                     </td>
                     {hasNewParameters && (
                       <td>
-                        {row.originalIndex < 0 && (
+                        {(python
+                          ? row.name !== "*" && row.name !== "/" && !row.name.startsWith("*")
+                          : row.originalIndex < 0) && (
                           <Input
                             className={styles.code}
                             mono
@@ -233,13 +276,20 @@ function ChangeSignatureDialogInner({ request }: { request: SignatureRequest }) 
             </table>
           </div>
         </div>
-        <Checkbox checked={delegate} onChange={setDelegate} label={<T>Delegate via overloading method</T>} />
+        {!python && info.delegateSupported !== false && (
+          <Checkbox checked={delegate} onChange={setDelegate} label={<T>Delegate via overloading method</T>} />
+        )}
+        {go && (
+          <div className={styles.note}>
+            <T>Go supports reordering and removing parameters only</T>
+          </div>
+        )}
         <div className={styles.field}>
           <span id={previewLabel}>
             <T>Signature Preview</T>
           </span>
           <pre className={styles.preview} role="region" aria-labelledby={previewLabel} tabIndex={0}>
-            {signatureText(signature)}
+            {signatureText(signature, request.language)}
           </pre>
         </div>
         {(error ?? (signatureChanged(info, signature) ? problem : null)) && (

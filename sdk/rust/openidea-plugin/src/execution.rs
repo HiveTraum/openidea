@@ -61,6 +61,73 @@ impl From<ContentDiff> for FileDiff {
     }
 }
 
+/// A complete replacement of the discussions for one immutable diff.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffReview {
+    pub can_comment: bool,
+    pub threads: Vec<ReviewThread>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReviewSide {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewThread {
+    pub id: String,
+    pub side: ReviewSide,
+    /// Zero-based, inclusive range in the original side's text.
+    pub start: u32,
+    pub end: u32,
+    pub resolved: bool,
+    pub can_reply: bool,
+    pub can_resolve: bool,
+    pub comments: Vec<ReviewComment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewComment {
+    pub author: String,
+    pub body: String,
+    pub date: String,
+}
+
+/// Actions are scoped to the key and path supplied when the diff opened.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum DiffReviewAction {
+    /// Zero-based, inclusive range.
+    Comment {
+        side: ReviewSide,
+        start: u32,
+        end: u32,
+        body: String,
+    },
+    Reply {
+        thread: String,
+        body: String,
+    },
+    SetResolved {
+        thread: String,
+        resolved: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffReviewEvent {
+    pub request_id: String,
+    pub key: String,
+    pub path: String,
+    pub action: DiffReviewAction,
+}
+
 /// ContentTabReply data exchanged with the IDE.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -84,6 +151,30 @@ pub struct PluginRunConfiguration {
     pub cwd: Option<String>,
     pub test: bool,
     pub framework: Option<String>,
+}
+
+/// RunStarted data exchanged with the IDE (API 1.21).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunStarted {
+    pub id: String,
+    pub config: String,
+    pub debug: bool,
+}
+
+/// Draft passed to [`crate::host::upsert_run_configuration`] (API 1.21).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunConfigDraft {
+    pub id: Option<String>,
+    pub type_id: String,
+    pub name: String,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    pub env: Vec<(String, String)>,
+    pub params: Vec<(String, String)>,
+    pub allow_parallel: bool,
 }
 
 /// RunExited data exchanged with the IDE.
@@ -257,6 +348,10 @@ pub trait TestResults {
 }
 
 impl crate::Event {
+    /// Start of a run owned by this plugin (API 1.21).
+    pub fn run_started(&self) -> Option<RunStarted> {
+        self.execution_event("run-started")
+    }
     /// Completion of a run started by this plugin, even after idle reclamation.
     pub fn run_exited(&self) -> Option<RunExited> {
         self.execution_event("run-exited")
@@ -268,6 +363,10 @@ impl crate::Event {
     /// A toolbar action or Save from this plugin's wasm content tab.
     pub fn content_tab_action(&self) -> Option<ContentTabAction> {
         self.execution_event("content-tab-action")
+    }
+    /// A comment, reply or resolution on a diff opened by this plugin (API 1.24).
+    pub fn diff_review_action(&self) -> Option<DiffReviewEvent> {
+        self.execution_event("diff-review-action")
     }
     fn execution_event<T: serde::de::DeserializeOwned>(&self, expected: &str) -> Option<T> {
         let Self::Other { kind, data } = self else { return None };

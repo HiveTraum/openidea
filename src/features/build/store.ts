@@ -11,7 +11,10 @@
  */
 import { create } from "zustand";
 import { Channel } from "@tauri-apps/api/core";
-import { setContext } from "@/platform/context";
+import { executeAction } from "@/platform/actions";
+import { goSdkRecovery } from "@/platform/buildToolRecovery";
+import { getContext, setContext } from "@/platform/context";
+import { tx } from "@/platform/i18n";
 import {
   call,
   commands,
@@ -22,6 +25,7 @@ import {
   type BuildMessage,
   type BuildResult,
   type BuildSystem,
+  type DotnetCommand,
   type RequestId,
 } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
@@ -29,11 +33,11 @@ import { workflowSettings, type BuildToolWindowWhen } from "@/platform/workflowS
 import { maybeEditorService, notifications, notifyBuildCompleted, toolWindowService } from "@/workbench/contributions";
 import { cancelTask, removeTask, upsertTask, useTasks } from "@/workbench/tasks";
 import {
-  appendOutput,
+  appendConsoleLines,
   finishSummary,
   firstError,
+  linesFromOutputText,
   messageFiles,
-  outputLines,
   type BuildStatus,
   type ConsoleLine,
 } from "./model";
@@ -47,6 +51,8 @@ function whenMatches(when: BuildToolWindowWhen, reason: "start" | "error"): bool
  * `activate` flag: false keeps before-launch builds hidden at start.
  */
 function showBuildWindow(reason: "start" | "error", requested: boolean) {
+  // A build's output replaces the Sync tab, as in IDEA.
+  useBuildTab.setState({ tab: "build" });
   if (reason === "start" && !requested) return;
   const { openToolWindow, focusToolWindow } = workflowSettings().build;
   if (!whenMatches(openToolWindow, reason)) return;
@@ -56,6 +62,9 @@ function showBuildWindow(reason: "start" | "error", requested: boolean) {
     // No workbench (tests / settings window).
   }
 }
+
+/** The Build tool window's tab: the last build, or the last Gradle sync. */
+export const useBuildTab = create<{ tab: "build" | "sync" }>(() => ({ tab: "build" }));
 
 export const BUILD_TASK_ID = "build:compile";
 export const BUILD_RUNNING = "build.running";
@@ -78,6 +87,38 @@ export interface BuildBackend {
     clear: string[],
     onEvent: (e: BuildEvent) => void,
   ): Promise<BuildResult>;
+  dotnetFormat(
+    file: string,
+    verify: boolean,
+    request: RequestId,
+    clear: string[],
+    onEvent: (e: BuildEvent) => void,
+  ): Promise<BuildResult>;
+  dotnetPublish(
+    file: string,
+    options: string[],
+    request: RequestId,
+    clear: string[],
+    onEvent: (e: BuildEvent) => void,
+  ): Promise<BuildResult>;
+  dotnetEf(
+    file: string,
+    startup: string,
+    framework: string,
+    args: string[],
+    request: RequestId,
+    clear: string[],
+    onEvent: (e: BuildEvent) => void,
+  ): Promise<BuildResult>;
+  dotnetT4(file: string, request: RequestId, clear: string[], onEvent: (e: BuildEvent) => void): Promise<BuildResult>;
+  dotnetCommand(
+    file: string,
+    command: DotnetCommand,
+    options: string[],
+    request: RequestId,
+    clear: string[],
+    onEvent: (e: BuildEvent) => void,
+  ): Promise<BuildResult>;
   cancel(request: RequestId): void;
 }
 
@@ -91,6 +132,31 @@ const tauriBackend: BuildBackend = {
     const channel = new Channel<BuildEvent>();
     channel.onmessage = onEvent;
     return call(commands.buildCompileFile(file, request, clear, channel));
+  },
+  dotnetFormat(file, verify, request, clear, onEvent) {
+    const channel = new Channel<BuildEvent>();
+    channel.onmessage = onEvent;
+    return call(commands.buildDotnetFormat(file, verify, request, clear, channel));
+  },
+  dotnetPublish(file, options, request, clear, onEvent) {
+    const channel = new Channel<BuildEvent>();
+    channel.onmessage = onEvent;
+    return call(commands.buildDotnetPublish(file, options, request, clear, channel));
+  },
+  dotnetEf(file, startup, framework, args, request, clear, onEvent) {
+    const channel = new Channel<BuildEvent>();
+    channel.onmessage = onEvent;
+    return call(commands.buildDotnetEf(file, startup, framework, args, request, clear, channel));
+  },
+  dotnetT4(file, request, clear, onEvent) {
+    const channel = new Channel<BuildEvent>();
+    channel.onmessage = onEvent;
+    return call(commands.buildDotnetT4(file, request, clear, channel));
+  },
+  dotnetCommand(file, command, options, request, clear, onEvent) {
+    const channel = new Channel<BuildEvent>();
+    channel.onmessage = onEvent;
+    return call(commands.buildDotnetCommand(file, command, options, request, clear, channel));
   },
   cancel(request) {
     void commands.cancelRequest(request);
@@ -110,6 +176,14 @@ export interface BuildState {
   file: string | null;
   /** CMake build configuration ID when building a CMake target. */
   cmake: string | null;
+  /** Set when the window shows `dotnet format` of `file`: whether it only verifies. */
+  formatVerify: boolean | null;
+  /** Set when the window shows `dotnet publish` of `file`: what followed the project, for Rerun. */
+  publishOptions: string[] | null;
+  /** Set when the window shows `dotnet build` / `clean` / `restore` of `file`, for Rerun. */
+  dotnetCommand: { command: DotnetCommand; options: string[] } | null;
+  /** The EF Core action a rerun invokes again, so it asks again before changing anything. */
+  rerunAction: string | null;
   title: string;
   system: BuildSystem | null;
   status: BuildStatus | null;
@@ -132,6 +206,10 @@ const INITIAL: BuildState = {
   kind: null,
   file: null,
   cmake: null,
+  formatVerify: null,
+  publishOptions: null,
+  dotnetCommand: null,
+  rerunAction: null,
   title: "",
   system: null,
   status: null,
@@ -151,8 +229,57 @@ const TITLES: Record<BuildKind, string> = { build: "Build", rebuild: "Rebuild", 
 
 /** Appends console output, counting the lines the cap drops from the front. */
 function withOutput(s: BuildState, text: string, kind: ConsoleLine["kind"], cwd?: string) {
-  const lines = appendOutput(s.lines, text, kind, cwd);
-  return { lines, dropped: s.dropped + s.lines.length + outputLines(text).length - lines.length };
+  const toAdd = linesFromOutputText(text, kind, cwd);
+  const lines = appendConsoleLines(s.lines, toAdd);
+  return { lines, dropped: s.dropped + s.lines.length + toAdd.length - lines.length };
+}
+
+/** Whether a queued event is applied during a flush (build may finish before output drains). */
+type BuildEventFilter = (e: BuildEvent) => boolean;
+
+/**
+ * Applies a queued batch in one pass: console lines from every `output`/`step` are appended
+ * once; every `message` is concatenated once; `started`/`progress` and `stepCwd` stay sequential.
+ */
+export function applyBuildEvents(
+  s: BuildState,
+  events: readonly BuildEvent[],
+  accept: BuildEventFilter = () => true,
+): BuildState {
+  let state = s;
+  const pendingLines: ConsoleLine[] = [];
+  const pendingMessages: BuildMessage[] = [];
+
+  for (const e of events) {
+    if (!accept(e)) continue;
+    switch (e.kind) {
+      case "started":
+        state = { ...state, title: e.title, system: e.system, stepCwd: null };
+        break;
+      case "step":
+        state = { ...state, stepCwd: e.cwd };
+        for (const line of linesFromOutputText(`${e.command}\n`, "system", e.cwd)) pendingLines.push(line);
+        break;
+      case "output":
+        // One push per line: a large chunk spread as arguments exceeds WebKit's argument limit.
+        for (const line of linesFromOutputText(e.text, e.stderr ? "err" : "out", state.stepCwd ?? undefined))
+          pendingLines.push(line);
+        break;
+      case "message":
+        pendingMessages.push(e.message);
+        break;
+      case "progress":
+        state = { ...state, message: e.message };
+        break;
+    }
+  }
+  if (pendingLines.length) {
+    const beforeLen = state.lines.length;
+    const lines = appendConsoleLines(state.lines, pendingLines);
+    state = { ...state, lines, dropped: state.dropped + beforeLen + pendingLines.length - lines.length };
+  }
+  if (pendingMessages.length) state = { ...state, messages: state.messages.concat(pendingMessages) };
+  return state;
 }
 
 /** Applies one streamed event (pure; batched by the caller). */
@@ -184,10 +311,12 @@ export async function startBuild(
   file: string | null = null,
   activate = true,
   cmake: string | null = null,
+  initialTitle: string | null = null,
 ): Promise<BuildResult | null> {
   if (isBuilding() || !useProject.getState().project) return null;
   const request = nextRequestId();
-  const taskTitle = TITLES[kind];
+  const taskTitle = initialTitle?.trim() || TITLES[kind];
+  const preparing = tx("Preparing build…");
   const cancel = () => backend.cancel(request);
   const previous = useBuildRun.getState().files;
   useBuildRun.setState({
@@ -198,12 +327,13 @@ export async function startBuild(
     cmake,
     title: taskTitle,
     status: "running",
+    message: preparing,
     files: previous,
   });
   setContext(BUILD_LAST_STATUS, null);
   setContext(BUILD_RUNNING, true);
   showBuildWindow("start", activate);
-  upsertTask({ id: BUILD_TASK_ID, title: taskTitle, message: null, fraction: null, done: false, cancel });
+  upsertTask({ id: BUILD_TASK_ID, title: taskTitle, message: preparing, fraction: null, done: false, cancel });
   return executeBuild(
     request,
     taskTitle,
@@ -237,6 +367,98 @@ export async function startCompileFile(file: string, activate = true): Promise<B
   );
 }
 
+/** A `dotnet` command on one solution or project file, shown as a build. */
+async function startDotnetTask(
+  kind: DotnetTask,
+  taskTitle: string,
+  file: string,
+  state: Pick<Partial<BuildState>, "formatVerify" | "publishOptions" | "dotnetCommand" | "rerunAction">,
+  invoke: (request: RequestId, previous: string[], onEvent: (e: BuildEvent) => void) => Promise<BuildResult>,
+): Promise<BuildResult | null> {
+  if (isBuilding() || !useProject.getState().project) return null;
+  const request = nextRequestId();
+  const cancel = () => backend.cancel(request);
+  const previous = useBuildRun.getState().files;
+  useBuildRun.setState({ ...INITIAL, request, file, ...state, title: taskTitle, status: "running", files: previous });
+  setContext(BUILD_LAST_STATUS, null);
+  setContext(BUILD_RUNNING, true);
+  showBuildWindow("start", true);
+  upsertTask({ id: BUILD_TASK_ID, title: taskTitle, message: null, fraction: null, done: false, cancel });
+  return executeBuild(
+    request,
+    taskTitle,
+    { kind, file, userInitiated: true },
+    (files, onEvent) => invoke(request, files, onEvent),
+    cancel,
+  );
+}
+
+/** Run dotnet format on a solution or project. */
+export function startDotnetFormat(file: string, verify: boolean): Promise<BuildResult | null> {
+  return startDotnetTask("dotnetFormat", "dotnet format", file, { formatVerify: verify }, (request, files, onEvent) =>
+    backend.dotnetFormat(file, verify, request, files, onEvent),
+  );
+}
+
+/** Run dotnet publish on a project. */
+export function startDotnetPublish(file: string, options: string[]): Promise<BuildResult | null> {
+  return startDotnetTask(
+    "dotnetPublish",
+    "dotnet publish",
+    file,
+    { publishOptions: options },
+    (request, files, onEvent) => backend.dotnetPublish(file, options, request, files, onEvent),
+  );
+}
+
+/** Build `startup`, then run `dotnet ef <args>` on the migrations project `file`. */
+export function startDotnetEf(
+  file: string,
+  startup: string,
+  framework: string,
+  args: string[],
+  rerun: string,
+): Promise<BuildResult | null> {
+  return startDotnetTask("dotnetEf", "dotnet ef", file, { rerunAction: rerun }, (request, files, onEvent) =>
+    backend.dotnetEf(file, startup, framework, args, request, files, onEvent),
+  );
+}
+
+/** Render the T4 template `file` with `t4`; `rerun` is the action the Build window's rerun button runs. */
+export function startDotnetT4(file: string, rerun: string): Promise<BuildResult | null> {
+  return startDotnetTask("dotnetT4", "t4", file, { rerunAction: rerun }, (request, files, onEvent) =>
+    backend.dotnetT4(file, request, files, onEvent),
+  );
+}
+
+/** Run dotnet build, clean or restore on a solution or project. */
+export function startDotnetCommand(
+  file: string,
+  command: DotnetCommand,
+  options: string[],
+): Promise<BuildResult | null> {
+  return startDotnetTask(
+    command === "build" ? "dotnetBuild" : command === "clean" ? "dotnetClean" : "dotnetRestore",
+    `dotnet ${command}`,
+    file,
+    { dotnetCommand: { command, options } },
+    (request, files, onEvent) => backend.dotnetCommand(file, command, options, request, files, onEvent),
+  );
+}
+
+/** Notification titles of the dotnet tasks; `null` reports errors and warnings like a build. */
+const DOTNET_SUMMARIES = {
+  dotnetFormat: ["dotnet format completed", "dotnet format failed"],
+  dotnetPublish: ["dotnet publish completed", "dotnet publish failed"],
+  dotnetBuild: null,
+  dotnetClean: ["dotnet clean completed", "dotnet clean failed"],
+  dotnetRestore: ["dotnet restore completed", "dotnet restore failed"],
+  dotnetEf: ["dotnet ef completed", "dotnet ef failed"],
+  dotnetT4: ["t4 completed", "t4 failed"],
+} as const;
+type DotnetTask = keyof typeof DOTNET_SUMMARIES;
+const isDotnetTask = (kind: string): kind is DotnetTask => kind in DOTNET_SUMMARIES;
+
 /** The latest build: its channel may still deliver output after its result (see `executeBuild`). */
 let currentBuild: RequestId | null = null;
 
@@ -244,7 +466,7 @@ let currentBuild: RequestId | null = null;
 async function executeBuild(
   request: RequestId,
   taskTitle: string,
-  meta: { kind: "compileFile" | BuildKind; file: string | null; userInitiated: boolean },
+  meta: { kind: "compileFile" | DotnetTask | BuildKind; file: string | null; userInitiated: boolean },
   invoke: (previous: string[], onEvent: (e: BuildEvent) => void) => Promise<BuildResult>,
   cancel: () => void,
 ): Promise<BuildResult | null> {
@@ -269,10 +491,11 @@ async function executeBuild(
     const events = queue;
     queue = [];
     if (!accepts() || !events.length) return;
-    let s = useBuildRun.getState();
-    for (const e of events) {
-      if (!finished || e.kind === "output" || e.kind === "step") s = { ...s, ...applyBuildEvent(s, e) };
-    }
+    const s = applyBuildEvents(
+      useBuildRun.getState(),
+      events,
+      (e) => !finished || e.kind === "output" || e.kind === "step",
+    );
     useBuildRun.setState(s);
     if (!finished && s.message)
       upsertTask({ id: BUILD_TASK_ID, title: taskTitle, message: s.message, fraction: null, done: false, cancel });
@@ -299,25 +522,28 @@ async function executeBuild(
       files: messageFiles(result.messages),
       message: null,
     });
-    const summary = finishSummary(result);
+    const fixed = isDotnetTask(meta.kind) ? DOTNET_SUMMARIES[meta.kind] : null;
+    const summary = fixed ? fixed[result.success ? 0 : 1] : finishSummary(result);
+    const offerOutput =
+      !result.success || result.warnings > 0 || (meta.userInitiated && !getContext()["toolWindow.build.visible"]);
     notifications().notify({
       group: "run",
       level: result.success ? (result.warnings ? "warning" : "info") : "error",
       title: summary,
       key: "build-finished",
       sticky: false,
-      actions:
-        result.success && !result.warnings
-          ? undefined
-          : [{ label: "Show Build", run: () => toolWindowService().show("build", true) }],
+      actions: offerOutput ? [{ label: "Show Build", run: () => toolWindowService().show("build", true) }] : undefined,
     });
     if (result.success) {
-      notifyBuildCompleted({
-        kind: meta.kind,
-        file: meta.file,
-        system: result.system,
-        userInitiated: meta.userInitiated,
-      });
+      // The .NET tool window's other commands leave nothing for listeners (HotSwap, deployment,
+      // the Unit Tests window) to pick up; its Build does.
+      if (!isDotnetTask(meta.kind) || meta.kind === "dotnetBuild")
+        notifyBuildCompleted({
+          kind: meta.kind === "dotnetBuild" ? "build" : meta.kind,
+          file: meta.file,
+          system: result.system,
+          userInitiated: meta.userInitiated,
+        });
     } else {
       showFailure();
     }
@@ -328,7 +554,8 @@ async function executeBuild(
     if (isCancelled(e)) {
       useBuildRun.setState({ status: "cancelled", files: [], message: null });
     } else {
-      const text = e instanceof Error ? e.message : String(e);
+      const recovery = goSdkRecovery(e);
+      const text = recovery?.body ?? (e instanceof Error ? e.message : String(e));
       useBuildRun.setState((s) => ({
         status: "failed",
         files: [],
@@ -341,6 +568,7 @@ async function executeBuild(
         level: "error",
         title: "Build failed",
         body: text,
+        actions: recovery?.actions,
         key: "build-finished",
       });
       showFailure();
@@ -392,9 +620,7 @@ export function followLaunchBuild(
     const events = queue;
     queue = [];
     if (!ownsBuild() || !events.length) return;
-    let s = useBuildRun.getState();
-    for (const e of events) s = { ...s, ...applyBuildEvent(s, e) };
-    useBuildRun.setState(s);
+    useBuildRun.setState(applyBuildEvents(useBuildRun.getState(), events));
   };
   const take = () => {
     if (owned || isBuilding()) return;
@@ -467,7 +693,14 @@ export function stopBuild() {
 
 /** Runs the last build again (the tool window's rerun button). */
 export function rerunBuild() {
-  const { kind, file, cmake } = useBuildRun.getState();
+  const { kind, file, cmake, formatVerify, publishOptions, dotnetCommand, rerunAction } = useBuildRun.getState();
+  if (rerunAction && file) {
+    void executeAction(rerunAction, file);
+    return Promise.resolve(null);
+  }
+  if (formatVerify !== null && file) return startDotnetFormat(file, formatVerify);
+  if (publishOptions && file) return startDotnetPublish(file, publishOptions);
+  if (dotnetCommand && file) return startDotnetCommand(file, dotnetCommand.command, dotnetCommand.options);
   if (!kind) return file ? startCompileFile(file) : startBuild("build", null);
   return startBuild(kind, file, true, cmake);
 }

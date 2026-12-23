@@ -8,6 +8,9 @@
 //! signed-in `claude`; uses Haiku).
 
 use super::*;
+use crate::conversation::Conversation;
+use crate::model::AgentSubagentStatus;
+use crate::{AgentEntry, AgentToolStatus, timeline::Timeline};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
@@ -24,6 +27,8 @@ struct Seen {
     updates: Vec<(String, Value)>,
     /// `session/request_permission` params.
     asked: Vec<Value>,
+    /// Steer notifications: `(method, id, how many updates came before it)`.
+    steers: Vec<(String, String, usize)>,
 }
 
 struct TestClient {
@@ -34,9 +39,13 @@ struct TestClient {
 
 impl Handler for TestClient {
     fn on_notification(&self, method: &str, params: Value) {
+        let mut seen = self.seen.lock();
         if method == "session/update" {
             let session = params["sessionId"].as_str().unwrap_or_default().to_owned();
-            self.seen.lock().updates.push((session, params["update"].clone()));
+            seen.updates.push((session, params["update"].clone()));
+        } else if method.starts_with("_openidea/steer_") {
+            let at = seen.updates.len();
+            seen.steers.push((method.to_owned(), params["id"].as_str().unwrap_or_default().to_owned(), at));
         }
     }
 
@@ -80,9 +89,15 @@ impl Harness {
             config_dir: Some(config_dir.clone()),
             pending_dir: pending_dir.clone(),
             cwd: cwd.clone(),
+            remote: false,
         };
         let shim = Shim::new(config, cli.clone(), Arc::new(|line| eprintln!("[claude] {line}")));
-        let client = super::super::serve(shim, Arc::new(TestClient { seen: seen.clone(), answers: answers.clone() }));
+        let pid = shim.pid.clone();
+        let client = super::super::serve_with_pid(
+            shim,
+            Arc::new(TestClient { seen: seen.clone(), answers: answers.clone() }),
+            pid,
+        );
         let init: Value = client
             .request("initialize", json!({ "protocolVersion": 1, "clientCapabilities": { "subagents": {} } }), None)
             .await
@@ -197,19 +212,56 @@ async fn interrupt(h: &Harness) -> (Outcome, String) {
     (vec![outcome("cancelled", r), outcome("again", again)], s)
 }
 
+fn banana(session: &str) -> Value {
+    json!({ "sessionId": session, "id": "s1", "prompt": [{ "type": "text", "text": "Also end your answer with the word BANANA." }] })
+}
+
 async fn steer(h: &Harness) -> (Outcome, String) {
     let s = h.new_session().await;
     let prompt = h.prompt(&s, "Run the Bash command `sleep 3 && echo done`, then tell me its output in one line.");
     let steer = async {
         tokio::time::sleep(Duration::from_millis(2500)).await;
-        h.request(
-            "_openidea/steer",
-            json!({ "sessionId": s, "prompt": [{ "type": "text", "text": "Also end your answer with the word BANANA." }] }),
-        )
-        .await
+        h.request("_openidea/steer", banana(&s)).await
     };
     let (r, steered) = tokio::join!(prompt, steer);
     (vec![outcome("prompt", r), outcome("steer", steered)], s)
+}
+
+/// Stops the turn while a steered message waits for the running tool.
+async fn steer_stop(h: &Harness) -> (Outcome, String) {
+    let s = h.new_session().await;
+    let prompt = h.prompt(&s, "Run the Bash command `sleep 5 && echo done`, then tell me its output in one line.");
+    let steer_and_stop = async {
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+        let steered = h.request("_openidea/steer", banana(&s)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        h.client.notify("session/cancel", json!({ "sessionId": s })).unwrap();
+        steered
+    };
+    let (r, steered) = tokio::join!(prompt, steer_and_stop);
+    if h.recording {
+        // Long enough for the CLI to run the steered message, had it kept it.
+        tokio::time::sleep(Duration::from_secs(8)).await;
+    }
+    (vec![outcome("prompt", r), outcome("steer", steered)], s)
+}
+
+/// Asks Claude to take a steered message at once while it waits for a long tool.
+async fn steer_send_now(h: &Harness) -> (Outcome, String) {
+    let s = h.new_session().await;
+    let prompt = h.prompt(&s, "Run the Bash command `sleep 10 && echo done`, then tell me its output in one line.");
+    let steer_then_now = async {
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+        let steered = h.request("_openidea/steer", banana(&s)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let now = h.request("_openidea/steer_now", json!({ "sessionId": s, "id": "s1" })).await;
+        (steered, now)
+    };
+    let (r, (steered, now)) = tokio::join!(prompt, steer_then_now);
+    if h.recording {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+    (vec![outcome("prompt", r), outcome("steer", steered), outcome("now", now)], s)
 }
 
 async fn subagent(h: &Harness) -> (Outcome, String) {
@@ -253,6 +305,8 @@ const SCENARIOS: &[(&str, ScenarioFn)] = &[
     ("tool_approval", |h| Box::pin(tool_approval(h))),
     ("interrupt", |h| Box::pin(interrupt(h))),
     ("steer", |h| Box::pin(steer(h))),
+    ("steer_stop", |h| Box::pin(steer_stop(h))),
+    ("steer_send_now", |h| Box::pin(steer_send_now(h))),
     ("subagent", |h| Box::pin(subagent(h))),
     ("resume", |h| Box::pin(resume(h))),
 ];
@@ -394,7 +448,13 @@ impl Cli for Replay {
             token.cancelled().await;
             drop(cli_out);
         });
-        Ok(cli::CliIo { stdin: Box::pin(shim_in), stdout: Box::pin(shim_out), kill })
+        Ok(cli::CliIo {
+            stdin: Box::pin(shim_in),
+            stdout: Box::pin(shim_out),
+            kill,
+            stop_with_commands: None,
+            pid: None,
+        })
     }
 }
 
@@ -422,6 +482,11 @@ impl Replayed {
     fn sent(&self, n: usize) -> Vec<Value> {
         self.cli.sent.lock()[n].clone()
     }
+
+    /// The steer notifications, without where they came.
+    fn steers(&self) -> Vec<(String, String)> {
+        self.h.seen.lock().steers.iter().map(|(method, id, _)| (method.clone(), id.clone())).collect()
+    }
 }
 
 fn replay_cli(processes: Vec<Vec<Frame>>) -> Arc<Replay> {
@@ -435,7 +500,11 @@ fn replay_cli(processes: Vec<Vec<Frame>>) -> Arc<Replay> {
 }
 
 async fn replay(name: &str) -> Replayed {
-    let cli = replay_cli(load_fixture(name));
+    replay_frames(name, load_fixture(name)).await
+}
+
+async fn replay_frames(name: &str, processes: Vec<Vec<Frame>>) -> Replayed {
+    let cli = replay_cli(processes);
     let (config, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let cwd_path = std::fs::canonicalize(cwd.path()).unwrap();
     let h =
@@ -532,6 +601,35 @@ async fn sessions_without_a_title_get_one_generated() {
     assert_eq!(request["request"]["persist"], true);
 }
 
+/// The summary Claude Code writes after a compaction is a `user` entry the user never typed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loaded_session_hides_its_compaction_summary() {
+    let (config, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let cwd_path = std::fs::canonicalize(cwd.path()).unwrap();
+    let id = "11111111-1111-4111-8111-111111111111";
+    let dir = config.path().join("projects").join(history::escape(&cwd_path));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lines = [
+        json!({"type": "system", "subtype": "compact_boundary", "uuid": "b1", "parentUuid": null, "content": "Conversation compacted"}),
+        json!({"type": "user", "uuid": "s1", "parentUuid": "b1", "isCompactSummary": true, "isVisibleInTranscriptOnly": true,
+            "message": {"role": "user", "content": "This session is being continued from a previous conversation."}}),
+        json!({"type": "user", "uuid": "u1", "parentUuid": "s1", "message": {"role": "user", "content": "after"}}),
+    ];
+    std::fs::write(dir.join(format!("{id}.jsonl")), lines.map(|l| l.to_string()).join("\n")).unwrap();
+    let h = Harness::connect(
+        replay_cli(load_fixture("simple")),
+        config.path().into(),
+        config.path().join("pending"),
+        cwd_path.clone(),
+        Vec::new(),
+    )
+    .await;
+    let load = json!({ "sessionId": id, "cwd": cwd_path, "mcpServers": [] });
+    let _: Result<Value, _> = h.client.request("session/load", load, None).await;
+    let shown: Vec<Value> = h.updates(id, "user_message_chunk").iter().map(|u| u["content"]["text"].clone()).collect();
+    assert_eq!(shown, [json!("after")]);
+}
+
 /// A compaction that doesn't report what the context holds now (no `post_tokens`): the
 /// driver asks Claude Code, and the meter shows that instead of the count from before.
 #[tokio::test(flavor = "multi_thread")]
@@ -562,6 +660,47 @@ async fn a_compaction_without_its_token_count_reads_the_context_usage() {
     }
     assert!(cli.errors.lock().is_empty(), "{:?}", cli.errors.lock());
     assert_eq!(usage.last().map(|u| (u["used"].clone(), u["size"].clone())), Some((json!(4200), json!(200000))));
+    // The compaction's row learns it too.
+    let row = h.updates(&session, "tool_call_update").pop().unwrap();
+    assert_eq!(row["_meta"]["openidea"]["compaction"]["postTokens"], 4200);
+}
+
+/// A reloaded session shows the compaction its transcript records, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loaded_session_shows_its_compaction() {
+    let (config, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let cwd_path = std::fs::canonicalize(cwd.path()).unwrap();
+    let id = "11111111-1111-4111-8111-111111111111";
+    let dir = config.path().join("projects").join(history::escape(&cwd_path));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lines = [
+        json!({"type": "user", "uuid": "u0", "parentUuid": null, "message": {"role": "user", "content": "before"}}),
+        json!({"type": "system", "subtype": "compact_boundary", "uuid": "b1", "parentUuid": null, "logicalParentUuid": "u0",
+            "content": "Conversation compacted", "level": "info",
+            "compactMetadata": {"trigger": "auto", "preTokens": 120000, "postTokens": 32000, "durationMs": 14000}}),
+        json!({"type": "user", "uuid": "u1", "parentUuid": "b1", "message": {"role": "user", "content": "after"}}),
+    ];
+    std::fs::write(dir.join(format!("{id}.jsonl")), lines.map(|l| l.to_string()).join("\n")).unwrap();
+    let h = Harness::connect(
+        replay_cli(load_fixture("simple")),
+        config.path().into(),
+        config.path().join("pending"),
+        cwd_path.clone(),
+        Vec::new(),
+    )
+    .await;
+    let load = json!({ "sessionId": id, "cwd": cwd_path, "mcpServers": [] });
+    let _: Result<Value, _> = h.client.request("session/load", load, None).await;
+    let rows = h.updates(id, "tool_call");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        (rows[0]["toolCallId"].as_str(), rows[0]["status"].as_str()),
+        (Some("compaction:b1"), Some("completed"))
+    );
+    assert_eq!(
+        rows[0]["_meta"]["openidea"]["compaction"],
+        json!({"preTokens": 120000, "postTokens": 32000, "durationMs": 14000})
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -569,6 +708,197 @@ async fn replay_multi_turn() {
     let r = replay("multi_turn").await;
     assert_eq!((r.stop("first"), r.stop("second")), ("end_turn".into(), "end_turn".into()));
     assert!(r.h.text(&r.session, "agent_message_chunk").contains("PEACH"));
+}
+
+/// A session's ultracode switch, as the recorded CLI reports it: listed because the CLI offers
+/// it, turned on and off with `apply_flag_settings`, and left as it was when the CLI refuses.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ultracode_switch_follows_the_cli() {
+    // The recorded start of a session, then the switch turned on, refused, an effort change,
+    // and the switch turned off.
+    let mut process = load_fixture("simple").remove(0);
+    process.truncate(5);
+    let request = |id: &str, settings: Value| {
+        Frame::Shim(json!({"type": "control_request", "request_id": id,
+            "request": {"subtype": "apply_flag_settings", "settings": settings}}))
+    };
+    let answer = |id: &str| {
+        Frame::Cli(
+            json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": {}}}),
+        )
+    };
+    process.extend([
+        request("req_3", json!({ "ultracode": true })),
+        answer("req_3"),
+        request("req_4", json!({ "ultracode": false })),
+        Frame::Cli(json!({"type": "control_response", "response": {
+            "subtype": "error", "request_id": "req_4", "error": "ultracode is not available for this session"}})),
+        request("req_5", json!({ "effortLevel": "high" })),
+        answer("req_5"),
+        request("req_6", json!({ "ultracode": false })),
+        answer("req_6"),
+    ]);
+    let cli = Arc::new(Replay {
+        processes: Mutex::new(VecDeque::from([process])),
+        sent: Arc::default(),
+        launched: Mutex::default(),
+        errors: Arc::default(),
+        kills: Mutex::default(),
+    });
+    let (dir, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let h = Harness::connect(cli.clone(), dir.path().into(), dir.path().join("p"), cwd.path().into(), Vec::new()).await;
+    let r = h.request("session/new", json!({ "cwd": h.cwd, "mcpServers": [] })).await.unwrap();
+    let session = r["sessionId"].as_str().unwrap().to_owned();
+    let switch = |r: &Value| {
+        r["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["id"] == "ultracode")
+            .map(|o| o["currentValue"].clone())
+    };
+    assert_eq!(switch(&r), Some(json!(false)), "{r}");
+
+    // The IDE sends a boolean option's value as a JSON bool.
+    let set = |config_id: &'static str, value: Value| {
+        let session = session.clone();
+        let h = &h;
+        async move {
+            h.request(
+                "session/set_config_option",
+                json!({ "sessionId": session, "configId": config_id, "value": value }),
+            )
+            .await
+        }
+    };
+    let r = set("ultracode", json!(true)).await.unwrap();
+    assert_eq!(switch(&r), Some(json!(true)));
+
+    // Refused by the CLI: an error, and the switch keeps its state.
+    let refused = set("ultracode", json!(false)).await;
+    assert!(
+        matches!(&refused, Err(RpcError::Server { message, .. }) if message.contains("not available")),
+        "{refused:?}"
+    );
+    let r = set("effort", json!("high")).await.unwrap();
+    assert_eq!(switch(&r), Some(json!(true)));
+
+    let r = set("ultracode", json!(false)).await.unwrap();
+    assert_eq!(switch(&r), Some(json!(false)));
+    assert!(cli.errors.lock().is_empty(), "{:?}", cli.errors.lock());
+    // What reached the CLI, in order: a JSON bool for the switch, as for the effort level.
+    let sent: Vec<(String, Value)> = cli.sent.lock()[0]
+        .iter()
+        .skip(2)
+        .map(|m| (m["request_id"].as_str().unwrap().to_owned(), m["request"]["settings"].clone()))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            ("req_3".into(), json!({ "ultracode": true })),
+            ("req_4".into(), json!({ "ultracode": false })),
+            ("req_5".into(), json!({ "effortLevel": "high" })),
+            ("req_6".into(), json!({ "ultracode": false })),
+        ]
+    );
+}
+
+/// Claude Code answers for a model it doesn't list: it runs and stays listed, or its refusal is
+/// returned and the session keeps the model it had.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_claude_code_does_not_list_is_sent_as_typed() {
+    let mut process = load_fixture("simple").remove(0);
+    process.truncate(5);
+    let request = |id: &str, model: &str| {
+        Frame::Shim(json!({"type": "control_request", "request_id": id,
+            "request": {"subtype": "set_model", "model": model}}))
+    };
+    process.extend([
+        request("req_3", "relay/glm-6"),
+        Frame::Cli(json!({"type": "control_response", "response": {
+            "subtype": "success", "request_id": "req_3", "response": {}}})),
+        request("req_4", "typo"),
+        Frame::Cli(json!({"type": "control_response", "response": {
+            "subtype": "error", "request_id": "req_4", "error": "model typo not found"}})),
+        request("req_5", "relay/glm-6"),
+        Frame::Cli(json!({"type": "control_response", "response": {
+            "subtype": "success", "request_id": "req_5", "response": {}}})),
+    ]);
+    let cli = replay_cli(vec![process]);
+    let (dir, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let h = Harness::connect(cli.clone(), dir.path().into(), dir.path().join("p"), cwd.path().into(), Vec::new()).await;
+    let r = h.request("session/new", json!({ "cwd": h.cwd, "mcpServers": [] })).await.unwrap();
+    let session = r["sessionId"].as_str().unwrap().to_owned();
+    let set = |model: &'static str| {
+        h.request("session/set_config_option", {
+            let mut params = json!({ "sessionId": session, "configId": "model", "value": model });
+            params["_meta"] = json!({ "openidea": { "unlistedModel": true } });
+            params
+        })
+    };
+    for _ in 0..2 {
+        let r = set("relay/glm-6").await.unwrap();
+        let options = r["configOptions"].as_array().unwrap();
+        let model = options.iter().find(|o| o["id"] == "model").unwrap();
+        assert_eq!(model["currentValue"], "relay/glm-6");
+        let listed = model["options"].as_array().unwrap().iter().filter(|v| v["value"] == "relay/glm-6").count();
+        assert_eq!(listed, 1);
+        assert!(!options.iter().any(|o| o["id"] == "effort"), "no effort is made up for it");
+        if cli.sent.lock()[0].len() < 5 {
+            let refused = set("typo").await;
+            assert!(
+                matches!(&refused, Err(RpcError::Server { message, .. }) if message.contains("model typo not found")),
+                "{refused:?}"
+            );
+        }
+    }
+    assert!(cli.errors.lock().is_empty(), "{:?}", cli.errors.lock());
+}
+
+/// A Claude Code that doesn't offer ultracode for the session lists no switch and refuses the choice.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_ultracode_the_switch_is_not_listed() {
+    let mut process = load_fixture("simple").remove(0);
+    process.truncate(5);
+    // Claude Code that predates the field, and one that reports it unavailable.
+    for applied in [
+        json!({ "model": "claude-haiku-5-5", "effort": "medium" }),
+        json!({ "model": "claude-haiku-5-5", "ultracode": false, "ultracodeAvailable": false }),
+    ] {
+        if let Some(Frame::Cli(reply)) = process.get_mut(4) {
+            reply["response"]["response"] = json!({ "applied": applied });
+        }
+        let cli = Arc::new(Replay {
+            processes: Mutex::new(VecDeque::from([process.clone()])),
+            sent: Arc::default(),
+            launched: Mutex::default(),
+            errors: Arc::default(),
+            kills: Mutex::default(),
+        });
+        let (dir, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let h =
+            Harness::connect(cli.clone(), dir.path().into(), dir.path().join("p"), cwd.path().into(), Vec::new()).await;
+        let r = h.request("session/new", json!({ "cwd": h.cwd, "mcpServers": [] })).await.unwrap();
+        assert!(!r["configOptions"].as_array().unwrap().iter().any(|o| o["id"] == "ultracode"), "{applied}: {r}");
+        // The choice is refused here, before anything reaches the CLI.
+        let refused = h
+            .request(
+                "session/set_config_option",
+                json!({ "sessionId": r["sessionId"].as_str().unwrap(), "configId": "ultracode", "value": true }),
+            )
+            .await;
+        assert!(
+            matches!(&refused, Err(RpcError::Server { message, .. }) if message == "ultracode has no value true"),
+            "{applied}: {refused:?}"
+        );
+        assert!(
+            cli.sent.lock()[0]
+                .iter()
+                .all(|m| m.pointer("/request/subtype").and_then(Value::as_str) != Some("apply_flag_settings")),
+            "{applied}"
+        );
+        assert!(cli.errors.lock().is_empty(), "{:?}", cli.errors.lock());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -613,15 +943,92 @@ async fn replay_interrupt() {
     assert!(r.sent(0).iter().any(|m| m["request"]["subtype"] == "interrupt"));
 }
 
+const TAKEN: &str = "_openidea/steer_taken";
+const DROPPED: &str = "_openidea/steer_dropped";
+
 #[tokio::test(flavor = "multi_thread")]
 async fn replay_steer() {
     let r = replay("steer").await;
-    assert!(r.result("steer").is_ok(), "{:?}", r.result("steer"));
+    assert_eq!(r.result("steer"), &Ok(json!({ "waits": true })));
     assert_eq!(r.stop("prompt"), "end_turn");
     assert!(r.h.text(&r.session, "agent_message_chunk").contains("BANANA"));
     let steer = r.sent(0).into_iter().filter(|m| m["type"] == "user").nth(1).unwrap();
-    assert_eq!(steer["priority"], "now");
+    assert_eq!(steer["priority"], "next");
     assert!(steer["uuid"].as_str().unwrap().ends_with(history::STEER_MARK));
+    // Taken when the tool finished, before the answer that heeds it.
+    let seen = r.h.seen.lock();
+    let [(method, id, at)] = seen.steers.as_slice() else { panic!("{:?}", seen.steers) };
+    assert_eq!((method.as_str(), id.as_str()), (TAKEN, "s1"));
+    let (before, after) = seen.updates.split_at(*at);
+    assert!(before.iter().any(|(_, u)| u["sessionUpdate"] == "tool_call_update" && u["status"] == "completed"));
+    let text = |updates: &[(String, Value)]| -> String {
+        updates.iter().filter_map(|(_, u)| u["content"]["text"].as_str()).collect()
+    };
+    assert!(!text(before).contains("BANANA") && text(after).contains("BANANA"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replay_steer_stop() {
+    let r = replay("steer_stop").await;
+    assert_eq!(r.result("steer"), &Ok(json!({ "waits": true })));
+    assert_eq!(r.stop("prompt"), "cancelled");
+    assert!(!r.h.text(&r.session, "agent_message_chunk").contains("BANANA"));
+    let interrupt = r.sent(0).into_iter().find(|m| m["request"]["subtype"] == "interrupt").unwrap();
+    assert_eq!(interrupt["request"]["cancel_queued"], true);
+    assert_eq!(r.steers(), [(DROPPED.to_owned(), "s1".to_owned())]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replay_steer_send_now() {
+    let r = replay("steer_send_now").await;
+    assert_eq!(r.result("steer"), &Ok(json!({ "waits": true })));
+    assert!(r.result("now").as_ref().is_ok_and(|now| now["send_now"] == "delivering"), "{:?}", r.result("now"));
+    assert_eq!(r.stop("prompt"), "end_turn");
+    let sent = r.sent(0);
+    let steer = sent.iter().filter(|m| m["type"] == "user").nth(1).unwrap();
+    let interrupt = sent.iter().find(|m| m["request"]["subtype"] == "interrupt").unwrap();
+    assert_eq!(interrupt["request"]["send_now"], true);
+    assert_eq!(interrupt["request"]["message_uuid"], steer["uuid"]);
+    assert_eq!(r.steers(), [(TAKEN.to_owned(), "s1".to_owned())]);
+}
+
+/// A turn that ends while Claude Code still holds a steer withdraws it, so it can't run on
+/// its own later, and the client hears it was dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn steers_claude_never_took_are_withdrawn_when_the_turn_ends() {
+    let mut process = load_fixture("steer").remove(0);
+    let steer = process
+        .iter()
+        .find_map(|f| match f {
+            Frame::Shim(m) if m["priority"] == "next" => m["uuid"].as_str().map(str::to_owned),
+            _ => None,
+        })
+        .unwrap();
+    // The CLI never starts it, and its result names no message.
+    process.retain(|f| !matches!(f, Frame::Cli(m) if m["command_uuid"] == steer.as_str()));
+    let result = process.iter().position(|f| matches!(f, Frame::Cli(m) if m["type"] == "result")).unwrap();
+    if let Frame::Cli(m) = &mut process[result] {
+        let m = m.as_object_mut().unwrap();
+        m.remove("user_message_uuids");
+        m.remove("user_message_uuid");
+    }
+    process.splice(
+        result + 1..result + 1,
+        [
+            Frame::Shim(json!({"type": "control_request", "request_id": "withdraw",
+                "request": {"subtype": "cancel_async_message", "message_uuid": steer}})),
+            Frame::Cli(
+                json!({"type": "control_response", "response": {"subtype": "success", "request_id": "withdraw"}}),
+            ),
+        ],
+    );
+    let r = replay_frames("steer", vec![process]).await;
+    assert_eq!(r.stop("prompt"), "end_turn");
+    let sent = r.sent(0);
+    let steer = &sent.iter().filter(|m| m["type"] == "user").nth(1).unwrap()["uuid"];
+    let withdraw = sent.iter().find(|m| m["request"]["subtype"] == "cancel_async_message").unwrap();
+    assert_eq!(&withdraw["request"]["message_uuid"], steer);
+    assert_eq!(r.steers(), [(DROPPED.to_owned(), "s1".to_owned())]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -638,6 +1045,47 @@ async fn replay_subagent() {
     assert_eq!(answer["content"][0]["text"], "sub");
     // Its own work is in its own session.
     assert!(!r.h.updates(&child, "tool_call").is_empty() || !r.h.updates(&child, "agent_message_chunk").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reloaded_session_knows_its_subagents() {
+    for status in ["completed", "async_launched"] {
+        let mut process = load_fixture("resume").pop().unwrap();
+        let at = process.iter().position(|f| matches!(f, Frame::Cli(m) if m["type"] == "result")).unwrap();
+        process.splice(
+            at..at,
+            [
+                Frame::Cli(json!({"type": "system", "subtype": "task_started", "task_type": "local_agent",
+                "task_id": "a1", "run_id": "second", "tool_use_id": "send", "is_backgrounded": true})),
+                Frame::Cli(json!({"type": "control_request", "request_id": "ask", "request": {
+                "subtype": "can_use_tool", "agent_id": "a1", "tool_use_id": "bash", "tool_name": "Bash",
+                "input": {"command": "sleep 1"},
+                "decision_reason": "confirm", "decision_reason_type": "hook"}})),
+                Frame::Shim(json!({"type": "control_response"})),
+            ],
+        );
+        let cli = replay_cli(vec![process]);
+        let (config, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let cwd_path = std::fs::canonicalize(cwd.path()).unwrap();
+        let dir = config.path().join("projects").join(history::escape(&cwd_path));
+        std::fs::create_dir_all(&dir).unwrap();
+        let launch = json!({"type": "assistant", "uuid": "u1", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "child", "name": "Agent", "input": {"prompt": "Reply one",
+                "run_in_background": status == "async_launched"}}]}});
+        let result = json!({"type": "user", "uuid": "u2", "parentUuid": "u1",
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "child", "content": "OK"}]},
+            "toolUseResult": {"agentId": "a1", "status": status}});
+        std::fs::write(dir.join("root.jsonl"), format!("{launch}\n{result}\n")).unwrap();
+        let h =
+            Harness::connect(cli.clone(), config.path().into(), config.path().join("p"), cwd_path, Vec::new()).await;
+        h.request("session/load", json!({"sessionId": "root", "cwd": h.cwd, "mcpServers": []})).await.unwrap();
+        h.prompt("root", "Continue").await.unwrap();
+        assert!(cli.errors.lock().is_empty());
+        let seen = h.seen.lock();
+        assert_eq!(seen.asked.len(), 1);
+        assert_eq!(seen.asked[0]["sessionId"], "child", "{status}");
+        assert_eq!(security::explicit_ask(&seen.asked[0]), Some(&json!({"reason": "confirm"})));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -693,6 +1141,73 @@ async fn fork_session_can_start_a_recorded_session_under_the_hosts_id() {
     let saved: Value =
         serde_json::from_slice(&std::fs::read(pending.path().join(format!("{target}.json"))).unwrap()).unwrap();
     assert_eq!(saved, json!({ "fork": source, "id": target, "at": null }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_session_pins_the_cut_to_the_kept_turns() {
+    struct NoLaunch;
+    impl Cli for NoLaunch {
+        fn launch(&self, _: &Launch, _: OnStderr) -> std::io::Result<cli::CliIo> {
+            panic!("session/fork must not launch the CLI")
+        }
+    }
+
+    let config = tempfile::tempdir().unwrap();
+    let pending = tempfile::tempdir().unwrap();
+    let h = Harness::connect(
+        Arc::new(NoLaunch),
+        config.path().to_path_buf(),
+        pending.path().to_path_buf(),
+        std::env::temp_dir(),
+        Vec::new(),
+    )
+    .await;
+    let source = "11111111-1111-4111-8111-111111111111";
+    // Two finished turns and a third still running.
+    let dir = config.path().join("projects").join(history::escape(&h.cwd));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut parent = Value::Null;
+    let mut lines = String::new();
+    for (uuid, kind, text) in [
+        ("u1", "user", "one"),
+        ("a1", "assistant", "1"),
+        ("u2", "user", "two"),
+        ("a2", "assistant", "2"),
+        ("u3", "user", "three"),
+        ("a3", "assistant", "partial"),
+    ] {
+        let entry = json!({"type": kind, "uuid": uuid, "parentUuid": parent,
+            "message": {"role": kind, "content": [{"type": "text", "text": text}]}});
+        lines += &format!("{entry}\n");
+        parent = json!(uuid);
+    }
+    std::fs::write(dir.join(format!("{source}.jsonl")), lines).unwrap();
+
+    let fork = |target: &'static str, turns: u64| {
+        h.request(
+            "session/fork",
+            json!({
+                "sessionId": source,
+                "cwd": h.cwd,
+                "mcpServers": [],
+                "_meta": { "openidea": { "forkSessionId": target, "forkTurns": turns } }
+            }),
+        )
+    };
+    let saved = |target: &str| -> Value {
+        serde_json::from_slice(&std::fs::read(pending.path().join(format!("{target}.json"))).unwrap()).unwrap()
+    };
+
+    let target = "22222222-2222-4222-8222-222222222222";
+    let reply = fork(target, 2).await.unwrap();
+    assert_eq!(reply.pointer("/_meta/openidea/forkTurns"), Some(&json!(2)));
+    assert_eq!(saved(target), json!({ "fork": source, "id": target, "at": "a2" }));
+
+    // More turns than the transcript holds: left to the host to settle.
+    let target = "33333333-3333-4333-8333-333333333333";
+    let reply = fork(target, 4).await.unwrap();
+    assert_eq!(reply.pointer("/_meta/openidea/forkTurns"), None);
+    assert_eq!(saved(target), json!({ "fork": source, "id": target, "at": null }));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -769,7 +1284,13 @@ impl Cli for Recorder {
                 }
             }
         });
-        Ok(cli::CliIo { stdin: Box::pin(shim_in), stdout: Box::pin(shim_out), kill: real.kill })
+        Ok(cli::CliIo {
+            stdin: Box::pin(shim_in),
+            stdout: Box::pin(shim_out),
+            kill: real.kill,
+            stop_with_commands: None,
+            pid: real.pid,
+        })
     }
 }
 
@@ -799,7 +1320,14 @@ fn scrub(frame: &mut Value) -> bool {
                 json!([{ "name": "review", "description": "Review a pull request", "argumentHint": "" },
                        { "name": "init", "description": "Write a CLAUDE.md", "argumentHint": "" }]),
             );
-            for k in ["agents", "account", "available_output_styles", "user_output_styles_dir", "output_style"] {
+            for k in [
+                "agents",
+                "account",
+                "stored_login_organization_uuid",
+                "available_output_styles",
+                "user_output_styles_dir",
+                "output_style",
+            ] {
                 o.remove(k);
             }
         }
@@ -897,6 +1425,77 @@ async fn record_claude_fixtures() {
     }
 }
 
+/// Claude Code 2.1.332 sends init and result without session_state_changed when
+/// a background task wakes it. Stop must interrupt that turn, not the next prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_background_wake_without_session_state_can_be_stopped() {
+    let mut process = load_fixture("simple").remove(0);
+    process.retain(|f| !matches!(f, Frame::Cli(m) if m["subtype"] == "session_state_changed"));
+    let wake = || {
+        [
+            Frame::Cli(json!({"type": "system", "subtype": "task_notification", "status": "completed"})),
+            Frame::Cli(json!({"type": "system", "subtype": "init"})),
+            Frame::Cli(json!({"type": "system", "subtype": "status", "status": "requesting"})),
+            Frame::Cli(json!({"type": "system", "subtype": "status", "status": "requesting"})),
+        ]
+    };
+    let result = |reason: &str| {
+        Frame::Cli(json!({
+            "type": "result", "origin": {"kind": "task-notification"}, "terminal_reason": reason,
+        }))
+    };
+    process.extend(wake());
+    process.push(result("completed"));
+    process.extend(wake());
+    process.extend([
+        Frame::Shim(json!({"type": "control_request", "request_id": "stop", "request": {"subtype": "interrupt"}})),
+        Frame::Cli(json!({"type": "control_response", "response": {"subtype": "success", "request_id": "stop"}})),
+        result("aborted_tools"),
+        Frame::Shim(json!({"type": "user", "uuid": "next-prompt"})),
+        Frame::Cli(json!({"type": "result", "origin": {"kind": "human"}, "user_message_uuid": "next-prompt"})),
+    ]);
+    let cli = replay_cli(vec![process]);
+    let (dir, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let h = Harness::connect(cli.clone(), dir.path().into(), dir.path().join("p"), cwd.path().into(), Vec::new()).await;
+    let s = h.new_session().await;
+    let states = || h.updates(&s, SESSION_STATE_UPDATE).into_iter().map(|u| u["state"].clone()).collect::<Vec<_>>();
+    h.prompt(&s, "start").await.unwrap();
+    h.settle().await;
+    assert_eq!(states(), ["running", "idle", "running"]);
+    h.client.notify("session/cancel", json!({ "sessionId": s })).unwrap();
+    h.settle().await;
+    assert_eq!(states(), ["running", "idle", "running", "idle"]);
+    assert_eq!(h.prompt(&s, "next").await.unwrap()["stopReason"], "end_turn");
+    assert!(cli.errors.lock().is_empty(), "{:?}", cli.errors.lock());
+}
+
+/// Claude Code sends its suggestion after the turn; one that comes once the next prompt runs is
+/// about the conversation before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn suggests_the_next_prompt_between_turns() {
+    let suggestion = |text: &str| Frame::Cli(json!({ "type": "prompt_suggestion", "suggestion": text }));
+    let mut process = load_fixture("simple").remove(0);
+    process.extend([
+        suggestion("add unit tests for it"),
+        Frame::Shim(json!({"type": "user", "uuid": "next-prompt"})),
+        suggestion("too late"),
+        Frame::Cli(json!({"type": "result", "origin": {"kind": "human"}, "user_message_uuid": "next-prompt"})),
+    ]);
+    let cli = replay_cli(vec![process]);
+    let (dir, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let h = Harness::connect(cli.clone(), dir.path().into(), dir.path().join("p"), cwd.path().into(), Vec::new()).await;
+    let s = h.new_session().await;
+    h.prompt(&s, "start").await.unwrap();
+    h.settle().await;
+    h.prompt(&s, "next").await.unwrap();
+    h.settle().await;
+    let suggested = h.updates(&s, "prompt_suggestions_update");
+    assert_eq!(suggested.len(), 1, "{suggested:?}");
+    assert_eq!(suggested[0]["suggestions"][0]["prompt"][0]["text"], "add unit tests for it");
+    assert_eq!(cli.sent.lock()[0][0]["request"]["promptSuggestions"], true);
+    assert!(cli.errors.lock().is_empty(), "{:?}", cli.errors.lock());
+}
+
 /// A stop that reaches the shim before its prompt (they race) still stops the turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stop_ahead_of_its_prompt_cancels_it() {
@@ -965,6 +1564,81 @@ async fn a_failed_turn_reports_its_failure() {
     }
 }
 
+struct RollbackCli {
+    replay: Arc<Replay>,
+    events: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl Cli for RollbackCli {
+    fn launch(&self, launch: &Launch, stderr: OnStderr) -> std::io::Result<cli::CliIo> {
+        let mut io = self.replay.launch(launch, stderr)?;
+        self.events.lock().push("launch");
+        let (stop, mut requests) = tokio::sync::mpsc::channel::<oneshot::Sender<()>>(1);
+        let events = self.events.clone();
+        let kill = io.kill.clone();
+        tokio::spawn(async move {
+            if let Some(done) = requests.recv().await {
+                events.lock().push("stop with commands");
+                kill.cancel();
+                let _ = done.send(());
+            }
+        });
+        io.stop_with_commands = Some(stop);
+        Ok(io)
+    }
+}
+
+async fn check_command_stop_on_rollback(reject: bool) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let handshake: Vec<_> = ["initialize", "get_settings"].into_iter().flat_map(|request| [
+        Frame::Shim(json!({"type": "control_request", "request_id": format!("id-{request}"), "request": {"subtype": request}})),
+        Frame::Cli(json!({"type": "control_response", "response": {
+            "subtype": "success", "request_id": format!("id-{request}"), "response": {}
+        }})),
+    ]).collect();
+    let cli = Arc::new(RollbackCli { replay: replay_cli(vec![handshake.clone(), handshake]), events: events.clone() });
+    let config = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let h = Harness::connect(
+        cli,
+        config.path().into(),
+        config.path().join("pending"),
+        cwd.path().canonicalize().unwrap(),
+        vec![],
+    )
+    .await;
+    let id = h.new_session().await;
+    let path = history::transcript(config.path(), &h.cwd, &id);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let entries = [
+        json!({"type":"user","uuid":"u1","message":{"content":"first"}}),
+        json!({"type":"user","uuid":"u2","parentUuid":"u1","message":{"content":"second"}}),
+    ];
+    std::fs::write(path, entries.map(|e| e.to_string()).join("\n")).unwrap();
+    assert_eq!(*events.lock(), ["launch"]);
+    events.lock().clear();
+    let turns = if reject { 3 } else { 1 };
+    let answer = h.request("_openidea/rollback", json!({"sessionId":id,"turns":turns})).await;
+    events.lock().push("answer");
+    if reject {
+        assert!(answer.unwrap_err().to_string().contains("the session has only 2 turns"));
+        assert_eq!(*events.lock(), ["answer"]);
+    } else {
+        answer.unwrap();
+        assert_eq!(*events.lock(), ["stop with commands", "launch", "answer"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_stops_the_commands_before_it_answers() {
+    check_command_stop_on_rollback(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_rollback_leaves_commands_running() {
+    check_command_stop_on_rollback(true).await;
+}
+
 /// Fork and undo against the real CLI, across connections, in a symlinked directory
 /// (macOS `/tmp`).
 #[tokio::test(flavor = "multi_thread")]
@@ -1015,6 +1689,123 @@ async fn live_fork_and_rollback() {
     assert!(answer.contains("APPLE") && !answer.contains("BOAT"), "rolled back: {answer}");
 }
 
+// ---------- version probe ----------
+
+/// A shim connection used only for `initialize` (no session processes).
+#[cfg(unix)]
+struct VersionOnlyCli;
+
+#[cfg(unix)]
+impl Cli for VersionOnlyCli {
+    fn launch(&self, _: &Launch, _: OnStderr) -> std::io::Result<cli::CliIo> {
+        panic!("version probe tests must not launch a session")
+    }
+}
+
+#[cfg(unix)]
+fn fake_claude_version_script(dir: &Path, log: Option<&Path>) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = dir.join("fake-claude");
+    let pid_file = dir.join("version.pid");
+    let log_line = log.map(|p| format!("printf 'x\\n' >> '{}'\n", p.display())).unwrap_or_default();
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n{log_line}if [ \"$1\" = \"--version\" ]; then echo $$ > '{}'; exec sleep 60; fi\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+#[cfg(unix)]
+fn version_probe_pid(dir: &Path) -> u32 {
+    std::fs::read_to_string(dir.join("version.pid")).unwrap().trim().parse().unwrap()
+}
+
+#[cfg(unix)]
+fn assert_version_probe_gone(pid: u32) {
+    let gone = (0..50).any(|_| {
+        if ide_core::process::process_alive(pid) {
+            std::thread::sleep(Duration::from_millis(20));
+            false
+        } else {
+            true
+        }
+    });
+    assert!(gone, "version probe {pid} still running after the timeout");
+}
+
+#[cfg(unix)]
+async fn initialize_with_program(program: &str, remote: bool) -> (Value, Duration) {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let answers = Arc::new(Mutex::new(VecDeque::new()));
+    let cwd = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let config = Config {
+        program: program.into(),
+        args: Vec::new(),
+        env: Vec::new(),
+        config_dir: None,
+        pending_dir: tempfile::tempdir().unwrap().keep(),
+        cwd: cwd.clone(),
+        remote,
+    };
+    let shim = Shim::new(config, Arc::new(VersionOnlyCli), Arc::new(|_| {}));
+    let client = super::super::serve(shim, Arc::new(TestClient { seen, answers }));
+    let start = std::time::Instant::now();
+    let init = tokio::time::timeout(
+        Duration::from_secs(6),
+        client.request("initialize", json!({ "protocolVersion": 1, "clientCapabilities": { "subagents": {} } }), None),
+    )
+    .await
+    .expect("initialize must answer within six seconds")
+    .unwrap();
+    (init, start.elapsed())
+}
+
+/// A `claude --version` that never returns must not hold up `initialize` past the probe timeout.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hanging_version_probe_does_not_delay_initialize() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = fake_claude_version_script(dir.path(), None);
+    let (init, elapsed) = initialize_with_program(&script.to_string_lossy(), false).await;
+    assert!(elapsed < Duration::from_secs(6), "initialize took {:?}", elapsed);
+    assert!(init["agentInfo"]["version"].is_null());
+    assert_version_probe_gone(version_probe_pid(dir.path()));
+}
+
+/// Two local connections with the same probe key must reuse one `--version` run.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn version_probe_is_cached_across_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let script = fake_claude_version_script(dir.path(), Some(&log));
+    let program = script.to_string_lossy().into_owned();
+    let (_, first) = initialize_with_program(&program, false).await;
+    assert!(first < Duration::from_secs(6));
+    let (_, second) = initialize_with_program(&program, false).await;
+    assert!(second < Duration::from_millis(500), "cached probe took {:?}", second);
+    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+}
+
+/// A remote launch must not reuse a local cache entry with the same program, cwd and env.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_version_probe_does_not_reuse_the_local_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let script = fake_claude_version_script(dir.path(), Some(&log));
+    let program = script.to_string_lossy().into_owned();
+    initialize_with_program(&program, false).await;
+    initialize_with_program(&program, true).await;
+    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 2);
+}
+
 // ---------- pure translations ----------
 
 #[test]
@@ -1045,8 +1836,60 @@ fn prompts_become_user_messages() {
     assert!(!new_uuid(false).ends_with(history::STEER_MARK));
 }
 
+#[test]
+fn native_claude_translates_pdf_resource_blobs_to_document_blocks() {
+    let m = user_message(
+        &json!([
+            {"type": "text", "text": "summarize"},
+            {"type": "resource", "resource": {"uri": "file:///p/my%20spec.pdf", "mimeType": "application/pdf", "blob": "JVBERi0="}},
+            {"type": "resource", "resource": {"uri": "file:///p/other.bin", "mimeType": "application/octet-stream", "blob": "AAAA"}},
+        ]),
+        "u2",
+        false,
+    );
+    assert_eq!(
+        m["message"]["content"],
+        json!([
+            {"type": "text", "text": "summarize"},
+            {
+                "type": "document",
+                "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="},
+                "title": "my spec.pdf",
+            },
+            {"type": "text", "text": "[@other.bin](file:///p/other.bin)"},
+        ])
+    );
+}
+
+#[test]
+fn native_claude_passes_the_editor_context_block_as_text() {
+    let m = user_message(
+        &json!([
+            {"type": "text", "text": "fix it"},
+            {"type": "text", "text": "<ide-context>\nThe user has a.rs open in the editor.\n</ide-context>",
+             "_meta": {"openidea": {"editorContext": true}}},
+        ]),
+        "u1",
+        false,
+    );
+    assert_eq!(
+        m["message"]["content"],
+        json!([
+            {"type": "text", "text": "fix it"},
+            {"type": "text", "text": "<ide-context>\nThe user has a.rs open in the editor.\n</ide-context>"},
+        ])
+    );
+}
+
 fn turn(uuids: &[&str], cancelled: bool) -> Turn {
-    Turn { uuids: uuids.iter().map(|u| (*u).to_owned()).collect(), done: None, cancelled, failure: None }
+    Turn {
+        uuids: uuids.iter().map(|u| (*u).to_owned()).collect(),
+        finished: Vec::new(),
+        waiting: Vec::new(),
+        done: None,
+        cancelled,
+        failure: None,
+    }
 }
 
 #[test]
@@ -1058,6 +1901,26 @@ fn which_result_ends_a_turn() {
     assert!(!belongs(&t, &json!({"origin": {"kind": "task-notification"}})), "Claude Code's own turn");
     assert!(belongs(&t, &json!({"origin": {"kind": "human"}, "user_message_uuids": ["b"]})), "the prompt's own result");
     assert!(belongs(&turn(&["a", "b"], true), &json!({"user_message_uuids": ["a"]})));
+}
+
+#[test]
+fn a_turn_waits_for_a_steer_a_later_one_overtook() {
+    let waiting = |uuid: &str| Waiting { uuid: uuid.to_owned(), id: format!("id-{uuid}"), now: false };
+    let mut t = turn(&["p", "x", "y"], false);
+    t.waiting.push(waiting("x"));
+    t.finished = vec!["p".into(), "y".into()];
+    assert!(!t.over_after("y"), "x still waits");
+    assert!(!belongs(&t, &json!({"user_message_uuids": ["y"]})));
+
+    t.waiting.clear();
+    t.finished.push("x".into());
+    assert!(t.over_after("x"));
+    assert!(t.over_after("y"));
+
+    let mut stopped = turn(&["p", "x"], true);
+    stopped.waiting.push(waiting("x"));
+    stopped.finished.push("x".into());
+    assert!(stopped.over_after("p"), "Stop does not wait for steers");
 }
 
 #[test]
@@ -1115,6 +1978,23 @@ fn failures_reported_as_assistant_messages() {
     assert_eq!(failure_of(&real, None), None);
 }
 
+/// What the CLI sends in `bypassPermissions` for a hook's `ask` and for an `ask` rule.
+#[test]
+fn a_hook_or_rule_that_asks_is_told_from_an_ordinary_request() {
+    let hook = json!({"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "touch probe-file"},
+        "decision_reason": "confirm this command", "decision_reason_type": "hook",
+        "decision_reason_hook_event": "PreToolUse", "decision_reason_hook_source": "settings"});
+    assert_eq!(explicit_ask(&hook), Some(json!({"reason": "confirm this command"})));
+    let rule = json!({"decision_reason_type": "rule", "decision_reason_rule_source": "userSettings"});
+    assert_eq!(explicit_ask(&rule), Some(json!({"reason": null})));
+    assert_eq!(explicit_ask(&json!({"tool_name": "Bash"})), None);
+    let ids = |explicit| -> Vec<Value> {
+        permission_options("Bash", explicit).as_array().unwrap().iter().map(|o| o["optionId"].clone()).collect()
+    };
+    assert_eq!(ids(false), ["allow", "allow-always", "reject"]);
+    assert_eq!(ids(true), ["allow", "reject"]);
+}
+
 #[test]
 fn permission_answers() {
     let input = json!({"command": "ls"});
@@ -1156,6 +2036,26 @@ fn api_retries_are_announced() {
         out[0].update,
         json!({"sessionUpdate": crate::RETRY_UPDATE, "attempt": 3, "maxRetries": 10, "retryDelayMs": 4000,
             "error": "Connection error."})
+    );
+}
+
+#[test]
+fn a_turnless_session_state_is_autonomous() {
+    let state = |state: &str| {
+        autonomous_state(&json!({
+            "type": "system", "subtype": "session_state_changed", "state": state,
+        }))
+    };
+    assert_eq!(state("running"), Some(true));
+    assert_eq!(state("idle"), Some(false));
+    assert_eq!(state("requires_action"), None);
+    assert_eq!(autonomous_state(&json!({"type": "system", "subtype": "task_notification"})), None);
+    assert_eq!(autonomous_state(&json!({"type": "result", "origin": {"kind": "human"}})), None);
+    assert_eq!(
+        autonomous_state(&json!({
+            "type": "system", "subtype": "status", "status": "requesting", "parent_tool_use_id": "child",
+        })),
+        None
     );
 }
 
@@ -1223,8 +2123,136 @@ fn a_compaction_replaces_the_context_usage() {
     // The `/compact` turn's result reports what compaction left, not the count from before.
     assert_eq!(t.on_result(&result)[0].update["used"], 120);
     // Without `post_tokens` nothing is known yet (the driver asks): the stale count stays out.
-    assert!(t.on_message(&boundary(json!({"trigger": "auto", "pre_tokens": 950}))).is_empty());
+    let out = t.on_message(&boundary(json!({"trigger": "auto", "pre_tokens": 950})));
+    assert!(out.iter().all(|u| u.update["sessionUpdate"] != "usage_update"));
     assert!(t.on_result(&result).is_empty());
+}
+
+/// The compaction rows a conversation shows after the updates of `t` for `messages`.
+fn compaction_rows(t: &mut Translator, timeline: &mut Timeline, messages: &[Value]) -> Vec<AgentEntry> {
+    for msg in messages {
+        let updates = match msg["type"].as_str() {
+            Some("system") if msg["subtype"] == "status" => t.on_compact_status(msg, false).into_iter().collect(),
+            Some("result") => t.on_result(msg),
+            _ => t.on_message(msg),
+        };
+        for u in updates {
+            timeline.apply(&u.update);
+        }
+    }
+    timeline.entries.iter().filter(|e| matches!(e, AgentEntry::Tool { compaction: Some(_), .. })).cloned().collect()
+}
+
+fn compact_status(status: Value) -> Value {
+    let mut msg = json!({"type": "system", "subtype": "status", "status": null, "uuid": "s", "session_id": "s"});
+    msg.as_object_mut().unwrap().extend(status.as_object().unwrap().clone());
+    msg
+}
+
+fn compact_boundary(uuid: &str, meta: Value) -> Value {
+    json!({"type": "system", "subtype": "compact_boundary", "uuid": uuid, "session_id": "s", "compact_metadata": meta})
+}
+
+/// (status, tokens before, tokens after, stopped, whether its duration is known) of a row.
+fn compaction_state(e: &AgentEntry) -> (AgentToolStatus, Option<u32>, Option<u32>, bool, bool) {
+    let AgentEntry::Tool { status, compaction: Some(c), started_ms, ended_ms, .. } = e else { panic!("{e:?}") };
+    (*status, c.pre_tokens, c.post_tokens, c.stopped, started_ms.is_some() && ended_ms.is_some())
+}
+
+#[test]
+fn compactions_show_as_one_row_each_with_their_tokens() {
+    let (mut t, mut timeline) = (Translator::new("s", PathBuf::from("/w"), true), Timeline::default());
+    let start = compact_status(json!({"status": "compacting"}));
+    let done = compact_status(json!({"compact_result": "success"}));
+    // Claude Code repeats `compacting` while it runs; a mode change meanwhile ends nothing.
+    let mode = compact_status(json!({"permissionMode": "plan"}));
+    let rows = compaction_rows(&mut t, &mut timeline, &[start.clone(), start.clone(), mode]);
+    assert_eq!(
+        rows.iter().map(compaction_state).collect::<Vec<_>>(),
+        [(AgentToolStatus::Running, None, None, false, false)]
+    );
+    let first = compact_boundary("b1", json!({"trigger": "manual", "pre_tokens": 120_000, "post_tokens": 32_000}));
+    let rows = compaction_rows(&mut t, &mut timeline, &[done.clone(), first]);
+    let one = (AgentToolStatus::Completed, Some(120_000), Some(32_000), false, true);
+    assert_eq!(rows.iter().map(compaction_state).collect::<Vec<_>>(), [one]);
+    // The next one, with its boundary ahead of its result.
+    let second = compact_boundary("b2", json!({"trigger": "auto", "pre_tokens": 90_000, "post_tokens": 20_000}));
+    let rows = compaction_rows(&mut t, &mut timeline, &[start, second, done]);
+    let two = (AgentToolStatus::Completed, Some(90_000), Some(20_000), false, true);
+    assert_eq!(rows.iter().map(compaction_state).collect::<Vec<_>>(), [one, two]);
+}
+
+#[test]
+fn a_compaction_nobody_saw_start_shows_only_a_reported_duration() {
+    let (mut t, mut timeline) = (Translator::new("s", PathBuf::from("/w"), true), Timeline::default());
+    let rows = compaction_rows(
+        &mut t,
+        &mut timeline,
+        &[
+            compact_boundary("b1", json!({"trigger": "auto", "pre_tokens": 90_000})),
+            compact_boundary(
+                "b2",
+                json!({"trigger": "auto", "pre_tokens": 90_000, "post_tokens": 9_000, "duration_ms": 4200}),
+            ),
+        ],
+    );
+    assert_eq!(
+        rows.iter().map(compaction_state).collect::<Vec<_>>(),
+        [
+            (AgentToolStatus::Completed, Some(90_000), None, false, false),
+            (AgentToolStatus::Completed, Some(90_000), Some(9_000), false, true)
+        ]
+    );
+    let AgentEntry::Tool { started_ms: Some(from), ended_ms: Some(to), .. } = &rows[1] else { panic!() };
+    assert_eq!((to - from).round(), 4200.0);
+}
+
+#[test]
+fn a_failed_compaction_says_why_and_the_next_one_gets_its_own_row() {
+    let (mut t, mut timeline) = (Translator::new("s", PathBuf::from("/w"), true), Timeline::default());
+    let failed =
+        compact_status(json!({"compact_result": "failed", "compact_error": "Not enough messages to compact."}));
+    let rows =
+        compaction_rows(&mut t, &mut timeline, &[compact_status(json!({"status": "compacting"})), failed.clone()]);
+    assert_eq!(rows.len(), 1);
+    let AgentEntry::Tool { status, output, compaction: Some(c), .. } = &rows[0] else { panic!() };
+    assert_eq!((*status, c.stopped), (AgentToolStatus::Failed, false));
+    assert_eq!(output.as_deref(), Some("Not enough messages to compact."));
+    // Refused before it started, in a later turn.
+    t.new_turn();
+    let rows = compaction_rows(&mut t, &mut timeline, &[failed]);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(compaction_state(&rows[1]).0, AgentToolStatus::Failed);
+    // The conversation goes on; a boundary now is another compaction's.
+    let said = json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "m", "content": [{"type": "text", "text": "ok"}]}});
+    let rows = compaction_rows(&mut t, &mut timeline, &[said, compact_boundary("b", json!({"pre_tokens": 9}))]);
+    assert_eq!(rows.len(), 3);
+}
+
+#[test]
+fn a_cut_off_compaction_stops_and_a_late_boundary_completes_it() {
+    let start = compact_status(json!({"status": "compacting"}));
+    let stopped = (AgentToolStatus::Failed, None, None, true, true);
+    // Its turn ends with nothing more about it, or Claude Code gives up, or the user stopped it.
+    for end in [
+        json!({"type": "result"}),
+        compact_status(json!({})),
+        compact_status(json!({"compact_result": "failed", "compact_error": "aborted"})),
+    ] {
+        let (mut t, mut timeline) = (Translator::new("s", PathBuf::from("/w"), true), Timeline::default());
+        let rows = compaction_rows(&mut t, &mut timeline, &[start.clone(), end.clone()]);
+        assert_eq!(rows.iter().map(compaction_state).collect::<Vec<_>>(), [stopped], "{end}");
+        let late = compact_boundary("b", json!({"pre_tokens": 100, "post_tokens": 10}));
+        let rows = compaction_rows(&mut t, &mut timeline, &[late]);
+        let done = (AgentToolStatus::Completed, Some(100), Some(10), false, true);
+        assert_eq!(rows.iter().map(compaction_state).collect::<Vec<_>>(), [done], "{end}");
+    }
+    let mut t = Translator::new("s", PathBuf::from("/w"), true);
+    t.on_compact_status(&start, false);
+    let failed = compact_status(json!({"compact_result": "failed", "compact_error": "Request was aborted."}));
+    let update = t.on_compact_status(&failed, true).unwrap().update;
+    assert_eq!(update["_meta"]["openidea"]["compaction"]["stopped"], true);
+    assert_eq!(update.get("content"), None);
 }
 
 #[test]
@@ -1276,6 +2304,172 @@ fn rate_limits_and_cost() {
     t.used = Some(10);
     let usage = t.on_result(&json!({"total_cost_usd": 0.5, "modelUsage": {"x": {"contextWindow": 1000}}}));
     assert_eq!(usage[0].update["cost"], json!({"amount": 0.5, "currency": "USD"}));
+}
+
+fn subagent_messages(name: &str) -> Vec<Value> {
+    let path = Path::new(FIXTURES).join(format!("{name}.jsonl"));
+    std::fs::read_to_string(path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
+fn apply_updates(c: &mut Conversation, updates: impl IntoIterator<Item = Update>) {
+    for u in updates {
+        c.apply(Some(&u.session), &u.update, 1.0);
+    }
+}
+
+fn cards(c: &Conversation) -> Vec<(AgentSubagentStatus, Option<&str>)> {
+    c.main
+        .entries
+        .iter()
+        .filter_map(|e| match e {
+            AgentEntry::Subagent { status, reply, .. } => Some((*status, reply.as_deref())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn play_subagents(name: &str, mut check: impl FnMut(&Value, &Conversation)) -> Conversation {
+    let mut t = Translator::new("s", PathBuf::from("/w"), true);
+    let mut c = Conversation::default();
+    for msg in subagent_messages(name) {
+        apply_updates(&mut c, t.on_message(&msg));
+        check(&msg, &c);
+    }
+    c
+}
+
+#[test]
+fn a_resumed_subagent_works_again_and_shows_its_new_answer() {
+    let mut starts = 0;
+    let c = play_subagents("resumed_twice", |msg, c| {
+        if msg["subtype"] == "task_started" && msg["task_type"] == "local_agent" {
+            starts += 1;
+            assert_eq!(cards(c)[0].0, AgentSubagentStatus::Running, "run {starts}");
+        }
+    });
+    assert_eq!(starts, 3);
+    assert_eq!(cards(&c), [(AgentSubagentStatus::Done, Some("three"))]);
+}
+
+#[test]
+fn subagents_resumed_together_finish_on_their_own() {
+    use AgentSubagentStatus::{Done, Running};
+
+    let mut b_finished = false;
+    let c = play_subagents("resumed_parallel", |msg, c| {
+        if msg["subtype"] == "task_notification" && msg["summary"] == "beta2" {
+            assert_eq!(cards(c), [(Running, Some("alpha1")), (Done, Some("beta2"))]);
+            b_finished = true;
+        }
+    });
+    assert!(b_finished);
+    assert_eq!(cards(&c), [(Done, Some("alpha2")), (Done, Some("beta2"))]);
+}
+
+#[test]
+fn a_subagent_that_resumes_itself_works_again() {
+    use AgentSubagentStatus::{Done, Running};
+
+    let mut states = Vec::new();
+    let c = play_subagents("resumed_itself", |msg, c| {
+        if msg["summary"] == "waiting" {
+            assert_eq!(cards(c), [(Done, Some("waiting"))]);
+            states.push(Done);
+        }
+        if msg["subtype"] == "task_started" && msg["task_type"] == "local_agent" {
+            states.push(cards(c)[0].0);
+        }
+    });
+    assert_eq!(states, [Running, Done, Running]);
+    assert_eq!(cards(&c), [(Done, Some("finished"))]);
+}
+
+#[test]
+fn a_report_of_another_run_leaves_the_current_one() {
+    let messages = subagent_messages("resumed_twice");
+    let mut starts = messages.iter().filter(|m| m["subtype"] == "task_started" && m["task_type"] == "local_agent");
+    let first = starts.next().unwrap();
+    let second = starts.next().unwrap();
+    for with_tool in [true, false] {
+        let mut t = Translator::new("s", PathBuf::from("/w"), true);
+        let mut c = Conversation::default();
+        for msg in &messages {
+            apply_updates(&mut c, t.on_message(msg));
+            if msg == second {
+                break;
+            }
+        }
+        let report = |mut fields: Value| {
+            fields["type"] = json!("system");
+            fields["subtype"] = json!("task_notification");
+            fields["task_id"] = second["task_id"].clone();
+            fields
+        };
+        for stale in [
+            json!({"status": "completed", "run_id": first["run_id"], "tool_use_id": second["tool_use_id"]}),
+            json!({"status": "completed", "tool_use_id": first["tool_use_id"]}),
+            json!({"status": "stopped"}),
+        ] {
+            apply_updates(&mut c, t.on_message(&report(stale.clone())));
+            assert_eq!(cards(&c)[0].0, AgentSubagentStatus::Running, "{stale}");
+        }
+        let mut report = report(json!({"status": "completed"}));
+        if with_tool {
+            report["tool_use_id"] = second["tool_use_id"].clone();
+        }
+        apply_updates(&mut c, t.on_message(&report));
+        assert_eq!(cards(&c)[0].0, AgentSubagentStatus::Done);
+    }
+}
+
+#[test]
+fn a_resumed_subagent_waits_for_permission() {
+    use AgentSubagentStatus::{Done, NeedsInput, Running};
+
+    let messages = subagent_messages("resumed_permission");
+    let start = messages.iter().position(|m| m["subtype"] == "task_started" && m["is_backgrounded"] == true).unwrap();
+    let ask = messages.iter().find(|m| m["type"] == "control_request").unwrap();
+    for early in [false, true] {
+        let mut t = Translator::new("s", PathBuf::from("/w"), true);
+        let mut c = Conversation::default();
+        for msg in &messages[..start] {
+            apply_updates(&mut c, t.on_message(msg));
+        }
+        let session = t.session_of_agent(ask["request"]["agent_id"].as_str());
+        if early {
+            apply_updates(&mut c, t.child_state(&session, true));
+            assert_eq!(cards(&c)[0].0, Done);
+        }
+        apply_updates(&mut c, t.on_message(&messages[start]));
+        if !early {
+            apply_updates(&mut c, t.child_state(&session, true));
+        }
+        assert_eq!(cards(&c)[0].0, NeedsInput);
+        apply_updates(&mut c, t.child_state(&session, true));
+        apply_updates(&mut c, t.child_state(&session, false));
+        assert_eq!(cards(&c)[0].0, NeedsInput);
+        apply_updates(&mut c, t.child_state(&session, false));
+        assert_eq!(cards(&c)[0].0, Running);
+    }
+}
+
+#[test]
+fn replay_without_task_starts_leaves_finished_subagents_closed() {
+    let mut t = Translator::new("s", PathBuf::from("/w"), true);
+    let mut c = Conversation::default();
+    let mut closed = false;
+    for msg in subagent_messages("resumed_twice") {
+        if !msg["parent_tool_use_id"].is_null() || msg["type"] == "system" {
+            continue;
+        }
+        apply_updates(&mut c, t.on_message(&msg));
+        closed |= msg["tool_use_result"]["status"] == "completed";
+        if closed {
+            assert_eq!(cards(&c), [(AgentSubagentStatus::Done, Some("one"))]);
+        }
+    }
+    assert!(closed);
+    assert!(t.stop_children().is_empty());
 }
 
 #[test]
@@ -1444,7 +2638,7 @@ async fn an_ephemeral_session_is_not_saved() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn session_merges_skills_and_memory_into_claude_settings_and_add_dir_env() {
+async fn session_merges_skills_and_auto_memory_into_claude_settings() {
     let cli = replay_cli(load_fixture("simple"));
     let (config, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let cwd_path = std::fs::canonicalize(cwd.path()).unwrap();
@@ -1460,45 +2654,8 @@ async fn session_merges_skills_and_memory_into_claude_settings_and_add_dir_env()
                     "claudeSettings": "{\"skillOverrides\":{\"tdd\":\"user-invocable-only\"}}"
                 },
                 "memory": {
-                    "autoMemory": "readOnly",
-                    "claudeAutoMemory": false,
-                    "claudeMdExcludes": ["/repo/CLAUDE.local.md"],
-                    "claudeInstructionFiles": "claude-md-and-agents-md",
-                    "claudeAddDir": "/tmp/farm-memory",
-                    "claudeAdditionalDirsClaudeMd": true
-                }
-            }
-        }
-    });
-    h.request("session/new", params).await.unwrap();
-    let args = cli.launched.lock()[0].clone();
-    assert!(args.windows(2).any(|w| w == ["--add-dir", "/tmp/farm-skills"]), "{args:?}");
-    assert!(args.windows(2).any(|w| w == ["--add-dir", "/tmp/farm-memory"]), "{args:?}");
-    let settings_idx = args.iter().position(|a| a == "--settings").expect("--settings flag");
-    let parsed: Value = serde_json::from_str(&args[settings_idx + 1]).unwrap();
-    assert_eq!(parsed["skillOverrides"]["tdd"], "user-invocable-only");
-    assert_eq!(parsed["autoMemoryEnabled"], false);
-    assert_eq!(parsed["claudeMdExcludes"], json!(["/repo/CLAUDE.local.md"]));
-    assert_eq!(
-        parsed["pluginConfigs"]["cc-plugin-agents-md@builtin"]["options"]["instructionFiles"],
-        "claude-md-and-agents-md"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn session_merges_memory_settings_without_plugin_dir_or_plugin_config_injection() {
-    let cli = replay_cli(load_fixture("simple"));
-    let (config, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let cwd_path = std::fs::canonicalize(cwd.path()).unwrap();
-    let h =
-        Harness::connect(cli.clone(), config.path().into(), config.path().join("pending"), cwd_path, Vec::new()).await;
-    let params = json!({
-        "cwd": h.cwd,
-        "mcpServers": [],
-        "_meta": {
-            "openidea": {
-                "memory": {
-                    "claudeInstructionFiles": "claude-md-and-agents-md"
+                    "autoMemory": "off",
+                    "claudeAutoMemory": false
                 },
                 "plugins": { "activePlugins": ["azure", "linear@mkt"] }
             }
@@ -1506,12 +2663,389 @@ async fn session_merges_memory_settings_without_plugin_dir_or_plugin_config_inje
     });
     h.request("session/new", params).await.unwrap();
     let args = cli.launched.lock()[0].clone();
+    assert!(args.windows(2).any(|w| w == ["--add-dir", "/tmp/farm-skills"]), "{args:?}");
     assert!(!args.iter().any(|a| a == "--plugin-dir"), "{args:?}");
     let settings_idx = args.iter().position(|a| a == "--settings").expect("--settings flag");
     let parsed: Value = serde_json::from_str(&args[settings_idx + 1]).unwrap();
-    assert_eq!(
-        parsed["pluginConfigs"]["cc-plugin-agents-md@builtin"]["options"]["instructionFiles"],
-        "claude-md-and-agents-md"
-    );
-    assert!(parsed["pluginConfigs"]["azure"].is_null());
+    assert_eq!(parsed["skillOverrides"]["tdd"], "user-invocable-only");
+    assert_eq!(parsed["autoMemoryEnabled"], false);
+    assert!(parsed.get("claudeMdExcludes").is_none());
+    assert!(parsed.get("pluginConfigs").is_none());
+}
+
+#[test]
+fn an_exit_says_what_claude_code_printed_last() {
+    let output = Mutex::new(VecDeque::new());
+    assert_eq!(exit_message(&output.lock()), "Claude Code exited.");
+    for i in 0..OUTPUT_TAIL + 5 {
+        keep_output(&output, &format!("line {i}\r"));
+    }
+    keep_output(&output, "Invalid API key · Please run /login");
+    let message = exit_message(&output.lock());
+    // Only the last lines, newest last, without line endings.
+    assert!(message.starts_with("Claude Code exited:\nline 6\n"), "{message}");
+    assert!(message.ends_with("line 24\nInvalid API key · Please run /login"), "{message}");
+    assert_eq!(message.lines().count(), OUTPUT_TAIL + 1);
+}
+
+/// Claude Code as root: it refuses `--allow-dangerously-skip-permissions` and exits, and answers
+/// the IDE's control requests once started without it.
+struct AsRoot {
+    launched: Mutex<Vec<Vec<String>>>,
+}
+
+impl Cli for AsRoot {
+    fn launch(&self, launch: &Launch, on_stderr: OnStderr) -> std::io::Result<cli::CliIo> {
+        self.launched.lock().push(launch.args.clone());
+        let (shim_in, cli_in) = tokio::io::duplex(1 << 16);
+        let (mut cli_out, shim_out) = tokio::io::duplex(1 << 16);
+        let kill = CancellationToken::new();
+        if launch.args.iter().any(|a| a == cli::ALLOW_BYPASS) {
+            on_stderr(
+                "--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons".into(),
+            );
+            drop(cli_out);
+        } else {
+            let token = kill.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(cli_in).lines();
+                loop {
+                    let line = tokio::select! {
+                        l = lines.next_line() => l,
+                        _ = token.cancelled() => break,
+                    };
+                    let Ok(Some(line)) = line else { break };
+                    let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+                    if msg["type"] != "control_request" {
+                        continue;
+                    }
+                    let response = match msg["request"]["subtype"].as_str() {
+                        Some("initialize") => json!({ "commands": [], "models": [] }),
+                        _ => json!({}),
+                    };
+                    let reply = json!({ "type": "control_response",
+                        "response": { "subtype": "success", "request_id": msg["request_id"], "response": response } });
+                    if cli_out.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        Ok(cli::CliIo {
+            stdin: Box::pin(shim_in),
+            stdout: Box::pin(shim_out),
+            kill,
+            stop_with_commands: None,
+            pid: None,
+        })
+    }
+}
+
+/// A CLI whose `initialize` handshake fails with `subtype: "error"`.
+struct InitHandshakeFails {
+    kills: Mutex<Vec<CancellationToken>>,
+}
+
+impl Cli for InitHandshakeFails {
+    fn launch(&self, _: &Launch, _: OnStderr) -> std::io::Result<cli::CliIo> {
+        let (shim_in, cli_in) = tokio::io::duplex(1 << 16);
+        let (mut cli_out, shim_out) = tokio::io::duplex(1 << 16);
+        let kill = CancellationToken::new();
+        self.kills.lock().push(kill.clone());
+        let token = kill.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(cli_in).lines();
+            loop {
+                let line = tokio::select! {
+                    l = lines.next_line() => l,
+                    _ = token.cancelled() => break,
+                };
+                let Ok(Some(line)) = line else { break };
+                let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+                if msg["type"] != "control_request" || msg["request"]["subtype"] != "initialize" {
+                    continue;
+                }
+                let reply = json!({ "type": "control_response",
+                    "response": { "subtype": "error", "request_id": msg["request_id"], "error": "init failed" } });
+                if cli_out.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(cli::CliIo {
+            stdin: Box::pin(shim_in),
+            stdout: Box::pin(shim_out),
+            kill,
+            stop_with_commands: None,
+            pid: None,
+        })
+    }
+}
+
+/// Emits a non-UTF-8 stdout line before answering control requests.
+struct NonUtf8Stdout {
+    kills: Mutex<Vec<CancellationToken>>,
+}
+
+impl Cli for NonUtf8Stdout {
+    fn launch(&self, _: &Launch, _: OnStderr) -> std::io::Result<cli::CliIo> {
+        let (shim_in, cli_in) = tokio::io::duplex(1 << 16);
+        let (mut cli_out, shim_out) = tokio::io::duplex(1 << 16);
+        let kill = CancellationToken::new();
+        self.kills.lock().push(kill.clone());
+        let token = kill.clone();
+        tokio::spawn(async move {
+            if cli_out.write_all(b"\xff\xfe junk\n").await.is_err() {
+                return;
+            }
+            let mut lines = BufReader::new(cli_in).lines();
+            loop {
+                let line = tokio::select! {
+                    l = lines.next_line() => l,
+                    _ = token.cancelled() => break,
+                };
+                let Ok(Some(line)) = line else { break };
+                let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+                if msg["type"] != "control_request" {
+                    continue;
+                }
+                let response = match msg["request"]["subtype"].as_str() {
+                    Some("initialize") => json!({ "commands": [], "models": [] }),
+                    _ => json!({}),
+                };
+                let reply = json!({ "type": "control_response",
+                    "response": { "subtype": "success", "request_id": msg["request_id"], "response": response } });
+                if cli_out.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(cli::CliIo {
+            stdin: Box::pin(shim_in),
+            stdout: Box::pin(shim_out),
+            kill,
+            stop_with_commands: None,
+            pid: None,
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn non_utf8_stdout_does_not_end_session() {
+    let cli = Arc::new(NonUtf8Stdout { kills: Mutex::new(Vec::new()) });
+    let config = tempfile::tempdir().unwrap();
+    let pending = tempfile::tempdir().unwrap();
+    let h = Harness::connect(
+        cli.clone(),
+        config.path().to_path_buf(),
+        pending.path().to_path_buf(),
+        std::env::temp_dir(),
+        Vec::new(),
+    )
+    .await;
+    let result = h.request("session/new", json!({ "cwd": h.cwd, "mcpServers": [] })).await;
+    assert!(result.is_ok(), "session should survive non-UTF-8 stdout: {result:?}");
+    let session = result.unwrap()["sessionId"].as_str().unwrap().to_owned();
+    let later = h
+        .request("session/set_config_option", json!({ "sessionId": session, "configId": "mode", "value": "plan" }))
+        .await;
+    assert!(later.is_ok(), "stdout reader should still deliver control responses: {later:?}");
+    let kills = cli.kills.lock().clone();
+    assert_eq!(kills.len(), 1);
+    assert!(!kills[0].is_cancelled(), "the CLI process should stay running");
+}
+
+#[tokio::test]
+async fn stdout_reader_parses_json_after_a_non_utf8_line() {
+    let mut input = b"\xff\xfe junk\n".to_vec();
+    input.extend_from_slice(br#"{"type":"control_response","pad":""#);
+    input.extend(std::iter::repeat_n(b'x', ide_jsonrpc::output::MAX_LINE + 64));
+    input.extend_from_slice(b"\"}\n");
+    let mut reader = BufReader::new(&input[..]);
+    let mut buf = Vec::new();
+    assert!(read_stdout_line(&mut reader, &mut buf).await);
+    assert!(serde_json::from_slice::<Value>(&buf).is_err());
+    let text = stdout_diagnostic(&buf).expect("non-empty diagnostic");
+    assert!(text.contains("junk"), "{text}");
+    assert!(read_stdout_line(&mut reader, &mut buf).await);
+    let msg: Value = serde_json::from_slice(&buf).expect("JSON longer than the stderr line cap");
+    assert_eq!(msg["type"], "control_response");
+    assert_eq!(msg["pad"].as_str().unwrap().len(), ide_jsonrpc::output::MAX_LINE + 64);
+    assert!(!read_stdout_line(&mut reader, &mut buf).await);
+}
+
+#[test]
+fn discover_records_a_stdout_diagnostic_once() {
+    let output = Arc::new(Mutex::new(VecDeque::new()));
+    let on_stderr: OnStderr = {
+        let output = output.clone();
+        Arc::new(move |line: String| keep_output(&output, &line))
+    };
+    emit_stdout_diagnostic(b"\xff\xfe junk\n", &on_stderr);
+    let kept = output.lock();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(kept[0].contains("junk"), "{kept:?}");
+}
+
+/// Discovery uses the same stdout reader as a session, and talks to a real process.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_survives_non_utf8_stdout() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let script = tmp.path().join("fake-claude");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, sys
+sys.stdout.buffer.write(b"\xff\xfe junk\n")
+sys.stdout.buffer.flush()
+for line in sys.stdin:
+    request = json.loads(line)
+    subtype = request['request']['subtype']
+    if subtype == 'initialize':
+        response = {'commands': [{'name': 'review', 'description': 'Review', 'argumentHint': ''}],
+            'models': [{'value': 'default', 'displayName': 'Default', 'resolvedModel': 'opus'}]}
+    else:
+        response = {}
+    print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success',
+        'request_id': request['request_id'], 'response': response}}), flush=True)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let spec = crate::provider::ProviderSpec {
+        id: "claude".into(),
+        name: "Claude Code".into(),
+        driver: crate::provider::Driver::Claude,
+        command: script.to_string_lossy().into_owned(),
+        managed_cli: None,
+        args: Vec::new(),
+        additional_args_len: 0,
+        service: None,
+        env: Vec::new(),
+        login_hint: String::new(),
+        source: crate::AgentSource::Builtin,
+        base: None,
+        icon: Default::default(),
+    };
+    let found = discover(spec, tmp.path().to_path_buf()).await.unwrap();
+    assert_eq!(found.commands.len(), 1, "{:?}", found.commands);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_initialize_cancels_the_process() {
+    let cli = Arc::new(InitHandshakeFails { kills: Mutex::new(Vec::new()) });
+    let config = tempfile::tempdir().unwrap();
+    let pending = tempfile::tempdir().unwrap();
+    let h = Harness::connect(
+        cli.clone(),
+        config.path().to_path_buf(),
+        pending.path().to_path_buf(),
+        std::env::temp_dir(),
+        Vec::new(),
+    )
+    .await;
+    let result = h.request("session/new", json!({ "cwd": h.cwd, "mcpServers": [] })).await;
+    assert!(matches!(&result, Err(RpcError::Server { message, .. }) if message == "init failed"), "{result:?}");
+    let kills = cli.kills.lock().clone();
+    assert_eq!(kills.len(), 1, "one process was started");
+    tokio::time::timeout(Duration::from_secs(5), kills[0].cancelled())
+        .await
+        .expect("the process kill token was cancelled after a failed launch");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn as_root_starts_without_bypass_mode() {
+    let cli = Arc::new(AsRoot { launched: Mutex::new(Vec::new()) });
+    let config = tempfile::tempdir().unwrap();
+    let pending = tempfile::tempdir().unwrap();
+    let h = Harness::connect(
+        cli.clone(),
+        config.path().to_path_buf(),
+        pending.path().to_path_buf(),
+        std::env::temp_dir(),
+        Vec::new(),
+    )
+    .await;
+    let modes = |reply: &Value| -> Vec<String> {
+        let options = reply["configOptions"].as_array().unwrap();
+        let mode = options.iter().find(|o| o["id"] == "mode").unwrap();
+        mode["options"].as_array().unwrap().iter().map(|o| o["value"].as_str().unwrap().to_owned()).collect()
+    };
+    let first = h.request("session/new", json!({ "cwd": h.cwd, "mcpServers": [] })).await.unwrap();
+    assert_eq!(modes(&first), ["default", "acceptEdits", "plan"]);
+    {
+        let launched = cli.launched.lock();
+        assert_eq!(launched.len(), 2, "refused, then started without the flag");
+        assert!(launched[0].iter().any(|a| a == cli::ALLOW_BYPASS));
+        assert!(!launched[1].iter().any(|a| a == cli::ALLOW_BYPASS));
+    }
+    // Later sessions start without it right away.
+    let second = h.request("session/new", json!({ "cwd": h.cwd, "mcpServers": [] })).await.unwrap();
+    assert_eq!(modes(&second), ["default", "acceptEdits", "plan"]);
+    assert_eq!(cli.launched.lock().len(), 3);
+    let session = second["sessionId"].as_str().unwrap();
+    let refused = h
+        .request(
+            "session/set_config_option",
+            json!({ "sessionId": session, "configId": "mode", "value": "bypassPermissions" }),
+        )
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+}
+
+#[test]
+fn usage_limits_read_percent_and_iso_reset() {
+    let response = json!({"rate_limits":{"five_hour":{"utilization":23.5,"resets_at":"2026-01-01T00:00:00Z"}}});
+    let limits = crate::config::limits_of(&translate::usage_limits(&response));
+    assert_eq!(limits[0].used_percent, 23.5);
+    assert_eq!(limits[0].resets_ms, Some(1767225600000.));
+}
+
+/// Claude Code answers `initialize` only after loading its plugins, hooks and settings, which
+/// can take several seconds; discovery waits for it rather than reporting a timeout.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_waits_for_a_slow_initialize() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let script = tmp.path().join("fake-claude");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, sys, time
+for line in sys.stdin:
+    request = json.loads(line)
+    subtype = request['request']['subtype']
+    if subtype == 'initialize':
+        time.sleep(6)
+        response = {'commands': [{'name': 'review', 'description': 'Review', 'argumentHint': ''}],
+            'models': [{'value': 'default', 'displayName': 'Default', 'resolvedModel': 'opus'}]}
+    else:
+        response = {}
+    print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success',
+        'request_id': request['request_id'], 'response': response}}), flush=True)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let spec = crate::provider::ProviderSpec {
+        id: "claude".into(),
+        name: "Claude Code".into(),
+        driver: crate::provider::Driver::Claude,
+        command: script.to_string_lossy().into_owned(),
+        managed_cli: None,
+        args: Vec::new(),
+        additional_args_len: 0,
+        service: None,
+        env: Vec::new(),
+        login_hint: String::new(),
+        source: crate::AgentSource::Builtin,
+        base: None,
+        icon: Default::default(),
+    };
+    let found = discover(spec, tmp.path().to_path_buf()).await.unwrap();
+    assert_eq!(found.commands.len(), 1, "{:?}", found.commands);
+    assert!(found.options.to_string().contains("Default (opus)"), "{}", found.options);
 }

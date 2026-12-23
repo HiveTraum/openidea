@@ -24,10 +24,12 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
   };
 });
 
+import { getAction, type ActionContext } from "@/platform/actions";
 import { useProject } from "@/platform/project";
 import { provideToolWindowService, type ToolWindowService } from "@/workbench/contributions";
-import { commitChangelist, commitFiles } from "../changelistsUi";
+import { commitFiles } from "../changelistsUi";
 import { checksForList, initialChangelists, useChangelists } from "../changelists";
+import { registerHistoryActions } from "../historyActions";
 import { gitTabs, shownTab, stashTabOf, stashTabs } from "../gitTabs";
 import { commitFromContext, pushDialogNeeded } from "../commitUi";
 import {
@@ -50,6 +52,15 @@ describe("Git and Commit tool window tabs", () => {
   it("puts Local Changes, Shelf and Stash into the Git window only with the modal commit interface", () => {
     expect(ids(gitTabs({ ...base, modal: false }))).toEqual(["log", "console", "worktrees"]);
     expect(ids(gitTabs({ ...base, modal: true }))).toEqual(["changes", "stashes", "log", "console", "worktrees"]);
+    // IntelliJ's weights: Incoming (30) before Shelf (40) and Log (50).
+    expect(ids(gitTabs({ ...base, modal: false, noGit: true, hasSvn: true }))).toEqual(["incoming", "log", "console"]);
+    expect(ids(gitTabs({ ...base, modal: true, noGit: true, hasSvn: true, shelfCount: 1 }))).toEqual([
+      "changes",
+      "incoming",
+      "shelf",
+      "log",
+      "console",
+    ]);
     expect(ids(gitTabs({ ...base, modal: true, shelfCount: 2 }))).toEqual([
       "changes",
       "shelf",
@@ -68,9 +79,10 @@ describe("Git and Commit tool window tabs", () => {
     expect(stashTabOf("shelf", false)).toBe("shelf");
   });
 
-  it("lists log tabs as closable after the main Log, and falls back to the Log for a missing tab", () => {
+  it("lists log tabs as closable after the fixed tabs, and falls back to the Log for a missing tab", () => {
     const logTabs = [{ id: "history:1", kind: "history" as const, target: "/p/src/a.ts" }];
     const tabs = gitTabs({ ...base, modal: false, logTabs });
+    expect(ids(tabs)).toEqual(["log", "console", "worktrees", "history:1"]);
     expect(tabs.find((t) => t.id === "history:1")).toEqual({ id: "history:1", label: "History: a.ts", closable: true });
     expect(shownTab("changes", tabs, false)).toBe("log");
     expect(shownTab("history:1", tabs, false)).toBe("history:1");
@@ -299,6 +311,20 @@ describe("Commit File… and the modal commit interface", () => {
     expect(useCommit.getState().checks.get("/p/src/b.ts")).toBe("none");
   });
 
+  it.each([
+    { files: ["b.ts"], list: "other" },
+    { files: ["b.ts", "a.ts"], list: null },
+  ])("opens the Commit dialog on the change list of $files", async ({ files, list }) => {
+    useProject.setState({ settings: { vcs: { commit: { nonModal: false } } } as Settings });
+    const lists = initialChangelists();
+    lists.lists.push({ id: "other", name: "Other", comment: "" });
+    lists.files = { "src/b.ts": "other" };
+    useChangelists.setState({ state: lists });
+    commitFiles(files.map((name) => `/p/src/${name}`));
+    await vi.dynamicImportSettled();
+    expect(showCommitDialog).toHaveBeenCalledExactlyOnceWith(list);
+  });
+
   it("keeps the message in the Commit tool window without the modal interface", () => {
     const tick = useCommit.getState().focusTick;
     commitFiles(["/p/src/a.ts"]);
@@ -314,8 +340,12 @@ describe("Commit File… and the modal commit interface", () => {
     lists.lists.push({ id: "other", name: "Other", comment: "" });
     lists.files = { "src/a.ts": "other" };
     useChangelists.setState({ state: lists });
-    commitChangelist("other");
-    await vi.waitFor(() => expect(showCommitDialog).toHaveBeenCalled());
+    const unregister = registerHistoryActions();
+    void getAction("vcs.changelist.commit")!.run({ arg: "other" } as ActionContext);
+    unregister();
+    await vi.dynamicImportSettled();
+    // The dialog shows one list: the one Commit… was invoked on, not the active one.
+    expect(showCommitDialog).toHaveBeenCalledExactlyOnceWith("other");
     expect(useCommit.getState().checks.get("/p/src/a.ts")).toBe("all");
     expect(useCommit.getState().checks.get("/p/src/b.ts")).toBe("none");
   });
@@ -414,6 +444,18 @@ describe("Commit… from a Project view directory", () => {
     expect(show).toHaveBeenCalledWith("commit", true);
     expect(useCommit.getState().checks.get("/p/module/sub/b.ts")).toBe("all");
     expect(useCommit.getState().checks.get("/p/module-old/a.ts")).toBe("none");
+  });
+
+  it("gives the Commit tool window's focus to the message only for Commit…", () => {
+    const show = vi.fn();
+    provideToolWindowService({ show } as unknown as ToolWindowService);
+    useProject.setState({ settings: { vcs: { commit: { nonModal: true } } } as Settings });
+    useCommit.setState({ messageFocus: false });
+
+    commitFromContext({});
+
+    expect(show).toHaveBeenCalledWith("commit", true);
+    expect(useCommit.getState().messageFocus).toBe(true);
   });
 });
 

@@ -3,6 +3,7 @@ import { create } from "zustand";
 import { Channel } from "@tauri-apps/api/core";
 import { call, commands, isTauri, nextRequestId } from "@/platform/ipc";
 import { onWorkflowSettingsChange, workflowSettings } from "@/platform/workflowSettings";
+import { useRemote } from "@/platform/remote";
 import type { ChangedFile, Commit, CommitMessages } from "@/bindings";
 import type { CheckState } from "./changes";
 import type { CommitCheckRun } from "./commitChecks";
@@ -18,6 +19,7 @@ import {
 import { gitPersonKey, readConfiguredGitIdentity } from "./gitIdentity";
 import { stagingAreaOn } from "./staging";
 import { currentPlan } from "./commitSelection";
+import { loadCommitInclusion, saveCommitInclusion } from "./commitInclusionStorage";
 import { useVcs, vcsKindOf } from "./store";
 
 export type AmendPreview =
@@ -38,11 +40,13 @@ interface CommitAuthorDetails {
 
 const DEFAULT_COMMIT_AUTHOR: CommitAuthorDetails = { author: "", authorDate: null };
 
-interface CommitState extends CommitAuthorDetails {
+export interface CommitState extends CommitAuthorDetails {
   message: string;
   messageChangelist: string;
   amend: boolean;
   amendPreview: AmendPreview | null;
+  /** With several repositories: Amend is reading their last commit messages. */
+  amendLoading: boolean;
   amendTarget: EarlierAmend | null;
   signOff: boolean;
   /** Commit Options › Run Git hooks. */
@@ -54,18 +58,24 @@ interface CommitState extends CommitAuthorDetails {
   groupByRepo: boolean;
   /** Group the changes by project / build module. */
   groupByModule: boolean;
-  /** Keep untracked files in their own group instead of Changes / Unstaged Changes. */
+  /** With change lists, keep untracked files in their own group instead of Changes. */
   showUnversionedSeparately: boolean;
+  /** With the staging area, keep untracked files in their own group instead of Unstaged Changes. */
+  showUnversionedSeparatelyStaging: boolean;
   /** Project-specific visibility of Git-ignored files in the staging tree. */
   ignoredVisibility: ReadonlyMap<string, boolean>;
   /** Whether the Git window's Local Changes tab previews the selection's diff. */
   diffPreview: boolean;
   /** Whether the Commit tool window previews the selection's diff beside the changes (#1599). */
   commitDiffPreview: boolean;
+  /** Whether the Commit dialog shows the selection's diff below the changes and message. */
+  dialogDiffPreview: boolean;
   /** User overrides of the inclusion checkboxes (absolute path → state). */
   checks: Map<string, CheckState>;
   /** Staged repositories the user unchecked for this commit. */
   excludedStagedRepos: ReadonlySet<string>;
+  /** The changelist the Commit Changes dialog shows and commits (its Changelist chooser); null outside it. */
+  dialogList: string | null;
   /** Changed blocks left out of the commit (absolute path → `hunkKeys`) of `hunks` files. */
   excludedHunks: Map<string, Set<string>>;
   /** Excluded offsets in partially included blocks (path, hunk key, side). */
@@ -78,6 +88,8 @@ interface CommitState extends CommitAuthorDetails {
   unstagedSelection: string[];
   /** Bumped to focus the message field. */
   focusTick: number;
+  /** Commit… asked for the message: the Commit window gives it the focus on activation instead of the changes tree. */
+  messageFocus: boolean;
   /** Bumped to open the commit message history popup. */
   historyTick: number;
   checkResult: (CommitCheckRun & { stale?: boolean }) | null;
@@ -103,26 +115,32 @@ export const useCommit = create<CommitState>(() => ({
   messageChangelist: DEFAULT_LIST_ID,
   amend: false,
   amendPreview: null,
+  amendLoading: false,
   amendTarget: null,
   signOff: false,
   ...DEFAULT_COMMIT_AUTHOR,
   runHooks: true,
-  groupByDir: readBool("openidea.vcs.groupByDir", false),
+  groupByDir: readBool("openidea.vcs.groupByDir", true),
   groupByStaging: readBool("openidea.vcs.groupByStaging", false),
   groupByRepo: readBool("openidea.vcs.groupByRepo", true),
   groupByModule: readBool("openidea.vcs.groupByModule", false),
   showUnversionedSeparately: readBool("openidea.vcs.showUnversionedSeparately", true),
+  // IDEA's staging tree lists untracked files under Unstaged.
+  showUnversionedSeparatelyStaging: readBool("openidea.vcs.showUnversionedSeparately.staging", false),
   ignoredVisibility: new Map(),
   diffPreview: readBool("openidea.vcs.diffPreview", true),
   commitDiffPreview: readBool("openidea.vcs.commitDiffPreview", false),
+  dialogDiffPreview: readBool("openidea.vcs.commitDialogDiffPreview", true),
   checks: new Map(),
   excludedStagedRepos: new Set(),
+  dialogList: null,
   excludedHunks: new Map(),
   excludedHunkLines: new Map(),
   selection: [],
   selectionKeys: [],
   unstagedSelection: [],
   focusTick: 0,
+  messageFocus: false,
   historyTick: 0,
   checkResult: null,
   operation: null,
@@ -141,6 +159,7 @@ export function sameCommitDraft(a: CommitState, b: CommitState): boolean {
     a.amendPreview === b.amendPreview &&
     a.amendTarget === b.amendTarget &&
     a.checks === b.checks &&
+    a.dialogList === b.dialogList &&
     a.excludedStagedRepos === b.excludedStagedRepos &&
     a.groupByRepo === b.groupByRepo &&
     a.excludedHunks === b.excludedHunks &&
@@ -205,10 +224,18 @@ export function setGroupByModule(v: boolean) {
   }
 }
 
-export function setShowUnversionedSeparately(v: boolean) {
-  useCommit.setState({ showUnversionedSeparately: v });
+/** Show Unversioned Files Separately for the tree in use: the staging area's or the change lists'. */
+export function showsUnversionedSeparately(
+  s: Pick<CommitState, "showUnversionedSeparately" | "showUnversionedSeparatelyStaging">,
+  staging: boolean,
+): boolean {
+  return staging ? s.showUnversionedSeparatelyStaging : s.showUnversionedSeparately;
+}
+
+export function setShowUnversionedSeparately(v: boolean, staging = false) {
+  useCommit.setState(staging ? { showUnversionedSeparatelyStaging: v } : { showUnversionedSeparately: v });
   try {
-    localStorage.setItem("openidea.vcs.showUnversionedSeparately", String(v));
+    localStorage.setItem(`openidea.vcs.showUnversionedSeparately${staging ? ".staging" : ""}`, String(v));
   } catch {
     // ignore
   }
@@ -234,6 +261,15 @@ export function setDiffPreview(v: boolean) {
   useCommit.setState({ diffPreview: v });
   try {
     localStorage.setItem("openidea.vcs.diffPreview", String(v));
+  } catch {
+    // ignore
+  }
+}
+
+export function setDialogDiffPreview(v: boolean) {
+  useCommit.setState({ dialogDiffPreview: v });
+  try {
+    localStorage.setItem("openidea.vcs.commitDialogDiffPreview", String(v));
   } catch {
     // ignore
   }
@@ -409,6 +445,9 @@ function displayCommitDraft(update: Partial<CommitState>) {
 let amendData: { before: string; amend: string } | null = null;
 let amendAuthor: { before: CommitAuthorDetails; applied: string } | null = null;
 let amendRequest = 0;
+type Repositories = readonly (string | null)[];
+/** With several repositories: those whose message Amend loaded. */
+let amendSources: Repositories | null = null;
 
 /**
  * Amend checkbox, as in IDEA: checking it replaces the message
@@ -429,8 +468,10 @@ export async function setAmend(on: boolean, target: EarlierAmend | null = null) 
     amend: on,
     amendPreview: on && previewRoot ? { root: previewRoot, status: "loading" } : null,
     amendTarget: on ? target : null,
+    amendLoading: on && !previewRoot,
     ...(on && { authorDate: null }),
   });
+  amendSources = null;
   if (!on) {
     const data = amendData;
     const original = amendAuthor;
@@ -453,6 +494,7 @@ export async function setAmend(on: boolean, target: EarlierAmend | null = null) 
   const current = () => request === amendRequest && useCommit.getState().amend && useVcs.getState().root === project;
   let head = target?.commit;
   let messages = head ? [head.message] : [];
+  let loaded: Repositories = [];
   if (!head) {
     // As IDEA: the single root's HEAD; with several, the HEAD of each repository the included
     // files belong to (their messages joined), and none while nothing is included.
@@ -477,13 +519,15 @@ export async function setAmend(on: boolean, target: EarlierAmend | null = null) 
       ),
     );
     if (previewRoot) head = heads[0];
+    else loaded = sources.filter((repo, i) => heads[i] && vcsKindOf(repo) === "git");
     messages = heads.flatMap((commit) => (commit ? [commit.message] : []));
   }
   if (!current()) return;
+  if (loaded.length && messages.some((m) => m.trim())) amendSources = loaded;
   const last = [...new Set(messages.map((m) => m.replace(/\s+$/, "")).filter((m) => m.trim()))].join("\n");
   const beforeMessage = useCommit.getState().message;
   if (last && beforeMessage.trim() !== last.trim()) {
-    if (!amendData) rememberMessage(beforeMessage);
+    if (beforeMessage !== amendData?.amend) rememberMessage(beforeMessage);
     amendData = { before: amendData?.before ?? beforeMessage, amend: last };
     useCommit.setState((s) => ({ message: last, focusTick: s.focusTick + 1 }));
   }
@@ -516,7 +560,20 @@ export async function setAmend(on: boolean, target: EarlierAmend | null = null) 
     });
     return;
   }
-  if (current()) useCommit.setState({ amendPreview: null });
+  if (current()) useCommit.setState({ amendPreview: null, amendLoading: false });
+}
+
+/**
+ * The repositories Amend would rewrite now, when they are not `expected` (by default those the message
+ * was loaded from). Null too for an empty message: each commit keeps its own.
+ */
+export function otherAmendTargets(expected = amendSources): { sources: Repositories; targets: Repositories } | null {
+  const { amend, message } = useCommit.getState();
+  if (!amend || !amendSources || !expected || !message.trim()) return null;
+  const targets = currentPlan().repositories.filter((repo) => vcsKindOf(repo) === "git");
+  if (!targets.length || (targets.length === expected.length && targets.every((repo) => expected.includes(repo))))
+    return null;
+  return { sources: amendSources, targets };
 }
 
 /** With several repositories, those holding the included files; none while nothing is included. */
@@ -529,8 +586,9 @@ function resetAmendDraft() {
   const author = amendAuthor?.before;
   amendData = null;
   amendAuthor = null;
+  amendSources = null;
   amendRequest++;
-  return { amend: false, amendPreview: null, amendTarget: null, ...author };
+  return { amend: false, amendPreview: null, amendLoading: false, amendTarget: null, ...author };
 }
 
 /** The messages supplied by the commit workflow rather than typed into the draft. */
@@ -549,8 +607,8 @@ export function messageAfterCommit(committed: string, clear: boolean): string {
 }
 
 export function captureCommitDraft() {
-  const { message, messageChangelist: list } = useCommit.getState();
-  return { root: useVcs.getState().root, list, message, text: draftText() };
+  const { message, messageChangelist: list, excludedHunks, excludedHunkLines } = useCommit.getState();
+  return { root: useVcs.getState().root, list, message, excludedHunks, excludedHunkLines, text: draftText() };
 }
 
 /** Takes the message from Undo Commit into the list receiving its restored changes. */
@@ -692,14 +750,39 @@ export function installCommitMessages(): () => void {
     if (s.message !== prev.message) scheduleDraft();
     if (s.checks !== prev.checks) syncChangelist();
   });
+  const target = () => useRemote.getState().session?.target ?? null;
+  const offInclusion = useCommit.subscribe((s, prev) => {
+    if (
+      s.checks === prev.checks &&
+      s.excludedHunks === prev.excludedHunks &&
+      s.excludedHunkLines === prev.excludedHunkLines &&
+      s.excludedStagedRepos === prev.excludedStagedRepos
+    )
+      return;
+    const root = useVcs.getState().root;
+    if (root) saveCommitInclusion(root, target(), s);
+  });
   const initialRoot = useVcs.getState().root;
   if (initialRoot) {
-    const list = includedChangelist();
     const current = useCommit.getState();
+    const empty =
+      !current.checks.size &&
+      !current.excludedHunks.size &&
+      !current.excludedHunkLines.size &&
+      !current.excludedStagedRepos.size;
+    const loaded = empty ? loadCommitInclusion(initialRoot, target()) : null;
+    const checks = loaded ? loaded.checks : current.checks;
+    const list = includedChangelist(checks);
     displayCommitDraft({
       ...savedCommitAuthor(initialRoot, list),
       messageChangelist: list,
       message: current.messageChangelist === list && current.message ? current.message : savedDraft(initialRoot, list),
+      ...(loaded && {
+        checks: loaded.checks,
+        excludedHunks: loaded.excludedHunks,
+        excludedHunkLines: loaded.excludedHunkLines,
+        excludedStagedRepos: loaded.excludedStagedRepos,
+      }),
     });
   }
   watchMessages(useVcs.getState());
@@ -737,18 +820,18 @@ export function installCommitMessages(): () => void {
       flushDraft();
       keptMessage = null;
       appliedMessage = null;
-      const checks = new Map<string, CheckState>();
-      const list = includedChangelist(checks);
+      const inclusion = loadCommitInclusion(s.root, target());
+      const list = includedChangelist(inclusion.checks);
       displayCommitDraft({
         ...resetAmendDraft(),
         ...savedCommitAuthor(s.root, list),
         messageChangelist: list,
         message: s.root ? savedDraft(s.root, list) : "",
         fixupTarget: null,
-        checks,
-        excludedStagedRepos: new Set(),
-        excludedHunks: new Map(),
-        excludedHunkLines: new Map(),
+        checks: inclusion.checks,
+        excludedStagedRepos: inclusion.excludedStagedRepos,
+        excludedHunks: inclusion.excludedHunks,
+        excludedHunkLines: inclusion.excludedHunkLines,
         selection: [],
         selectionKeys: [],
         unstagedSelection: [],
@@ -774,6 +857,7 @@ export function installCommitMessages(): () => void {
     stopMessages?.();
     offVcs();
     offDraft();
+    offInclusion();
     offLists();
     offSettings();
     flushDraft();

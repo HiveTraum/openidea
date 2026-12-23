@@ -23,6 +23,7 @@ mod jvm;
 mod kinds;
 mod lines;
 mod locals;
+mod makefile;
 mod nodes;
 mod tree;
 mod types;
@@ -31,7 +32,7 @@ mod xml_comments;
 #[cfg(test)]
 mod tests;
 
-pub use jvm::{JvmPresentation, JvmTypeKind, jvm_type_header};
+pub use jvm::{JvmPresentation, JvmTypeKind, JvmTypeNames, jvm_type_header};
 pub use tree::SyntaxTree;
 pub use types::*;
 
@@ -195,15 +196,34 @@ impl StructureService {
     /// `ERROR` and `MISSING` nodes in document order.
     pub fn syntax_errors(&self, snap: &Snapshot, cancel: &CancellationToken) -> StructureResult<SyntaxErrors> {
         let errors = self.run(snap, cancel, nodes::syntax_errors)?;
-        if errors.errors.is_empty() || self.cache.syntax().grammar_name(snap.language) != Some("xml") {
+        if errors.errors.is_empty() {
             return Ok(errors);
         }
-        // A comment between a start tag's attributes counts as whitespace (as in IDEA), but the
-        // grammar follows the spec and rejects it: check the text with those comments blanked.
-        match xml_comments::blank_in_start_tags(snap.text) {
+        // What a grammar rejects although it is valid is checked again with it replaced.
+        let text = match self.cache.syntax().grammar_name(snap.language) {
+            // A comment between a start tag's attributes counts as whitespace (as in IDEA), but the
+            // grammar follows the spec and rejects it.
+            Some("xml") => xml_comments::blank_in_start_tags(snap.text),
+            Some("make") => Some(makefile::plain(snap.text)),
+            _ => None,
+        };
+        match text {
             Some(text) => self.run(&Snapshot::text(snap.language, &text), cancel, nodes::syntax_errors),
             None => Ok(errors),
         }
+    }
+
+    /// Every local declaration visible at `pos`, nearest scope first.
+    ///
+    /// Completion ranks candidates by how near their declaration is; `locals` answers for one
+    /// identifier the document already holds, so it cannot serve names not yet typed.
+    pub fn scope_declarations(
+        &self,
+        snap: &Snapshot,
+        pos: Pos,
+        cancel: &CancellationToken,
+    ) -> StructureResult<Vec<LocalSymbol>> {
+        self.run(snap, cancel, |cx| locals::scope_declarations(cx, pos))
     }
 
     /// Scope analysis for the identifier at `pos` (`locals.scm`).

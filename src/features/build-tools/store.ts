@@ -28,12 +28,15 @@ import { buildToolRecovery } from "@/platform/buildToolRecovery";
 import { useBuildModel } from "@/platform/buildModel";
 import { useProject } from "@/platform/project";
 import { hostOs } from "@/platform/remote";
-import { editorService, notifications } from "@/workbench/contributions";
+import { editorService, notifications, notifyBuildSynced } from "@/workbench/contributions";
 import { cancelTask, removeTask, upsertTask, useTasks } from "@/workbench/tasks";
+import { appendSyncLog, endSyncLog, resetSyncLogs, startSyncLog } from "./syncLog";
+import { applySyncProgress, finishSyncRun, startSyncRun } from "@/platform/buildSync";
 import {
   gradleRoots,
   mavenGoalConfig,
   mavenPomAtPath,
+  mavenProjectKey,
   profileKey,
   profilesList,
   type GradleRunOptions,
@@ -45,12 +48,15 @@ export interface BuildSettings {
   gradle: GradleRunOptions;
   /** Unlinked `pom.xml` files (project-relative) whose "not loaded" banner was skipped, with their subfolders. */
   skippedPoms: string[];
+  /** Maven tool window › Show Basic Phases Only (IDEA: on): Lifecycle lists 9 phases instead of all of them. */
+  basicPhasesOnly: boolean;
 }
 
 export const DEFAULT_SETTINGS: BuildSettings = {
   maven: { offline: false, skipTests: false, profiles: {} },
   gradle: { offline: false, skipTests: false },
   skippedPoms: [],
+  basicPhasesOnly: true,
 };
 
 interface SyncState {
@@ -68,10 +74,13 @@ interface BuildState {
   /** Run configurations (for the "Run Configurations" nodes). */
   configs: RunConfig[];
   syncing: Partial<Record<BuildTool, SyncState>>;
+  /** An sbt Reload is running (sbt has no `BuildTool`). */
+  sbtSyncing: boolean;
   settings: BuildSettings;
   expanded: Record<BuildTool, Set<string>>;
   /** Execute Goal / Task popup. */
   executeOpen: BuildTool | null;
+  starters: { path: string; session: number } | null;
   /** Project selected in each tree (Maven `pom`, Gradle build/project key): where commands run. */
   current: Partial<Record<BuildTool, string>>;
 }
@@ -83,9 +92,11 @@ export const useBuild = create<BuildState>(() => ({
   error: null,
   configs: [],
   syncing: {},
+  sbtSyncing: false,
   settings: DEFAULT_SETTINGS,
   expanded: { maven: new Set(), gradle: new Set() },
   executeOpen: null,
+  starters: null,
   current: {},
 }));
 
@@ -93,8 +104,15 @@ export const useBuild = create<BuildState>(() => ({
 useBuild.subscribe((s) => {
   const shared = useBuildModel.getState();
   const gradleOffline = s.settings.gradle.offline;
-  if (shared.root !== s.root || shared.model !== s.model || shared.gradleOffline !== gradleOffline)
-    useBuildModel.setState({ root: s.root, model: s.model, gradleOffline });
+  const { offline: mavenOffline, skipTests: mavenSkipTests } = s.settings.maven;
+  if (
+    shared.root !== s.root ||
+    shared.model !== s.model ||
+    shared.gradleOffline !== gradleOffline ||
+    shared.mavenOffline !== mavenOffline ||
+    shared.mavenSkipTests !== mavenSkipTests
+  )
+    useBuildModel.setState({ root: s.root, model: s.model, gradleOffline, mavenOffline, mavenSkipTests });
 });
 
 // ---------------------------------------------------------------------------
@@ -110,6 +128,7 @@ export function readSettings(root: string): BuildSettings {
       maven: { ...DEFAULT_SETTINGS.maven, ...raw?.maven, profiles: { ...raw?.maven?.profiles } },
       gradle: { ...DEFAULT_SETTINGS.gradle, ...raw?.gradle },
       skippedPoms: Array.isArray(raw?.skippedPoms) ? raw.skippedPoms.filter((p) => typeof p === "string") : [],
+      basicPhasesOnly: raw?.basicPhasesOnly !== false,
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -138,6 +157,7 @@ export function toggleMavenOffline() {
 }
 export const toggleSkipTests = () =>
   updateSettings((s) => ({ ...s, maven: { ...s.maven, skipTests: !s.maven.skipTests } }));
+export const toggleBasicPhasesOnly = () => updateSettings((s) => ({ ...s, basicPhasesOnly: !s.basicPhasesOnly }));
 export const toggleGradleOffline = () =>
   updateSettings((s) => ({ ...s, gradle: { ...s.gradle, offline: !s.gradle.offline } }));
 export const toggleGradleSkipTests = () =>
@@ -148,10 +168,15 @@ export const PROFILE_RELOAD_DELAY_MS = 800;
 let profileReload: ReturnType<typeof setTimeout> | undefined;
 const profileRoots = new Set<string | null>();
 
-export function setProfile(profile: string | MavenProfile, checked: boolean) {
+export function setProfile(profile: string | MavenProfile, checked: boolean | undefined) {
   const id = typeof profile === "string" ? profile : profileKey(profile);
   const projectRoot = typeof profile === "string" ? null : (profile.projectRoot ?? null);
-  updateSettings((s) => ({ ...s, maven: { ...s.maven, profiles: { ...s.maven.profiles, [id]: checked } } }));
+  updateSettings((s) => {
+    const profiles = { ...s.maven.profiles };
+    if (checked === undefined) delete profiles[id];
+    else profiles[id] = checked;
+    return { ...s, maven: { ...s.maven, profiles } };
+  });
   // The Java language server and Build Project resolve the project with the profiles of the
   // last sync, so a new choice reloads it (IDEA re-imports on a profile change too).
   scheduleMavenReload(projectRoot);
@@ -191,7 +216,17 @@ export function pushHistory(tool: BuildTool, line: string) {
 // Model
 
 let generation = 0;
-let externalChange = false;
+let latestRead = 0;
+let externalChange = 0;
+// The task can disappear before an in-flight model read returns.
+let cancelledMaven: RequestId | null = null;
+/** The automatic reload limited to stale members, and whether an external change came while it ran. */
+let scopedSync: RequestId | null = null;
+let scopedMissed = false;
+/** The next model load is that follow-up. */
+let followUp = false;
+/** The members a follow-up handed to another reload found changed; null once an external change came since. */
+let handedRoots: readonly string[] | null = null;
 
 /**
  * A build file changed outside the editor (VCS update, another tool): the next model load
@@ -199,7 +234,7 @@ let externalChange = false;
  * the editor only show "Load … Changes".
  */
 export function noteExternalBuildChange() {
-  externalChange = true;
+  externalChange++;
 }
 
 /** How long after the IDE saves a build file its file-system events still count as that save. */
@@ -228,9 +263,15 @@ export function changedOutsideIde(paths: readonly string[], now = Date.now()): b
 }
 
 /** Re-reads the build model (and the run configurations) of the open project. */
-export async function loadModel(): Promise<void> {
+export function loadModel(): Promise<void> {
+  return readModel(false);
+}
+
+async function readModel(recheck: boolean): Promise<void> {
   const root = useProject.getState().project?.root ?? null;
-  const gen = ++generation;
+  // A Maven recheck supersedes older reads, but must not invalidate concurrent syncs or link actions.
+  const read = ++latestRead;
+  const gen = recheck ? generation : ++generation;
   if (root !== useBuild.getState().root) {
     useBuild.setState({
       root,
@@ -244,20 +285,53 @@ export async function loadModel(): Promise<void> {
   }
   if (!root || useProject.getState().project?.trusted === false || !isTauri()) return;
   useBuild.setState({ loading: true });
+  const during = useBuild.getState().syncing.maven?.request;
+  const previous = useBuild.getState().model;
+  const external = externalChange;
   try {
     const [model, configs] = await Promise.all([
       call(commands.buildModel()),
       call(commands.runConfigs()).catch(() => [] as RunConfig[]),
     ]);
-    if (gen !== generation) return;
+    if (gen !== generation || read !== latestRead) return;
+    // Another reload finished while the hashes were being read. It may already have covered the change.
+    if (recheck && previous !== useBuild.getState().model) {
+      if (followUp) return readModel(true);
+      useBuild.setState({ loading: false });
+      return;
+    }
     useBuild.setState({ model, configs, loading: false, error: null });
-    if (externalChange) {
-      externalChange = false;
-      const maven = model.maven;
-      if (maven?.stale && maven.syncedAt !== null && !useBuild.getState().syncing.maven) void syncTool("maven");
+    if (external || followUp) {
+      // Changes after this read began belong to the next debounced load.
+      if (external === externalChange) externalChange = 0;
+      const maven = during === cancelledMaven ? null : model.maven;
+      const running = useBuild.getState().syncing.maven;
+      // A follow-up skips members listed only for inputs the hash can't see: the reload just read them.
+      // An external change since the reload ended is an ordinary one.
+      const found = followUp && !external && maven?.staleRoots ? (maven.changedRoots ?? []) : maven?.staleRoots;
+      const pending = followUp;
+      // A pom saved in the IDE while the reload that took the follow-up over ran is not the follow-up's to reload.
+      const roots = pending && !external && handedRoots ? found?.filter((r) => handedRoots!.includes(r)) : found;
+      followUp = false;
+      // The automatic reload's own conditions; a reload started by hand arms its follow-up only when they hold too.
+      const reloads = !!maven?.stale && maven.syncedAt !== null && roots?.length !== 0;
+      if (reloads && !running) void syncTool("maven", null, roots);
+      // The running reload skips members outside its list: pick them up once it ends.
+      // A follow-up that finds another reload running hands itself to that one.
+      else if (
+        maven?.stale &&
+        running &&
+        (running.request === scopedSync ||
+          pending ||
+          // Scoped, as only a scoped automatic reload has a follow-up: a single-scope model has no staleRoots.
+          (running.request === during && reloads && roots))
+      )
+        [scopedSync, scopedMissed, handedRoots] = [running.request, true, external ? null : (roots ?? null)];
+      if (external && model.sbt?.some((b) => b.stale && b.syncedAt !== null)) void syncSbt();
     }
   } catch (e) {
-    if (gen === generation) useBuild.setState({ loading: false, error: e instanceof Error ? e.message : String(e) });
+    if (gen !== generation || read !== latestRead) return;
+    useBuild.setState({ loading: false, error: e instanceof Error ? e.message : String(e) });
   }
 }
 
@@ -273,23 +347,38 @@ async function setLinked(root: string, poms: string[], linked: boolean) {
   const settings = await commands.settingsGet();
   if (useProject.getState().project?.root !== root) return;
   const maven = settings.languages.java?.maven;
-  const unlinkedBefore = maven?.unlinkedProjects ?? [];
-  const linkedBefore = maven?.linkedProjects ?? [];
-  const known = new Set(useBuild.getState().model?.maven?.projects.map((p) => p.pom));
-  let unlinked = unlinkedBefore;
-  let extra = linkedBefore;
-  for (const pom of poms) {
-    if (linked && unlinked.includes(pom)) unlinked = unlinked.filter((p) => p !== pom);
-    else if (linked) {
-      if (!known.has(pom) && !extra.includes(pom)) extra = [...extra, pom];
-    } else if (extra.includes(pom)) extra = extra.filter((p) => p !== pom);
-    else if (!unlinked.includes(pom)) unlinked = [...unlinked, pom];
+  const unlinked = maven?.unlinkedProjects ?? [];
+  const extra = maven?.linkedProjects ?? [];
+  const opposite = linked ? unlinked : extra;
+  const remaining = opposite.filter((pom) => !poms.includes(pom));
+  const removed = remaining.length !== opposite.length;
+  let model = useBuild.getState().model;
+  if (removed) {
+    await call(
+      commands.settingsSet("project", linked ? UNLINKED_PROJECTS : LINKED_PROJECTS, JSON.stringify(remaining)),
+    );
+    if (useProject.getState().project?.root !== root) return;
+    // A parent can restore a module, and discovery can retain a project after its explicit link is gone.
+    model = await call(commands.buildModel());
+    if (useProject.getState().project?.root !== root) return;
   }
-  if (linked) setPomsSkipped(poms, false);
-  if (unlinked === unlinkedBefore && extra === linkedBefore) return;
-  if (unlinked !== unlinkedBefore)
-    await call(commands.settingsSet("project", UNLINKED_PROJECTS, JSON.stringify(unlinked)));
-  if (extra !== linkedBefore) await call(commands.settingsSet("project", LINKED_PROJECTS, JSON.stringify(extra)));
+  const known = new Set(model?.maven?.projects.map((p) => p.pom));
+  const current = linked ? extra : unlinked;
+  const additions = poms.filter((pom) => known.has(pom) !== linked && !current.includes(pom));
+  if (linked) {
+    setPomsSkipped(poms, false);
+    linkedByUser.add("maven");
+  }
+  if (!removed && !additions.length) return;
+  if (additions.length) {
+    await call(
+      commands.settingsSet(
+        "project",
+        linked ? LINKED_PROJECTS : UNLINKED_PROJECTS,
+        JSON.stringify([...current, ...additions]),
+      ),
+    );
+  }
   await loadModel();
 }
 
@@ -364,9 +453,13 @@ function comparablePath(p: string) {
   return slashes.replace(/^\/\/\?\//, "");
 }
 
-function isPomFileName(path: string): boolean {
+function pomFileName(path: string): string {
   const name = path.split("/").pop() ?? "";
-  return hostOs() === "windows" ? name.toLowerCase() === "pom.xml" : name === "pom.xml";
+  return hostOs() === "windows" ? name.toLowerCase() : name;
+}
+
+function isPomFileName(path: string): boolean {
+  return pomFileName(path) === "pom.xml";
 }
 
 /** Lexical `.` / `..` collapse. A drive letter stays the first component. */
@@ -400,7 +493,7 @@ function isInsideRoot(root: string, path: string): boolean {
  * project-relative; outside it the link is the absolute `pom.xml`. `.` and `..`
  * collapse first, so `root/a/../b/pom.xml` is `b/pom.xml` and `root/../B/pom.xml`
  * is that sibling. The backend canonicalizes spellings of the same file. A pick
- * that is not a `pom.xml` is rejected. Drive-letter case and `\\?\` prefixes must
+ * outside the recognized POM file names is rejected. Drive-letter case and `\\?\` prefixes must
  * not matter on Windows (#2626).
  */
 export function classifyPickedPoms(root: string, picked: readonly string[]): { link: string[]; rejected: string[] } {
@@ -410,8 +503,10 @@ export function classifyPickedPoms(root: string, picked: readonly string[]): { l
   const seen = new Set<string>();
   for (const raw of picked) {
     const path = lexicalPath(comparablePath(raw));
+    const file = pomFileName(path);
+    const isPom = file === "pom.xml" || /^pom-.+\.xml$/.test(file);
     const absolute = path.startsWith("/") || path.startsWith("//") || /^[A-Za-z]:\//.test(path);
-    if (!isPomFileName(path) || (!isInsideRoot(base, path) && !absolute)) {
+    if (!isPom || (!isInsideRoot(base, path) && !absolute)) {
       rejected.push(raw);
       continue;
     }
@@ -424,7 +519,7 @@ export function classifyPickedPoms(root: string, picked: readonly string[]): { l
   return { link, rejected };
 }
 
-/** Choose `pom.xml` files and link them. `dialogTitle` is already translated. */
+/** Choose Maven POM files and link them. `dialogTitle` is already translated. */
 export async function addProjects(dialogTitle?: string) {
   const root = useProject.getState().project?.root;
   if (!root || useProject.getState().project?.workspace || !isTauri()) return;
@@ -432,7 +527,7 @@ export async function addProjects(dialogTitle?: string) {
     title: dialogTitle ?? tx`Add Maven Projects`,
     directory: false,
     defaultPath: root,
-    filters: [{ name: "pom.xml", extensions: ["xml"] }],
+    filters: [{ name: "pom.xml, pom-*.xml", extensions: ["xml"] }],
   });
   if (!paths.length) return;
   const { link, rejected } = classifyPickedPoms(root, paths);
@@ -443,7 +538,7 @@ export async function addProjects(dialogTitle?: string) {
       group: "tools",
       level: "warning",
       title: tx`Some Maven projects were not added`,
-      body: tx`These files are not named pom.xml, so they were not added: ${rejected.slice(0, 3).join(", ")}${rejected.length > 3 ? ` (+${rejected.length - 3} more)` : ""}`,
+      body: tx`Choose pom.xml or pom-*.xml files. These files were not added: ${rejected.slice(0, 3).join(", ")}${rejected.length > 3 ? ` (+${rejected.length - 3} more)` : ""}`,
       key: "maven-add-outside-root",
     });
 }
@@ -587,7 +682,7 @@ export async function importModuleFromExistingSources() {
       group: "tools",
       level: "warning",
       title: tx`Some Maven projects were not added`,
-      body: tx`These files are not named pom.xml, so they were not added: ${rejected.slice(0, 3).join(", ")}${rejected.length > 3 ? ` (+${rejected.length - 3} more)` : ""}`,
+      body: tx`Choose pom.xml or pom-*.xml files. These files were not added: ${rejected.slice(0, 3).join(", ")}${rejected.length > 3 ? ` (+${rejected.length - 3} more)` : ""}`,
       key: "maven-add-outside-root",
     });
 }
@@ -633,8 +728,10 @@ export async function linkGradleProjects() {
 async function linkGradleBuildFiles(root: string, paths: string[]) {
   const gen = generation;
   if (useProject.getState().project?.trusted === false) return;
+  const before = new Set(useBuild.getState().model?.gradle?.map((g) => g.dir));
   const model = await call(commands.gradleLinkProjects(paths));
   if (useProject.getState().project?.root !== root || gen !== generation) return;
+  for (const build of model.gradle ?? []) if (!before.has(build.dir)) linkedByUser.add(`gradle:${build.dir}`);
   const configs = await call(commands.runConfigs()).catch(() => useBuild.getState().configs);
   if (useProject.getState().project?.root === root && gen === generation)
     useBuild.setState((s) => ({
@@ -675,10 +772,66 @@ export async function unlinkGradleProjects(buildDir: string | null) {
   return true;
 }
 
+/** Links independent sbt builds without changing their files or build definitions. */
+export async function linkSbtProjects() {
+  // Like linkGradleProjects: a pick must not survive a model reload or unlink (which
+  // bumps the generation), but linking itself must not invalidate a concurrent link.
+  const gen = generation;
+  const root = useProject.getState().project?.root;
+  if (
+    !root ||
+    useProject.getState().project?.workspace ||
+    useProject.getState().project?.trusted === false ||
+    !isTauri()
+  )
+    return;
+  const paths = await choosePaths({
+    title: tx`Link sbt Projects`,
+    directory: false,
+    defaultPath: root,
+    filters: [{ name: tx`sbt build files`, extensions: ["sbt"] }],
+  });
+  if (!paths.length || useProject.getState().project?.root !== root || gen !== generation) return;
+  const model = await call(commands.sbtLinkProjects(paths));
+  if (useProject.getState().project?.root !== root || gen !== generation) return;
+  const configs = await call(commands.runConfigs()).catch(() => useBuild.getState().configs);
+  if (useProject.getState().project?.root === root && gen === generation) useBuild.setState({ model, configs });
+}
+
+export async function unlinkSbtProjects(buildDir: string | null) {
+  const expectedGeneration = generation;
+  const { root, model } = useBuild.getState();
+  // Mirrors unlinkGradleProjects (minus its sync teardown): no trusted check, the
+  // backend's require_trust is the gate; ++generation invalidates in-flight links.
+
+  const build = model?.sbt?.find((b) => b.dir === buildDir);
+  if (
+    !root ||
+    useProject.getState().project?.workspace ||
+    !build ||
+    !(await confirm({
+      title: "Unlink sbt project?",
+      // Outside-root builds are not registered in the Project view, so they promise
+      // only that the files stay on disk.
+      message: /^(?:[A-Za-z]:[\\/]|\/)/.test(build.dir)
+        ? "Remove this build from sbt? Its files stay on disk; link its build.sbt again to restore it."
+        : "Remove this build from sbt? Files will remain in the Project view; link its build.sbt again to restore it.",
+      ok: "Unlink",
+    }))
+  )
+    return;
+  if (useProject.getState().project?.root !== root || expectedGeneration !== generation) return;
+  const gen = ++generation;
+  const next = await call(commands.sbtUnlinkProjects([build.dir]));
+  if (useProject.getState().project?.root !== root || gen !== generation) return;
+  const configs = await call(commands.runConfigs()).catch(() => useBuild.getState().configs);
+  if (useProject.getState().project?.root === root && gen === generation) useBuild.setState({ model: next, configs });
+  return true;
+}
+
 /** Tree keys expanded on first show: the top-level projects. */
 export function initialExpanded(tool: BuildTool, model: BuildModel): Set<string> {
-  if (tool === "maven")
-    return new Set(model.maven?.projects.filter((p) => !p.aggregated).map((p) => `mvn:${p.pom}`) ?? []);
+  if (tool === "maven") return new Set(model.maven?.projects.filter((p) => !p.aggregated).map(mavenProjectKey) ?? []);
   return new Set(gradleRoots(model.gradle ?? []).map((n) => n.key));
 }
 
@@ -686,6 +839,9 @@ const TITLES: Record<BuildTool, string> = { maven: "Syncing Maven projects", gra
 
 /** Tools to sync again once their running sync ends: its options changed meanwhile. */
 const queuedSyncs = new Map<BuildTool, Set<string | null>>();
+
+/** Builds linked this session (`maven`, `gradle:<dir>`): their first sync starts like a root build's. */
+export const linkedByUser = new Set<string>();
 
 /** Syncs `tool` now, or right after the sync in progress (which used the previous options). */
 export function requestSync(tool: BuildTool, buildDir: string | null = null) {
@@ -697,20 +853,46 @@ export function requestSync(tool: BuildTool, buildDir: string | null = null) {
 }
 
 /** Reloads one Maven workspace member / linked Gradle build, or all builds when `buildDir` is null. */
-export async function syncTool(tool: BuildTool, buildDir: string | null = null): Promise<void> {
+export async function syncTool(
+  tool: BuildTool,
+  buildDir: string | null = null,
+  staleRoots?: readonly string[] | null,
+): Promise<void> {
   const state = useBuild.getState();
   const gen = generation;
   const root = state.root;
   if (!root || useProject.getState().project?.trusted === false || !isTauri() || state.syncing[tool]) return;
   const request = nextRequestId();
+  if (tool === "maven" && staleRoots) [scopedSync, scopedMissed] = [request, false];
+  let ended = false;
+  let failed = false;
   const taskId = `build-sync:${tool}`;
-  const cancel = () => void commands.cancelRequest(request);
+  const cancel = () => {
+    // Stop drops the follow-up, as cancelSync does.
+    if (tool === "maven") {
+      cancelledMaven = request;
+      followUp = false;
+    }
+    if (scopedSync === request) [scopedSync, scopedMissed] = [null, false];
+    void commands.cancelRequest(request);
+  };
   const setSync = (s: SyncState | undefined) => useBuild.setState((st) => ({ syncing: { ...st.syncing, [tool]: s } }));
   setSync({ request, message: TITLES[tool], fraction: null });
+  startSyncLog(tool);
+  // The Build tool window's Sync tab: Gradle reports each build's sync.
+  const syncRun = tool === "gradle" ? startSyncRun(useProject.getState().project?.name ?? TITLES[tool]) : null;
+  let syncError: string | null = null;
   upsertTask({ id: taskId, title: TITLES[tool], message: null, fraction: null, done: false, cancel });
   const channel = new Channel<SyncProgress>();
   channel.onmessage = (p) => {
     if (useBuild.getState().syncing[tool]?.request !== request) return;
+    if (syncRun !== null) applySyncProgress(syncRun, p);
+    // A build's start or end alone: nothing for the progress line.
+    if (p.event && p.line == null && !p.message) return;
+    if (p.line != null) {
+      appendSyncLog(tool, p.line);
+      return;
+    }
     setSync({ request, message: p.message, fraction: p.fraction });
     upsertTask({ id: taskId, title: TITLES[tool], message: p.message, fraction: p.fraction, done: false, cancel });
   };
@@ -724,17 +906,27 @@ export async function syncTool(tool: BuildTool, buildDir: string | null = null):
           )
         : [buildDir];
     let next = model;
-    for (const dir of roots) {
+    // A scoped reload sends only its stale members; an attached primary (null owner) then
+    // sends its folder, since null would reload every workspace member.
+    const requests = roots
+      .filter((member) => !staleRoots || staleRoots.includes(member ?? root))
+      .map((member) => ({ member, dir: staleRoots ? (member ?? root) : member }));
+    // With an attached primary every reply is kept, as before.
+    const replies = roots.includes(null) ? -1 : requests.length - 1;
+    for (const [i, { member, dir }] of requests.entries()) {
       if (useBuild.getState().root !== root || useBuild.getState().syncing[tool]?.request !== request) return;
       const profiles =
         tool === "maven" && model?.maven
           ? profilesList(
-              model.maven.profiles.filter((p) => (p.projectRoot ?? null) === dir),
+              model.maven.profiles.filter((p) => (p.projectRoot ?? null) === member),
               settings.maven.profiles,
             )
           : [];
+      // Only the last model is kept: the members before it skip building theirs.
+      const skipModel = replies >= 0 && i < replies;
       // oxlint-disable-next-line no-await-in-loop -- roots sync in order; cancellation is checked between them and the last model wins
-      next = await call(commands.buildSync(tool, request, offline, profiles, dir, channel));
+      const reply = await call(commands.buildSync(tool, request, offline, profiles, dir, channel, skipModel));
+      if (!skipModel) next = reply;
     }
     if (!next) return;
     if (useBuild.getState().root !== root || gen !== generation) return;
@@ -748,28 +940,39 @@ export async function syncTool(tool: BuildTool, buildDir: string | null = null):
             .map((g) => g.syncError)
             .filter(Boolean)
             .join("\n");
+    failed = !!error;
     if (error)
       notifications().notify({
         group: "run",
         level: "warning",
         title: tool === "maven" ? "Maven sync finished with errors" : "Gradle sync failed",
-        ...buildToolRecovery(error),
+        ...withShowInBuild(tool, buildToolRecovery(error)),
         key: `build-sync-${tool}`,
       });
     // A clean reload takes down the previous failure's balloon; the log keeps it.
     else notifications().expire?.(`build-sync-${tool}`);
+    notifyBuildSynced(tool, !error);
   } catch (e) {
-    if (!isCancelled(e))
+    ended = true;
+    if (!isCancelled(e)) {
+      failed = true;
+      syncError = e instanceof Error ? e.message : String(e);
+      if (useBuild.getState().syncing[tool]?.request === request)
+        appendSyncLog(tool, e instanceof Error ? e.message : String(e));
       notifications().notify({
         group: "run",
         level: "error",
         title: tool === "maven" ? "Cannot reload Maven projects" : "Cannot reload Gradle projects",
-        ...buildToolRecovery(e instanceof Error ? e.message : String(e)),
+        ...withShowInBuild(tool, buildToolRecovery(e instanceof Error ? e.message : String(e))),
         key: `build-sync-${tool}`,
       });
+      notifyBuildSynced(tool, false);
+    }
   } finally {
+    if (syncRun !== null) finishSyncRun(syncRun, { cancelled: ended && !failed, error: syncError });
     if (useBuild.getState().syncing[tool]?.request === request) {
       setSync(undefined);
+      endSyncLog(tool, failed);
       upsertTask({ id: taskId, title: TITLES[tool], message: null, fraction: 1, done: true });
       const queued = queuedSyncs.get(tool);
       const next = queued?.values().next();
@@ -777,13 +980,29 @@ export async function syncTool(tool: BuildTool, buildDir: string | null = null):
         queued!.delete(next.value);
         if (!queued!.size) queuedSyncs.delete(tool);
         void syncTool(tool, next.value);
+        // A member queued by hand runs first; the follow-up waits for it.
+        if (scopedSync === request && scopedMissed && !ended)
+          scopedSync = useBuild.getState().syncing.maven?.request ?? null;
+      } else if (scopedSync === request && scopedMissed && !ended && useBuild.getState().root === root) {
+        // Let the backend choose again from the hashes as they are now.
+        followUp = true;
+        void readModel(true);
       }
     }
+    if (scopedSync === request) [scopedSync, scopedMissed] = [null, false];
   }
+}
+
+/** A failed Gradle sync also offers its Sync tab in the Build tool window. */
+function withShowInBuild<R extends { actions: { label: string; run: () => void }[] }>(tool: BuildTool, recovery: R): R {
+  if (tool !== "gradle") return recovery;
+  const show = { label: tx("Show in Build"), run: () => void executeAction("build.showSync") };
+  return { ...recovery, actions: [...recovery.actions, show] };
 }
 
 export function cancelSync(tool: BuildTool) {
   queuedSyncs.delete(tool);
+  if (tool === "maven") [scopedSync, scopedMissed, followUp] = [null, false, false];
   const s = useBuild.getState().syncing[tool];
   if (!s) return;
   const taskId = `build-sync:${tool}`;
@@ -791,24 +1010,91 @@ export function cancelSync(tool: BuildTool) {
   else void commands.cancelRequest(s.request);
 }
 
+/** The in-flight sbt reload, so the toolbar shows it once and cancels it. */
+let sbtSyncRequest: RequestId | null = null;
+
+/** sbt has no `BuildTool`; its Reload runs the report task and caches the evaluated roots. */
+export async function syncSbt(): Promise<void> {
+  const root = useBuild.getState().root;
+  const gen = generation;
+  if (!root || useProject.getState().project?.trusted === false || !isTauri() || sbtSyncRequest !== null) return;
+  const request = nextRequestId();
+  sbtSyncRequest = request;
+  useBuild.setState({ sbtSyncing: true });
+  const taskId = "build-sync:sbt";
+  const title = "Syncing sbt projects";
+  const cancel = () => void commands.cancelRequest(request);
+  startSyncLog("sbt");
+  upsertTask({ id: taskId, title, message: null, fraction: null, done: false, cancel });
+  let failed = false;
+  const channel = new Channel<SyncProgress>();
+  channel.onmessage = (p) => {
+    if (sbtSyncRequest !== request) return;
+    if (p.line != null) {
+      appendSyncLog("sbt", p.line);
+      return;
+    }
+    upsertTask({ id: taskId, title, message: p.message, fraction: p.fraction, done: false, cancel });
+  };
+  try {
+    const model = await call(commands.sbtSync(request, channel));
+    if (useBuild.getState().root !== root || gen !== generation) return;
+    const configs = await call(commands.runConfigs()).catch(() => useBuild.getState().configs);
+    if (useBuild.getState().root !== root || gen !== generation) return;
+    useBuild.setState({ model, configs });
+    notifications().expire?.("build-sync-sbt");
+  } catch (e) {
+    failed = !isCancelled(e);
+    if (failed && sbtSyncRequest === request) appendSyncLog("sbt", e instanceof Error ? e.message : String(e));
+    if (!isCancelled(e))
+      notifications().notify({
+        group: "run",
+        level: "error",
+        title: "Cannot reload sbt projects",
+        ...buildToolRecovery(e instanceof Error ? e.message : String(e)),
+        key: "build-sync-sbt",
+      });
+    // The failed run was recorded: the model no longer reports the build files as changed.
+    if (!isCancelled(e) && useBuild.getState().root === root && gen === generation) void loadModel();
+  } finally {
+    if (sbtSyncRequest === request) {
+      sbtSyncRequest = null;
+      useBuild.setState({ sbtSyncing: false });
+      endSyncLog("sbt", failed);
+      upsertTask({ id: taskId, title, message: null, fraction: 1, done: true });
+    }
+  }
+}
+
 export function resetBuild() {
   generation++;
+  externalChange = 0;
+  savedByIde.clear();
   clearTimeout(profileReload);
   profileReload = undefined;
   profileRoots.clear();
   queuedSyncs.clear();
+  linkedByUser.clear();
   useAnalyzer.setState({ module: null });
   for (const tool of ["maven", "gradle"] as const) {
     cancelSync(tool);
     removeTask(`build-sync:${tool}`);
   }
+  if (sbtSyncRequest !== null) {
+    void commands.cancelRequest(sbtSyncRequest);
+    sbtSyncRequest = null;
+  }
+  removeTask("build-sync:sbt");
+  resetSyncLogs();
   useBuild.setState({
     root: null,
     model: null,
     configs: [],
     syncing: {},
+    sbtSyncing: false,
     error: null,
     executeOpen: null,
+    starters: null,
     current: {},
     settings: DEFAULT_SETTINGS,
     expanded: { maven: new Set(), gradle: new Set() },
@@ -818,8 +1104,14 @@ export function resetBuild() {
 // ---------------------------------------------------------------------------
 // Running (through the run feature's actions)
 
-export function runConfig(config: RunConfig, mode: "run" | "debug") {
-  void executeAction(mode === "debug" ? "run.debugConfig" : "run.runConfig", { config, temporary: true });
+export function runConfig(config: RunConfig, mode: "run" | "debug", mavenGoal = false) {
+  // `select: false`: running a goal or task from the tool window leaves the selected configuration alone, like IDEA.
+  void executeAction(mode === "debug" ? "run.debugConfig" : "run.runConfig", {
+    config,
+    temporary: true,
+    select: false,
+    ...(mavenGoal ? { mavenGoal: true } : {}),
+  });
 }
 
 /** Runs `config` in the Run tool window; resolves with its exit code (`null` when it didn't start or was stopped). */

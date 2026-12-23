@@ -2,6 +2,7 @@
 //! host-key trust, authentication (password, key, agent), remote commands and
 //! processes, SFTP (and FTP for deployment), local port forwarding, and askpass for `ssh` / `git`.
 
+mod algorithms;
 pub mod askpass;
 pub mod filesystem;
 pub mod ftp;
@@ -16,7 +17,7 @@ pub mod target;
 pub mod testing;
 pub mod tunnel;
 
-pub use filesystem::{FsConnection, RemoteFs};
+pub use filesystem::{CustomRemoteFs, FsConnection, FsFuture, RemoteFs};
 pub use manager::SshManager;
 pub use russh::Sig;
 pub use session::{ConnectError, ExecOutput, Output, RemoteProcess, Session, UnknownHostKey};

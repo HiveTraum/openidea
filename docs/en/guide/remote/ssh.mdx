@@ -43,6 +43,10 @@ through the app-wide SSH configurations.
 | **Key pair (OpenSSH or PuTTY)**             | A **Private key file** (for example `~/.ssh/id_ed25519`) and its **Passphrase**, which **Save passphrase** keeps in the credential store.                            |
 | **OpenSSH config and authentication agent** | `HostName`, `User`, `Port`, `IdentityFile` and `ProxyJump` from `~/.ssh/config`, and the keys of the SSH agent. **Host** can be a `Host` alias from `~/.ssh/config`. |
 
+If a server requires a public key **and then a password**, select **Key pair** or **OpenSSH config and authentication
+agent**. After the key is accepted, the desktop asks for the server password in a separate dialog on the same SSH
+connection. This password is not the key's passphrase and is not saved; reconnecting asks for it again.
+
 Saved passwords and passphrases go to the macOS Keychain, Windows Credential Manager or the Secret Service on Linux,
 never to a settings file. The **+**, **−** and copy buttons above the list add, remove and duplicate configurations.
 
@@ -57,6 +61,21 @@ OpenIDEA has its own SSH client and reads `~/.ssh/config` itself. It understands
 `HostName`, `User`, `Port`, `IdentityFile`, `IdentityAgent`, `ProxyJump`, `ProxyCommand`, `StrictHostKeyChecking` and
 `UserKnownHostsFile`. Jump hosts authenticate with the agent and identity files; the password or passphrase of the
 configuration is only used for the target host.
+
+#### Older servers
+
+The client offers the algorithms the OpenSSH client offers by default. A server that only speaks older ones (for
+example `diffie-hellman-group14-sha1`, `diffie-hellman-group1-sha1` or CBC ciphers) fails with an error that names what
+it offers. Allow them for that host with `KexAlgorithms`, `HostKeyAlgorithms`, `Ciphers` and `MACs`, written as for
+OpenSSH: `+` adds to the defaults, `-` removes, `^` puts first, and a plain list replaces them. These apply whichever
+way the SSH configuration signs in:
+
+```text
+Host legacy.example.com
+  KexAlgorithms +diffie-hellman-group14-sha1
+  HostKeyAlgorithms +ssh-rsa
+  Ciphers +aes128-cbc
+```
 
 The SSH agent is the one `IdentityAgent` names, otherwise `SSH_AUTH_SOCK` as your login shell sets it, so an agent
 socket exported in `~/.zshrc` (for example a password manager's agent) works even when OpenIDEA is started from the Dock.
@@ -96,6 +115,8 @@ After the project opens you are asked whether to trust it, as for a local folder
 - The window title ends with the host, and the status bar shows **SSH: `<host>`**. Clicking it opens the
   **Remote Development** dialog.
 - Next to **SSH: `<host>`**, the **Remote Host Resources** indicator shows CPU and memory usage of the remote host (and highlights network or disk pressure when saturated). Click it — or run **Show Remote Host Resources** — to open a dashboard with rolling CPU, memory, network (including SSH round-trip latency) and disk graphs, plus running remote processes with **End Process**.
+- **File › Open…** browses the folders of the remote host. To open a folder of this machine, open a new window or
+  use the recent projects list.
 - Remote projects appear in the recent projects list on the Welcome screen, so you can reopen them from there.
 - Language servers, debuggers and other tools that OpenIDEA installs go to the remote host, under
   `~/.openidea/data`.

@@ -10,6 +10,8 @@
 
 mod actor;
 pub mod indexing;
+mod limiter;
+mod plugin_stderr;
 mod runtime;
 mod sandbox;
 pub mod search;
@@ -17,16 +19,22 @@ mod types;
 mod wit_host;
 
 pub use actor::{Actor, ActorError, Pending};
+pub use runtime::review;
 pub use runtime::{
     API_VERSION, CANCELLED, CallCancel, CallError, GuestError, HostApi, MAX_CLIPBOARD_BYTES, PluginEngine, Runtime,
-    RuntimeSetup, SettingsTarget, check_api, component_api, host_api,
+    RuntimeSetup, SettingsTarget, TimeoutDiagnostics, check_api, component_api, host_api,
 };
 pub use sandbox::{
-    MAX_READ_BYTES, inside_root, inside_roots, read_text, resolve_in_root, resolve_in_roots, resolve_new_in_root,
-    resolve_new_in_roots, resolve_real, resolve_writable_in_root, resolve_writable_in_roots,
+    MAX_READ_BYTES, Refusal, inside_root, inside_roots, read_text, resolve_granted, resolve_in_root, resolve_in_roots,
+    resolve_new_in_root, resolve_new_in_roots, resolve_real, resolve_writable, resolve_writable_in_root,
+    resolve_writable_in_roots,
 };
 pub use types::*;
 pub use wasmtime::component::Component;
+pub use wit_host::{
+    is_web_tab_svg_path, normalize_view_badge, validate_loopback_port, validate_web_tab, validate_web_tab_icon_data,
+    validate_web_tab_key, validate_web_tab_patch,
+};
 
 mod execution;
 pub use execution::*;

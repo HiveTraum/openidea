@@ -7,6 +7,7 @@
 import { rmSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Page } from "@playwright/test";
+import type { EditorView } from "@codemirror/view";
 import { gitHunks, readSides, tempDiffRepo } from "./diffRepo";
 import { expect, test } from "./fixtures";
 
@@ -78,7 +79,10 @@ async function rendered(page: Page): Promise<{ a: Side; b: Side; deletedChunks: 
   return page
     .locator(".cm-mergeView, .cm-editor.cm-merge-b")
     .first()
-    .evaluate((el) => {
+    .evaluate(async (el) => {
+      // Word highlights are drawn as a layer; read their pieces from the view that draws them.
+      const cm = "/src/features/vcs/cm.ts";
+      const { diffWordPieces } = await import(/* @vite-ignore */ cm);
       const root = el.closest("[role=region]") ?? el;
       const kind = (e: Element, prefix: string) =>
         (e.className.match(new RegExp(`${prefix}-(modified|inserted|deleted)`))?.[1] ?? null) as Kind | null;
@@ -87,12 +91,15 @@ async function rendered(page: Page): Promise<{ a: Side; b: Side; deletedChunks: 
         const lines = [...(ed?.querySelectorAll(".cm-content > .cm-line") ?? [])]
           .map((l) => kind(l, "cm-diffLine"))
           .filter((k): k is Kind => !!k);
-        const words = [...(ed?.querySelectorAll(".cm-diffWord") ?? [])].map(
-          (w) => [w.textContent ?? "", kind(w, "cm-diffWord")!] as [string, Kind],
-        );
+        const view = (ed?.querySelector(".cm-content") as { cmTile?: { view: EditorView } } | null)?.cmTile?.view;
+        const words = view
+          ? (diffWordPieces(view) as { from: number; to: number; kind: Kind }[]).map(
+              (p) => [view.state.sliceDoc(p.from, p.to), p.kind] as [string, Kind],
+            )
+          : [];
         return { lines, words };
       };
-      return { a: side("a"), b: side("b"), deletedChunks: root.querySelectorAll(".cm-deletedChunk").length };
+      return { a: side("a"), b: side("b"), deletedChunks: root.querySelectorAll(".cm-diffChunkRows-deleted").length };
     });
 }
 
@@ -248,7 +255,7 @@ test.describe("small cases (side-by-side, Highlight words)", () => {
         return range.getBoundingClientRect().left;
       };
       return {
-        deleted: textLeft(document.querySelector(".cm-deletedChunk .cm-deletedLine")),
+        deleted: textLeft(document.querySelector(".cm-diffChunkRows-deleted > .cm-diffChunkRow")),
         inserted: textLeft(document.querySelector(".cm-line.cm-diffLine-inserted")),
       };
     });
@@ -408,8 +415,9 @@ test.describe("soft wrapping", () => {
         });
       await expect.poll(topLine).toBeGreaterThan(80);
       const before = await topLine();
-      await toolbar(page).getByRole("button", { name: "Settings", exact: true }).click();
-      const checkbox = page.getByRole("menuitemcheckbox", { name: "Use Soft Wraps", exact: true });
+      await toolbar(page).getByRole("button", { name: "Diff Options", exact: true }).click();
+      await page.getByRole("menuitem", { name: "Appearance", exact: true }).click();
+      const checkbox = page.getByRole("menuitemcheckbox", { name: "Soft-Wrap", exact: true });
       await expect(checkbox).toHaveAttribute("aria-checked", "false");
       await checkbox.click();
       await expect(page.locator(".cm-lineWrapping")).toHaveCount(count);
@@ -459,7 +467,7 @@ test.describe("soft wrapping", () => {
         await expect
           .poll(() =>
             right
-              .locator(".cm-deletedLine")
+              .locator(".cm-diffChunkRows-deleted > .cm-diffChunkRow")
               .first()
               .evaluate((line) => line.getBoundingClientRect().height),
           )
@@ -493,4 +501,34 @@ test.describe("soft wrapping", () => {
       expect(persisted).toBe(count === 2);
     });
   }
+});
+
+test("each side of the diff has its own find bar over its pane", async ({ workbench: page }) => {
+  await openCase(page, "src/options.ts");
+  const bar = (side: string) => page.locator(`[data-side="${side}"]`).getByRole("search");
+  const marks = (side: string) => page.locator(`.cm-merge-${side} .cm-openidea-findMatch`);
+  const find = async (side: string, text: string) => {
+    await page.locator(`.cm-merge-${side} .cm-content`).focus();
+    await page.keyboard.press("Meta+f");
+    await bar(side).getByRole("textbox", { name: "Find", exact: true }).fill(text);
+    await expect(marks(side).first()).toBeVisible();
+  };
+  await find("a", "boolean");
+  await find("b", "mode");
+  await expect(bar("a").getByRole("textbox", { name: "Find", exact: true })).toHaveValue("boolean");
+  await expect(marks("a").first()).toHaveText("boolean");
+  await expect(marks("b").first()).toHaveText("mode");
+  for (const side of ["a", "b"]) {
+    const box = (await bar(side).boundingBox())!;
+    const pane = (await page.locator(`.cm-merge-${side}`).boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(pane.x - 2);
+    expect(box.x + box.width).toBeLessThanOrEqual(pane.x + pane.width + 40);
+  }
+  await page.screenshot({ path: test.info().outputPath("find-both-sides.png") });
+  // Closing one leaves the other where it is.
+  await bar("a").getByRole("textbox", { name: "Find", exact: true }).press("Escape");
+  await expect(bar("a")).toHaveCount(0);
+  await expect(marks("a")).toHaveCount(0);
+  await expect(bar("b").getByRole("textbox", { name: "Find", exact: true })).toHaveValue("mode");
+  await shot(page, "find-right-side");
 });

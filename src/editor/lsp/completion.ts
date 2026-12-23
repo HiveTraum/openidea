@@ -11,19 +11,31 @@ import {
   autocompletion,
   closeCompletion,
   completeFromList,
+  CompletionContext,
   completionStatus,
   currentCompletions,
   moveCompletionSelection,
   pickedCompletion,
   selectedCompletion,
+  selectedCompletionIndex,
   startCompletion,
   type Completion,
-  type CompletionContext,
   type CompletionInfo,
   type CompletionResult,
   type CompletionSource,
 } from "@codemirror/autocomplete";
-import { EditorSelection, EditorState, Prec, StateEffect, StateField, type Text } from "@codemirror/state";
+import { syntaxTree } from "@codemirror/language";
+import {
+  ChangeSet,
+  EditorSelection,
+  EditorState,
+  Prec,
+  StateEffect,
+  StateField,
+  Transaction,
+  type Text,
+} from "@codemirror/state";
+import type { SyntaxNode } from "@lezer/common";
 import {
   EditorView,
   ViewPlugin,
@@ -43,6 +55,8 @@ import {
   type Markup,
   type RequestId,
 } from "@/platform/ipc";
+import { getContext, setContext } from "@/platform/context";
+import { bindingsFor } from "@/platform/keymap";
 import { useProject } from "@/platform/project";
 import {
   completionSymbolKind,
@@ -58,11 +72,12 @@ import { docOf, isUnavailable, lspDoc, lspRequest, reportLspError } from "./lsp"
 import { offsetToPos, posToOffset, textEditsToChanges } from "./positions";
 import { isEmptyMarkup, renderCode, renderMarkup } from "./markdown";
 import { selectableText } from "@/ui/selectableText";
+import { wordMatch } from "@/ui/match";
 import { iconNode } from "@/ui/iconNode";
 import { parameterInfoOrLeave, triggerSignatureHelp } from "./signature";
 import { featureBackoff } from "./availability";
 import { pathCompletionSource, pathContext, pathLike } from "./fileReferences";
-import { cssVariablePrefix, cssVariableSource, STYLESHEETS, type VariableOption } from "./cssVariables";
+import { cssVariablePrefixAt, cssVariableSource, type VariableOption } from "./cssVariables";
 import { javaDeclarationAt, variableNameSource } from "./variableNames";
 import { editorPrefs } from "@/platform/editorSettings";
 import { tx } from "@/platform/i18n";
@@ -74,6 +89,7 @@ import { tooltipBounds } from "@/editor/core/cm/setup";
 import { completionLabelOffset } from "./theme";
 import { expectedFromSignature, expectedFromText, mentionedNames, smartItems } from "./smartCompletion";
 import { pythonInheritanceGraph } from "@/editor/navigation/inheritanceGraph";
+import { charAround } from "@/platform/codePoints";
 
 interface RequestContext {
   doc: number;
@@ -87,7 +103,12 @@ interface RequestContext {
   text: Text;
 }
 
-interface LspCompletion extends Completion {
+/** A completion option with the backend's declaration distance, for the relevance order. */
+export interface NearestCompletion extends Completion {
+  distance?: number;
+}
+
+interface LspCompletion extends NearestCompletion {
   lsp: CompletionItem;
   req: RequestContext;
   resolved?: CompletionItem;
@@ -248,6 +269,39 @@ function applyLsp(view: EditorView, completion: Completion, from: number, to: nu
   applyLspCompletion(view, completion, from, to, replaceMode ? "replace" : "insert");
 }
 
+/** A Java method reference takes a name even when JDT supplies a call snippet. */
+function javaReferenceName(
+  item: CompletionItem,
+  language: string | undefined,
+  state: EditorState,
+  from: number,
+): string | undefined {
+  if (language !== "java" || item.kind !== "method" || !javaReferenceSite(state, from)) return;
+  const text = item.isSnippet ? lspSnippetToPlainWithCaret(item.insertText).text : item.insertText;
+  // Character.isJavaIdentifierStart/Part also accept currency and connector characters.
+  const name =
+    // oxlint-disable-next-line no-control-regex -- Java permits identifier-ignorable controls after the first character.
+    /^([\p{L}\p{Nl}\p{Sc}\p{Pc}][\p{L}\p{Nl}\p{Sc}\p{Pc}\p{Nd}\p{Mc}\p{Mn}\p{Cf}\x00-\x08\x0e-\x1b\x7f-\x9f]*)(?:\([^]*\))?$/u;
+  return name.exec(text)?.[1];
+}
+
+function javaReferenceSite(state: EditorState, from: number): boolean {
+  for (let node: SyntaxNode | null = syntaxTree(state).resolveInner(from, -1); node; node = node.parent) {
+    if (node.name !== "MethodReference") continue;
+    const qualifier = node.getChild("TypeArguments") ?? node.firstChild;
+    if (qualifier && from >= qualifier.to) return true;
+  }
+  // The tree can be incomplete or still loading when completion is accepted.
+  const { doc } = state;
+  let line = doc.lineAt(from);
+  let before = line.text.slice(0, from - line.from);
+  while (!before.trim() && line.number > 1) {
+    line = doc.line(line.number - 1);
+    before = line.text;
+  }
+  return before.trimEnd().endsWith("::");
+}
+
 function completionInsertText(
   item: CompletionItem,
   language: string | undefined,
@@ -299,6 +353,25 @@ function insideLabeledStatement(doc: Text, pos: number): boolean {
   return false;
 }
 
+/** Documents of recent states, oldest first, each with the changes that lead to the next one. */
+const HISTORY = 64;
+export const recentChanges = StateField.define<readonly { doc: Text; changes: ChangeSet }[]>({
+  create: () => [],
+  update(value, tr) {
+    if (!tr.docChanged) return value;
+    return [...value.slice(1 - HISTORY), { doc: tr.startState.doc, changes: tr.changes }];
+  },
+});
+
+/** The changes from `doc` (an earlier document of this editor) to the current one, or null when unknown. */
+export function changesSince(state: EditorState, doc: Text): ChangeSet | null {
+  if (doc === state.doc) return ChangeSet.empty(doc.length);
+  const history = state.field(recentChanges, false) ?? [];
+  const from = history.findIndex((h) => h.doc === doc);
+  if (from < 0) return null;
+  return history.slice(from + 1).reduce((all, h) => all.compose(h.changes), history[from]!.changes);
+}
+
 /** ↵ (`insert`) or ⇥ (`replace`: also overwrites the rest of the identifier). */
 export function applyLspCompletion(
   view: EditorView,
@@ -312,11 +385,16 @@ export function applyLspCompletion(
   const item = completion.resolved ?? resolvedItems.get(completion.lsp) ?? completion.lsp;
   const state = view.state;
   const delta = to - req.pos;
+  // Edits since the request, wherever they are (an import added above, text typed at the caret);
+  // without the history, everything typed since is taken to be at the caret.
+  const since = changesSince(state, req.text);
   const mapOld = (offset: number, assoc = 1) =>
-    Math.max(
-      0,
-      Math.min(state.doc.length, offset < req.pos || (offset === req.pos && assoc < 0) ? offset : offset + delta),
-    );
+    since
+      ? since.mapPos(Math.min(offset, req.text.length), assoc)
+      : Math.max(
+          0,
+          Math.min(state.doc.length, offset < req.pos || (offset === req.pos && assoc < 0) ? offset : offset + delta),
+        );
 
   let start = from;
   let end = to;
@@ -337,18 +415,20 @@ export function applyLspCompletion(
     .map((c) => ({ from: mapOld(c.from), to: mapOld(c.to), insert: c.insert }))
     .filter((c) => c.to <= start || c.from >= end);
 
+  const reference = javaReferenceName(item, req.languageId, state, start);
+  const hintsCommand = item.command?.command === "editor.action.triggerParameterHints";
   const atCarets = applyAtCarets(view, completion, item, start, end, extra);
   if (atCarets) {
     if (item === completion.lsp && !item.additionalEdits.length && item.data != null)
       void applyLateEdits(view, completion, start);
-    runCommand(view, item, atCarets === true ? [] : atCarets);
+    if (reference === undefined || !hintsCommand) runCommand(view, item, atCarets === true ? [] : atCarets);
     return;
   }
 
-  const insertText = completionInsertText(item, req.languageId, state.doc, start, end);
+  const insertText = reference ?? completionInsertText(item, req.languageId, state.doc, start, end);
   let insertedParens: ReturnType<typeof callParens> = null;
   let bareCall: number | null = null;
-  if (item.isSnippet) {
+  if (item.isSnippet && reference === undefined) {
     if (extra.length) {
       const tr = state.update({ changes: extra, userEvent: "input.complete" });
       view.dispatch(tr);
@@ -371,9 +451,10 @@ export function applyLspCompletion(
       bareCall = head - 1;
     }
   } else {
-    const parens = editorPrefs().completion.insertParentheses
-      ? callParens(item, state.doc.lineAt(start), start, end)
-      : null;
+    const parens =
+      reference === undefined && editorPrefs().completion.insertParentheses
+        ? callParens(item, state.doc.lineAt(start), start, end)
+        : null;
     insertedParens = parens;
     const changes = state.changes([...extra, { from: start, to: end, insert: insertText + (parens ? "()" : "") }]);
     const caret = changes.mapPos(end, 1) - (parens === "inside" ? 1 : 0);
@@ -389,13 +470,13 @@ export function applyLspCompletion(
   if (item === completion.lsp && !item.additionalEdits.length && item.data != null)
     void applyLateEdits(view, completion, start);
   // Parameter info for a call left open, plain (`()` added here) or a server snippet (`fly(${1})`).
-  const callSnippet = item.isSnippet && CALLABLE.has(item.kind ?? "") && /\(\$\{?\d/.test(item.insertText);
+  const callSnippet =
+    reference === undefined && item.isSnippet && CALLABLE.has(item.kind ?? "") && /\(\$\{?\d/.test(item.insertText);
   // Unless the item's command asks for it itself (other commands, like jdtls's
   // `java.completion.onDidSelect`, are bookkeeping).
-  const hintsCommand = item.command?.command === "editor.action.triggerParameterHints";
   if ((insertedParens === "inside" || callSnippet) && !hintsCommand) setTimeout(() => triggerSignatureHelp(view), 0);
   else if (bareCall !== null) void parameterInfoOrLeave(view, bareCall);
-  runCommand(view, item);
+  if (reference === undefined || !hintsCommand) runCommand(view, item);
 }
 
 /**
@@ -447,6 +528,8 @@ function applyAtCarets(
   // Parentheses depend on what follows each site: `a.cr|` gets them, `b.cr|()` does not.
   const textAt = (site: { from: number; to: number }): { text: string; caret: number } => {
     const { languageId, path } = completion.req;
+    const reference = javaReferenceName(item, languageId, state, site.from);
+    if (reference !== undefined) return { text: reference, caret: reference.length };
     const insertText = completionInsertText(item, languageId, state.doc, site.from, site.to);
     if (item.isSnippet) return lspSnippetToPlainWithCaret(insertText, snippetVariables(path));
     const parens = editorPrefs().completion.insertParentheses
@@ -478,11 +561,61 @@ const CALLABLE = new Set(["function", "method", "constructor"]);
 /** Lines where a callable is named, not called (imports, `use` paths). */
 const IMPORT_LINE = /^\s*(import|from|use|pub\s+use|export\s+\{|#include|require)\b/;
 
+/** Kinds that name a callable only when their type is a function (`const f = () => …`, an imported function). */
+const FUNCTION_TYPED = new Set(["variable", "constant", "field", "property"]);
+
+/** From `(` at `open`, the index of its matching `)`, or -1. */
+function closingParen(text: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    if (text[i] === "(") depth++;
+    else if (text[i] === ")" && --depth === 0) return i;
+  }
+  return -1;
+}
+
+/** Past a generic parameter list (`<T extends () => void>`) at `at`, if there is one. */
+function skipTypeParams(text: string, at: number): number {
+  if (text[at] !== "<") return at;
+  let depth = 0;
+  for (let i = at; i < text.length; i++) {
+    if (text[i] === "<") depth++;
+    else if (text[i] === ">" && text[i - 1] !== "=" && --depth === 0) return i + 1;
+  }
+  return at;
+}
+
+/**
+ * The parameter list a declaration-style detail shows, or null when it shows none:
+ * `(alias) function f(a: T): R` and `(method) K.f(a: T): R` (when `named` callables count),
+ * `const f: (a: T) => R` and `(property) f?: () => void` (a function type, as TypeScript
+ * describes an imported function or a function-typed binding).
+ */
+function detailParams(detail: string, named: boolean): string | null {
+  const text = detail.replace(/^\s*\([\p{L} ]+\)\s+/u, "");
+  const fn = /^(?:declare\s+)?(?:async\s+)?function\*?\s+[\p{L}\p{N}_$]+\s*/u.exec(text);
+  const call = named ? /^[\p{L}\p{N}_$.]+\s*(?=[(<])/u.exec(text) : null;
+  const head = fn ?? call;
+  if (head) {
+    const open = skipTypeParams(text, head[0].length);
+    const close = text[open] === "(" ? closingParen(text, open) : -1;
+    return close < 0 ? null : text.slice(open + 1, close);
+  }
+  const typed = /^(?:(?:const|let|var|readonly)\s+)*[\p{L}\p{N}_$.]+\??\s*:\s*/u.exec(text);
+  if (!typed) return null;
+  const open = skipTypeParams(text, typed[0].length);
+  if (text[open] !== "(") return null;
+  const close = closingParen(text, open);
+  return close >= 0 && /^\s*=>/.test(text.slice(close + 1)) ? text.slice(open + 1, close) : null;
+}
+
 /**
  * Code Completion › Insert parentheses automatically: `()` after a function or
  * method name inserted as plain text (snippets bring their own), with the
- * caret `inside` unless the signature shows no parameters. Null when the
- * name is followed by `(` or an identifier, or names an import.
+ * caret `inside` unless the signature shows no parameters. A variable or
+ * property counts when its detail shows a function type: TypeScript lists an
+ * imported function as a variable. Null when the name is followed by `(` or an
+ * identifier, or names an import.
  */
 export function callParens(
   item: Pick<CompletionItem, "kind" | "insertText" | "isSnippet" | "labelDetail" | "detail">,
@@ -491,13 +624,17 @@ export function callParens(
   end: number,
 ): "inside" | "after" | null {
   // An empty text is inserted by the item's server command (kotlin-lsp), parentheses included.
-  if (item.isSnippet || !item.kind || !CALLABLE.has(item.kind) || !item.insertText || /[(<[{]/.test(item.insertText))
-    return null;
-  const next = line.text.charAt(end - line.from);
+  if (item.isSnippet || !item.kind || !item.insertText || /[(<[{]/.test(item.insertText)) return null;
+  const callable = CALLABLE.has(item.kind);
+  const params = detailParams(item.detail ?? "", callable);
+  if (!callable && (!FUNCTION_TYPED.has(item.kind) || params === null)) return null;
+  const next = charAround(line.text, end - line.from);
   if (next && /[(\p{L}\p{N}_$'"`]/u.test(next)) return null;
   if (IMPORT_LINE.test(line.text.slice(0, start - line.from))) return null;
   const sig = item.labelDetail ?? item.detail ?? "";
-  return /^\s*\(\s*\)/.test(sig) || /^\s*fn\s*\(\s*\)|^\s*\(\)\s*(=>|->|:)/.test(sig) ? "after" : "inside";
+  if (/^\s*\(\s*\)/.test(sig) || /^\s*fn\s*\(\s*\)|^\s*\(\)\s*(=>|->|:)/.test(sig)) return "after";
+  // `function f(): void (+1 overload)`: another overload may take arguments.
+  return params?.trim() === "" && !/\(\+\d+ overloads?\)/.test(sig) ? "after" : "inside";
 }
 
 /**
@@ -750,17 +887,9 @@ function cancelInflight() {
   inflight = null;
 }
 
-/** Inside a stylesheet's `var(`, where `cssVariableSource` lists the project's custom properties instead of the server or the document's words. */
-function inVarCall(ctx: CompletionContext): boolean {
-  const language = ctx.state.facet(lspDoc)?.language ?? "";
-  if (!STYLESHEETS.has(language) || !isTauri()) return false;
-  const line = ctx.state.doc.lineAt(ctx.pos);
-  return cssVariablePrefix(line.text.slice(0, ctx.pos - line.from)) !== null;
-}
-
 /** Language-data completion sources (keywords etc.), used when no server answers. */
 async function fallback(ctx: CompletionContext): Promise<CompletionResult | null> {
-  if (inVarCall(ctx)) return null;
+  if (cssVariablePrefixAt(ctx) !== null) return null;
   const sources = ctx.state.languageDataAt<CompletionSource | readonly (string | Completion)[]>(
     "autocomplete",
     ctx.pos,
@@ -805,8 +934,8 @@ export function makeCompletion(item: CompletionItem, req: RequestContext): LspCo
 
 /**
  * Sources other features contribute via the `openideaCompletion` language-data
- * key (live templates, postfix, SQL). Results starting where the first one
- * does are merged into one list. Options may carry `icon` (an icon name, `null`
+ * key (live templates, postfix, SQL). Results matching the longest typed
+ * prefix are merged into one list. Options may carry `icon` (an icon name, `null`
  * for none) and `typeText` (the right-aligned type column), like LSP items.
  */
 const contributedSource: CompletionSource = async (ctx) => {
@@ -819,19 +948,23 @@ const contributedSource: CompletionSource = async (ctx) => {
 export function mergeResults(results: readonly CompletionResult[]): CompletionResult | null {
   const [first] = results;
   if (!first || results.length === 1) return first ?? null;
-  const same = results.filter((r) => r.from === first.from);
+  // A contextual prefix such as a template path includes the word a generic source matches.
+  const longest = results.reduce((best, r) => (r.from < best.from ? r : best), first);
+  const same = results.filter((r) => r.from === longest.from);
+  if (same.length === 1) return longest;
   const validFor = same.every(
-    (r) => r.validFor instanceof RegExp && r.validFor.source === (first.validFor as RegExp | undefined)?.source,
+    (r) => r.validFor instanceof RegExp && r.validFor.source === (longest.validFor as RegExp | undefined)?.source,
   )
-    ? first.validFor
+    ? longest.validFor
     : undefined;
-  return { from: first.from, to: first.to, options: same.flatMap((r) => r.options), validFor };
+  return { from: longest.from, to: longest.to, options: same.flatMap((r) => r.options), validFor };
 }
 
-/** Rendering extras of contributed (non-LSP) options. */
+/** Optional metadata on contributed (non-LSP) options. */
 interface RichCompletion extends Completion {
   icon?: string | null;
   typeText?: string;
+  preferExact?: boolean;
 }
 
 /** Documents the server could not complete in, so typing doesn't ask again until a server is ready. */
@@ -852,10 +985,18 @@ async function lspCompletionSource(ctx: CompletionContext): Promise<CompletionRe
   ctx.addEventListener("abort", () => {
     if (inflight === id) cancelInflight();
   });
+  // The server answers from the document as synced when the request goes out, which may
+  // already hold edits made since this source was asked (an import added above the caret).
+  let sent = { text: ctx.state.doc, pos: ctx.pos };
   let list;
   try {
     list = await lspRequest(
-      () => commands.lspCompletion(id, doc.doc, offsetToPos(ctx.state.doc, ctx.pos), trigger),
+      () => {
+        const now = ctx.view?.state;
+        const since = now ? changesSince(now, ctx.state.doc) : null;
+        if (now && since) sent = { text: now.doc, pos: since.mapPos(ctx.pos, 1) };
+        return commands.lspCompletion(id, doc.doc, offsetToPos(sent.text, sent.pos), trigger);
+      },
       () => inflight === id,
     );
     completionBackoff.clear(doc.doc);
@@ -873,7 +1014,8 @@ async function lspCompletionSource(ctx: CompletionContext): Promise<CompletionRe
   // Tailwind's replace range covers the whole class (`items-c`) while our word is
   // only the `c` after the hyphen; CodeMirror matches a one-character pattern only
   // at the start of a label, so filtering on `c` drops `items-center`.
-  const completionFrom = serverTokenStart(list.items, ctx.state.doc, ctx.pos, wordFrom) ?? wordFrom;
+  const completionFrom =
+    (sent.text === ctx.state.doc ? serverTokenStart(list.items, ctx.state.doc, ctx.pos, wordFrom) : null) ?? wordFrom;
   const typed = ctx.state.sliceDoc(completionFrom, ctx.pos);
   let lower: ReadonlySet<CompletionItem> = new Set();
   if (smart) {
@@ -907,8 +1049,8 @@ async function lspCompletionSource(ctx: CompletionContext): Promise<CompletionRe
     path: doc.path,
     language: doc.uiMode,
     languageId: doc.language,
-    pos: ctx.pos,
-    text: ctx.state.doc,
+    pos: sent.pos,
+    text: sent.text,
   };
   const prefs = editorPrefs().completion;
   let items = withoutDuplicates(
@@ -916,7 +1058,7 @@ async function lspCompletionSource(ctx: CompletionContext): Promise<CompletionRe
       ? list.items.filter((it) => matchesCase(it.filterText ?? it.label, typed, prefs.caseSensitivity))
       : list.items,
   );
-  if (inVarCall(ctx)) items = items.filter((it) => !it.label.startsWith("--"));
+  if (cssVariablePrefixAt(ctx) !== null) items = items.filter((it) => !it.label.startsWith("--"));
   const pruned = pruneItems(items, typed);
   items = [...pruned.items];
   // A server snippet named like a keyword it also lists (jdtls `interface`, `class`, `enum` declaration
@@ -930,7 +1072,7 @@ async function lspCompletionSource(ctx: CompletionContext): Promise<CompletionRe
     const names = new Set(own?.options.map((o) => o.label));
     if (names.size) items = items.filter((it) => it.kind !== "snippet" || !names.has(it.label));
   }
-  return {
+  const result: CompletionResult = {
     from: completionFrom,
     options: items.map((item) => {
       const option = makeCompletion(item, req);
@@ -940,28 +1082,228 @@ async function lspCompletionSource(ctx: CompletionContext): Promise<CompletionRe
     }),
     // "All letters" must re-check case on every keystroke; Smart Type resolved only what matched the typed letters.
     validFor:
-      list.isIncomplete || (prefs.matchCase && prefs.caseSensitivity === "all") || (smart && typed)
+      (prefs.matchCase && prefs.caseSensitivity === "all") || (smart && typed)
         ? undefined
         : completionValidFor(items, pruned.prunedBy),
     filter: true,
   };
+  if (list.isIncomplete && result.validFor) incompleteResults.add(result);
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// Incomplete lists
+
+/**
+ * Lists the server marked incomplete (kotlin-lsp and basedpyright always do, jdtls for a short
+ * prefix). Typing on in the word filters the list on screen at once and asks the server again for
+ * what is typed by then; its answer replaces the list. Without this, every answer that arrives after
+ * the next keystroke is dropped and asked for again, and nothing shows until typing pauses.
+ */
+const incompleteResults = new WeakSet<CompletionResult>();
+
+/** The server asked again for one document and caret; `fresh` holds its answer until the list takes it. */
+interface Refresh {
+  doc: Text;
+  pos: number;
+  fresh?: CompletionResult;
+}
+
+const refreshes = new WeakMap<EditorView, Refresh>();
+
+function refreshing(
+  result: CompletionResult,
+  view: EditorView,
+  explicit: boolean,
+  source: CompletionSource,
+): CompletionResult {
+  const { update } = result;
+  return {
+    ...result,
+    update: (current, from, to, ctx) => {
+      const refresh = refreshes.get(view);
+      if (refresh?.fresh && refresh.doc === ctx.state.doc && refresh.pos === ctx.pos) {
+        const { fresh } = refresh;
+        refresh.fresh = undefined;
+        return fresh;
+      }
+      const next = update?.(current, from, to, ctx);
+      if (!next) return null;
+      setTimeout(() => askAgain(view, explicit, source), 0);
+      return refreshing(next, view, explicit, source);
+    },
+  };
+}
+
+/** Asks the server again for the editor's current text, unless already asked for it. */
+function askAgain(view: EditorView, explicit: boolean, source: CompletionSource) {
+  const { state } = view;
+  const pos = state.selection.main.head;
+  const asked = refreshes.get(view);
+  if (asked && asked.doc === state.doc && asked.pos === pos) return;
+  if (!completionStatus(state)) return;
+  const refresh: Refresh = { doc: state.doc, pos };
+  refreshes.set(view, refresh);
+  const current = () =>
+    refreshes.get(view) === refresh && view.state.doc === refresh.doc && view.state.selection.main.head === pos;
+  void Promise.resolve(source(new CompletionContext(state, pos, explicit, view))).then(
+    (result) => {
+      // A newer keystroke asks again; a lookup the user moved through keeps its selection; a failed
+      // request keeps the list on screen.
+      if (!result || !current() || !view.dom.isConnected || view.composing) return;
+      if (!completionStatus(view.state) || (selectedCompletionIndex(view.state) ?? 0) > 0) return;
+      refresh.fresh = result;
+      // A typing transaction with no change makes the list consult `update`, which hands it over.
+      view.dispatch({ annotations: [Transaction.userEvent.of("input.type"), Transaction.addToHistory.of(false)] });
+    },
+    () => {},
+  );
 }
 
 /**
- * Code Completion › Sort suggestions alphabetically: the source's options are
- * filtered here (prefix, substring, then subsequence) and listed by name;
- * typing on re-filters the same options while the source's `validFor` holds.
+ * The rank a language server gives a candidate: its `sortText` up to the candidate's own name.
+ *
+ * basedpyright writes `12.9999.print` (keyword arguments in `06.`, declared names in `12.`, excluded
+ * library names in `15.`), clangd a score followed by the name (`3f800000print`); both rank equal
+ * names alike and leave the rest to the name, so nearest ordering may reorder within that rank. A
+ * `sortText` without the name (rust-analyzer's `7ffffff2`, jdtls' `999999179`) is the server's
+ * whole ranking, and is kept as it is. Without a `sortText` the server ranks nothing.
  */
+function serverRank(c: Completion): string {
+  const sortText = (c as NearestCompletion).sortText;
+  if (!sortText) return "";
+  const names = [c.label, c.displayLabel, c.label.replace(/[=(:]+$/, "")].filter((n): n is string => !!n);
+  let at = sortText.length;
+  for (const name of names) {
+    const i = sortText.indexOf(name);
+    if (i > 0 && i < at) at = i;
+  }
+  return sortText.slice(0, at);
+}
+
+/** Values first, then callables, then types: a plain name is what a call is usually written from. */
+const KIND_RANK: Record<string, number> = {
+  variable: 0,
+  field: 0,
+  property: 0,
+  constant: 0,
+  text: 0,
+  method: 1,
+  function: 1,
+  constructor: 1,
+  class: 2,
+  interface: 2,
+  struct: 2,
+  type: 2,
+  enum: 2,
+  keyword: 3,
+  snippet: 3,
+};
+
+function kindRank(c: Completion): number {
+  return c.type ? (KIND_RANK[c.type] ?? 1) : 1;
+}
+
+/**
+ * Nearest declaration first, then whatever order the language server gave.
+ *
+ * The server's full `sortText` is the tie-break, not the name: within one bucket it orders a
+ * function's keyword arguments as its signature does (`sep`, `end`, `file`, `flush`), and sorting
+ * those by name would scramble a list that was already right.
+ */
+export function compareNearest(a: Completion, b: Completion): number {
+  const ra = serverRank(a);
+  const rb = serverRank(b);
+  if (ra !== rb) return ra < rb ? -1 : 1;
+  const distance =
+    ((a as NearestCompletion).distance ?? Number.MAX_SAFE_INTEGER) -
+    ((b as NearestCompletion).distance ?? Number.MAX_SAFE_INTEGER);
+  if (distance !== 0) return distance;
+  // Among equally near names, values before callables: a name that holds something is wanted
+  // more often than one that has to be called, and a server lists members in one bucket.
+  const kind = kindRank(a) - kindRank(b);
+  if (kind !== 0) return kind;
+  const text = (c: Completion) => (c as NearestCompletion).sortText ?? c.displayLabel ?? c.label;
+  return text(a).localeCompare(text(b)) || (a.label < b.label ? -1 : a.label > b.label ? 1 : 0);
+}
+
+/**
+ * The relevance order (Sort suggestions alphabetically off): nearest declaration first, within the
+ * language server's own groups.
+ *
+ * The backend fills `distance` from the document's scope analysis and the project index; this
+ * sorts on it, keeping the source's match filtering so typing narrows the same list. The server's
+ * `sortText` ranks a function's keyword arguments and excludes library names to their own buckets,
+ * so that rank stays the first key: a name the server pushed back never overtakes a declared one.
+ */
+/**
+ * How closely `label` matches `typed` (lower is better): exact matches and prefixes come before
+ * middle-of-identifier fuzzy matches, so typing `if` ranks keyword `if` above `baseUserInfoService`.
+ */
+function matchTier(label: string, typed: string, ranges: readonly number[]): number {
+  if (!typed) return 0;
+  if (label === typed) return 0;
+  const lowerLabel = label.toLowerCase();
+  const lowerTyped = typed.toLowerCase();
+  if (lowerLabel === lowerTyped) return 1;
+  if (label.startsWith(typed)) return 2;
+  if (lowerLabel.startsWith(lowerTyped)) return 3;
+  if (ranges[0] === 0) return 4;
+  if (ranges.length === 2 && ranges[1]! - ranges[0]! === typed.length) return 5;
+  return 6;
+}
+
+export function sortByNearest(result: CompletionResult, typed: string): CompletionResult {
+  if (result.filter === false) return result;
+  const matched = new Map<Completion, readonly number[]>();
+  const tiers = new Map<Completion, number>();
+  for (const o of result.options) {
+    const m = matchRanges(o.label, typed);
+    if (m) {
+      matched.set(o, o.displayLabel ? [] : m);
+      tiers.set(o, matchTier(o.label, typed, m));
+    }
+  }
+  const options = [...matched.keys()].sort((a, b) => tiers.get(a)! - tiers.get(b)! || compareNearest(a, b));
+  const { validFor } = result;
+  return {
+    from: result.from,
+    to: result.to,
+    options,
+    filter: false,
+    getMatch: (c) => matched.get(c) ?? [],
+    update: validFor
+      ? (_cur, from, to, ctx) => {
+          const text = ctx.state.sliceDoc(from, to);
+          const ok =
+            typeof validFor === "function"
+              ? validFor(text, from, to, ctx.state)
+              : new RegExp(`^(?:${validFor.source})$`, validFor.flags).test(text);
+          return ok ? sortByNearest({ ...result, from }, text) : null;
+        }
+      : undefined,
+  };
+}
+
+/** IDEA sorts start matches and other matches separately by their displayed names. */
 export function sortAlphabetically(result: CompletionResult, typed: string): CompletionResult {
   if (result.filter === false) return result;
   const matched = new Map<Completion, readonly number[]>();
+  const starts = new Set<Completion>();
   for (const o of result.options) {
     const m = matchRanges(o.label, typed);
-    if (m) matched.set(o, o.displayLabel ? [] : m);
+    if (!m) continue;
+    matched.set(o, o.displayLabel ? [] : m);
+    // A CamelHumps start counts (gv → getValue), a loose subsequence doesn't (bu → blockquote).
+    const start = m.length > 2 ? wordMatch(o.label, typed)?.[0] : m[0];
+    if (start === 0 || (start !== undefined && /^_+$/.test(o.label.slice(0, start)))) starts.add(o);
   }
   const name = (c: Completion) => c.displayLabel ?? c.label;
   const options = [...matched.keys()].sort(
-    (a, b) => name(a).localeCompare(name(b), undefined, { sensitivity: "base" }) || name(a).localeCompare(name(b)),
+    (a, b) =>
+      Number(starts.has(b)) - Number(starts.has(a)) ||
+      name(a).localeCompare(name(b), undefined, { sensitivity: "base" }) ||
+      name(a).localeCompare(name(b)),
   );
   const { validFor } = result;
   return {
@@ -1080,21 +1422,68 @@ export function smartTypeCompletion(view: EditorView): boolean {
   return started;
 }
 
+// CodeMirror concatenates pre-sorted sources in override order, ignoring boosts.
+// Share one query across both sides of the server list, including on prefix updates.
+const contributions = new WeakMap<EditorState, ReturnType<CompletionSource>>();
+
+async function contributedItems(ctx: CompletionContext, exact: boolean, sort: typeof sortByNearest) {
+  if (!contributions.has(ctx.state)) contributions.set(ctx.state, contributedSource(ctx));
+  const result = await contributions.get(ctx.state);
+  if (!result) return null;
+  if (result.filter === false) return exact ? null : result;
+  const options = exact ? result.options.filter((c: RichCompletion) => c.preferExact) : result.options;
+  if (!options.length) return { ...result, options };
+
+  function split(sorted: CompletionResult, typed: string): CompletionResult {
+    const { update } = sorted;
+    return {
+      ...sorted,
+      options: sorted.options.filter((c: RichCompletion) => (!!c.preferExact && c.label === typed) === exact),
+      update: update
+        ? (_cur, from, to, next) => {
+            const updated = update(sorted, from, to, next);
+            return updated && split(updated, next.state.sliceDoc(from, to));
+          }
+        : undefined,
+    };
+  }
+
+  const typed = ctx.state.sliceDoc(result.from, result.to ?? ctx.pos);
+  return split(sort({ ...result, options }, typed), typed);
+}
+
+/**
+ * Whether `ctx.pos` is in another language's fragment of the file, by the
+ * `openideaEmbeddedAt` language-data key (`(state, pos) => boolean`; SQL in a
+ * C# string): only contributed sources answer there, not the file's server or keywords.
+ */
+function inEmbedded(ctx: CompletionContext): boolean {
+  type At = (state: CompletionContext["state"], pos: number) => boolean;
+  return ctx.state.languageDataAt<At>("openideaEmbeddedAt", ctx.pos).some((at) => at(ctx.state, ctx.pos));
+}
+
 /** Show suggestions as you type: sources only answer explicit requests when it is off. */
-function gated(source: CompletionSource): CompletionSource {
-  return (ctx) => {
+function gated(source: CompletionSource, exact = false): CompletionSource {
+  const gatedSelf: CompletionSource = (ctx) => {
+    if (ctx.explicit && ctx.view) explicitLookups.add(ctx.view);
     if (ctx.state.field(smartLookup, false) && source !== claimingLspSource) return null;
     const only = exclusiveSource(ctx);
-    if (only) return source === contributedSource ? only(ctx) : null;
+    if (only) return source === contributedSource && !exact ? only(ctx) : null;
+    if (source !== contributedSource && inEmbedded(ctx)) return null;
     // At a Java declaration's name only names fit: IDEA lists no live templates there, and
     // jdtls' own name proposals repeat the type (`orderBookOrderBook`).
     if (source !== variableNameSource && javaDeclarationAt(ctx)) return null;
     if (!ctx.explicit && (!editorPrefs().completion.autoPopup || inplaceRenameActive(ctx.state))) return null;
-    if (!editorPrefs().completion.sortAlphabetically) return source(ctx);
-    return Promise.resolve(source(ctx)).then(
-      (r) => r && sortAlphabetically(r, ctx.state.sliceDoc(r.from, r.to ?? ctx.pos)),
-    );
+    const sort = editorPrefs().completion.sortAlphabetically ? sortAlphabetically : sortByNearest;
+    if (source === contributedSource) return contributedItems(ctx, exact, sort);
+    return Promise.resolve(source(ctx)).then((r) => {
+      if (!r) return r;
+      const sorted = sort(r, ctx.state.sliceDoc(r.from, r.to ?? ctx.pos));
+      if (!incompleteResults.has(r)) return sorted;
+      return ctx.view ? refreshing(sorted, ctx.view, ctx.explicit, gatedSelf) : { ...sorted, update: undefined };
+    });
   };
+  return gatedSelf;
 }
 
 // ---------------------------------------------------------------------------
@@ -1112,6 +1501,8 @@ export const COMMIT_CHARS = [".", ",", ";", "=", " ", ":", "("];
 const focusedLookups = new WeakSet<EditorView>();
 /** Explicit invocations waiting for their first result (single candidate → insert it). */
 const explicitPending = new WeakSet<EditorView>();
+/** Lookups requested explicitly by any entry point (⌃Space, ⌘J, a snippet field), not opened by typing. */
+const explicitLookups = new WeakSet<EditorView>();
 
 const NAVIGATION_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown"]);
 
@@ -1162,6 +1553,27 @@ export function moveLookup(view: EditorView, forward: boolean): boolean {
   return moveCompletionSelection(forward)(view);
 }
 
+/** Inserts the selected item over the rest of the identifier at the caret. */
+export function chooseLookupItemReplace(view: EditorView): boolean {
+  replaceMode = true;
+  try {
+    return acceptCompletion(view);
+  } finally {
+    replaceMode = false;
+  }
+}
+
+export const REPLACE_ACTION = "editor.chooseLookupItemReplace";
+/** Context key: the focused editor shows a completion lookup. */
+export const LOOKUP_VISIBLE = "lookupVisible";
+
+/** The dispatcher leaves Tab to the lookup, which may decline it (see the Tab binding below). */
+export const lookupTabClaim = (e: KeyboardEvent, stroke: string): boolean =>
+  stroke === "Tab" &&
+  getContext()[LOOKUP_VISIBLE] === true &&
+  e.target instanceof Element &&
+  !!e.target.closest(".cm-editor");
+
 /** IDEA inserts a sole candidate right away on explicit invocation (Code Completion › Automatically insert single suggestions). */
 const AUTO_INSERT_DELAY = 80; // past CodeMirror's interactionDelay
 
@@ -1173,10 +1585,12 @@ const lookupTracker = ViewPlugin.fromClass(
       const status = completionStatus(u.state);
       const prev = this.prev;
       this.prev = status;
+      if ((status === "active") !== (prev === "active")) setContext(LOOKUP_VISIBLE, status === "active");
       if (status === prev && status !== "active") return;
       const view = this.view;
       if (status === null) {
         focusedLookups.delete(view);
+        explicitLookups.delete(view);
         resetLookupDocs();
         if (explicitPending.has(view)) {
           explicitPending.delete(view);
@@ -1206,6 +1620,9 @@ const lookupTracker = ViewPlugin.fromClass(
           }, AUTO_INSERT_DELAY);
         }
       }
+    }
+    destroy() {
+      if (this.prev === "active") setContext(LOOKUP_VISIBLE, false);
     }
   },
 );
@@ -1364,6 +1781,7 @@ export function completionExtension() {
     endSmartLookup,
     autocompletion({
       override: [
+        gated(contributedSource, true),
         gated(claimingLspSource),
         gated(contributedSource),
         gated(pathFallbackSource),
@@ -1387,6 +1805,7 @@ export function completionExtension() {
     }),
     completionPopup,
     lookupTracker,
+    recentChanges,
     serverInsertAt,
     caretAfterServerInsert,
     applyServerInsertMirror,
@@ -1398,13 +1817,14 @@ export function completionExtension() {
         {
           key: "Tab",
           run: (view) => {
-            if (completionStatus(view.state) !== "active") return false;
-            replaceMode = true;
-            try {
-              return acceptCompletion(view);
-            } finally {
-              replaceMode = false;
-            }
+            if (completionStatus(view.state) !== "active" || !bindingsFor(REPLACE_ACTION).includes("Tab")) return false;
+            if (chooseLookupItemReplace(view)) return true;
+            // A lookup that typing opened, refused only by CodeMirror's interactionDelay: close it so Tab
+            // does what it does without one (expand a template, move to a field) instead of inserting
+            // a tab. A lookup the user requested or navigated keeps Tab.
+            if (selectedCompletion(view.state) && !explicitLookups.has(view) && !focusedLookups.has(view))
+              closeCompletion(view);
+            return false;
           },
         },
       ]),

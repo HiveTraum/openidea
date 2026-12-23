@@ -3,6 +3,7 @@
 
 use ide_core::CancellationToken;
 use ide_http::{HttpExchange, RunInput};
+use std::collections::HashMap;
 use std::path::Path;
 use tokio::net::TcpListener;
 
@@ -55,8 +56,8 @@ async fn health_server(reflection: Reflection) -> u16 {
 }
 
 async fn run(text: &str, root: Option<&Path>) -> ide_core::IdeResult<HttpExchange> {
-    let input = RunInput { text, index: 0, file: None, root, env: None };
-    ide_http::run(input, &CancellationToken::new()).await
+    let input = RunInput::new(text, 0, None, root, None);
+    ide_http::run(input, &HashMap::new(), &CancellationToken::new()).await.map(|(exchange, _)| exchange)
 }
 
 fn json(exchange: &HttpExchange) -> serde_json::Value {
@@ -131,8 +132,9 @@ async fn bodies_and_methods_are_checked_against_the_description() {
     let message = error(format!("GRPC localhost:{port}/grpc.health.v1.Health/Missing\n")).await;
     assert!(message.contains("no method Missing"), "{message}");
 
-    let message = error(format!("GRPC localhost:{port}/Check\n")).await;
-    assert!(message.contains("package.Service/Method"), "{message}");
+    // A target without a method cannot be sent at all: no exchange, like an invalid URL.
+    let refused = run(&format!("GRPC localhost:{port}/Check\n"), None).await.unwrap_err();
+    assert!(refused.message.contains("package.Service/Method"), "{}", refused.message);
 }
 
 #[tokio::test]
@@ -140,13 +142,13 @@ async fn cancelling_ends_a_stream_that_never_does() {
     let port = health_server(Reflection::V1).await;
     let text = format!("GRPC localhost:{port}/grpc.health.v1.Health/Watch\n\n{{\"service\": \"ready\"}}\n");
     let cancel = CancellationToken::new();
-    let input = RunInput { text: &text, index: 0, file: None, root: None, env: None };
+    let input = RunInput::new(&text, 0, None, None, None);
     let stop = cancel.clone();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         stop.cancel();
     });
-    let error = ide_http::run(input, &cancel).await.unwrap_err();
+    let error = ide_http::run(input, &HashMap::new(), &cancel).await.map(drop).unwrap_err();
     assert_eq!(error.kind, ide_core::error::ErrorKind::Cancelled);
 }
 

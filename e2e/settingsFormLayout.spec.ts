@@ -38,15 +38,29 @@ test("Git settings expose fetch tag modes and the check-only mode", async ({ wor
   await expect(dialog.getByRole("button", { name: "Apply", exact: true })).toBeEnabled();
 });
 
-test("settings forms share control columns and keep font metrics on one row", async ({ workbench: page }) => {
+test("indented rows lay out their own columns and font metrics stay on one row", async ({ workbench: page }) => {
   await page.keyboard.press("Meta+,");
   const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
   await expect(dialog).toBeVisible();
   await selectPage(page, "appearance");
-  const controls = ["Theme", "Editor color scheme"].map((name) => dialog.getByRole("button", { name, exact: true }));
-  for (const control of controls) await expect(control).toBeVisible();
-  const boxes = await Promise.all(controls.map((control) => control.boundingBox()));
-  for (const box of boxes) expect(box!.x).toBeCloseTo(boxes[0]!.x, 0);
+  // IDEA's AppearanceConfigurable puts the Theme row in its own panel and the color scheme under
+  // `indent { }`, so each combo box follows its own label instead of sharing one column.
+  const [theme, scheme] = ["Theme", "Editor color scheme"].map((name) =>
+    dialog.getByRole("button", { name, exact: true }),
+  );
+  await expect(scheme!).toBeVisible();
+  const [themeLabel, schemeLabel] = await Promise.all(
+    ["Theme", "Editor color scheme"].map((name) =>
+      dialog.locator("label").getByText(name, { exact: true }).first().boundingBox(),
+    ),
+  );
+  const [themeBox, schemeBox] = await Promise.all([theme!.boundingBox(), scheme!.boundingBox()]);
+  for (const [label, box] of [
+    [themeLabel!, themeBox!],
+    [schemeLabel!, schemeBox!],
+  ] as const)
+    expect(box.x - (label.x + label.width)).toBeLessThan(16);
+  expect(themeBox!.x).toBeLessThan(schemeBox!.x);
 
   await selectPage(page, "editor.font");
   const font = dialog.getByRole("combobox", { name: "Font", exact: true });
@@ -82,7 +96,7 @@ test("toolchain, encoding and Subversion settings align field frames across sect
     ["languages.java", "Java", 4],
     ["languages.rust", "Rust", 4],
     ["languages.node", "JavaScript Runtime", 4],
-    ["languages.php", "PHP", 4],
+    ["languages.php", "PHP", 7],
     ["build.maven", "Maven", 8],
     ["editor.fileEncodings", "File Encodings", 4],
     ["vcs.svn", "Subversion", 2],
@@ -123,7 +137,15 @@ for (const locale of ["en", "zh"]) {
       const path = "/src/platform/i18n.ts";
       await (await import(/* @vite-ignore */ path)).setLocale(locale);
     }, locale);
-    for (const id of ["appearance", "editor.font", "general", "general.httpProxy", "vcs.log"]) {
+    for (const id of [
+      "appearance",
+      "editor.font",
+      "general",
+      "general.httpProxy",
+      "build.compiler",
+      "vcs.log",
+      "agents.chat",
+    ]) {
       await selectPage(page, id);
       const body = page.locator("[class*='pageBody']");
       for (const width of [1000, 784, 640, 520]) {
@@ -165,7 +187,8 @@ test("Git Log settings group display and column options with aligned checkboxes"
   const tagNames = view.getByRole("checkbox", { name: "Show tag names" });
   const hash = columns.getByRole("checkbox", { name: "Hash" });
   await expect(view.getByRole("checkbox")).toHaveCount(4);
-  await expect(columns.getByRole("checkbox")).toHaveCount(4);
+  // Author, Hash, Revision (Subversion), Date and GitHub Commit Checks.
+  await expect(columns.getByRole("checkbox")).toHaveCount(5);
 
   for (const width of [1000, 520]) {
     await page.setViewportSize({ width, height: 760 });

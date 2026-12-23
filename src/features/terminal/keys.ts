@@ -17,7 +17,7 @@
  */
 import { executeAction } from "@/platform/actions";
 import { setContext } from "@/platform/context";
-import { effectiveBindings, isMacHost, letterOf, registerKeyClaim, strokeOf } from "@/platform/keymap";
+import { effectiveBindings, isMacHost, letterOf, limitKeyActions, registerKeyClaim, strokeOf } from "@/platform/keymap";
 import { workflowSettings } from "@/platform/workflowSettings";
 import { terminalRuntime } from "./loader";
 import { isImeKey } from "@/platform/ime";
@@ -37,8 +37,11 @@ export type TerminalKeyResult =
 
 type KeyLike = Pick<KeyboardEvent, "key" | "code" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey">;
 
-/** Maps a key event in a terminal to what the terminal should do with it. */
-export function terminalKeyAction(e: KeyLike, hasSelection: boolean): TerminalKeyResult {
+/**
+ * Maps a key event in a terminal to what the terminal should do with it. `mouseTracking`: the
+ * program running reports mouse events (Claude Code, vim, htop), so a selection may be its own.
+ */
+export function terminalKeyAction(e: KeyLike, hasSelection: boolean, mouseTracking = false): TerminalKeyResult {
   const { metaKey: meta, ctrlKey: ctrl, altKey: alt, shiftKey: shift } = e;
   if (meta && !ctrl && !alt) {
     const k = e.key.toLowerCase();
@@ -65,7 +68,12 @@ export function terminalKeyAction(e: KeyLike, hasSelection: boolean): TerminalKe
     return { kind: "paste" };
   }
   if (ctrl && shift && !meta && !alt) {
-    if (letter === "C") return hasSelection ? { kind: "copy" } : { kind: "pass" };
+    if (letter === "C") {
+      if (hasSelection) return { kind: "copy" };
+      // A program tracking the mouse keeps its own selection and copies it on ^C (Claude Code's
+      // "ctrl+c to copy"); Konsole likewise hands Ctrl+Shift+C over as ^C when it has none.
+      return mouseTracking ? { kind: "send", data: "\x03" } : { kind: "pass" };
+    }
     if (letter === "V") return { kind: "paste" };
     // New Tab on Windows / Linux (IDEA keymap); plain Ctrl+T still reaches the shell.
     if (letter === "T") return { kind: "pass" };
@@ -109,6 +117,7 @@ const ALLOWED_ACTION_IDS = new Set([
   "toolwindow.hideActive",
   "toolwindow.hideAll",
   "toolwindow.maximize",
+  "window.maximizeActiveView",
   "window.next",
   "window.previous",
   "navigate.showBookmarks",
@@ -129,7 +138,22 @@ const ALLOWED_ACTION_IDS = new Set([
   "terminal.closeSession",
   "terminal.splitRight",
   "terminal.splitDown",
+  "editor.nextTab",
+  "editor.prevTab",
 ]);
+
+/** Next / Previous Tab keys a shell uses to move the cursor by a word (Windows and Linux bind them). */
+const SHELL_WORD_KEYS = new Set(["Alt+Left", "Alt+Right"]);
+
+/** Whether action `id` may take `stroke` from the terminal. */
+export function isAllowedIdeAction(id: string, stroke: string, inEditorTab = false): boolean {
+  if (id === "terminal.newInEditor" && !inEditorTab) return false;
+  if (id === "terminal.new" && inEditorTab) return false;
+  // Ctrl+E stays with the shell (end of line), as in IDEA.
+  if (id === "navigate.recentFiles" && stroke === "Ctrl+E") return false;
+  if ((id === "editor.nextTab" || id === "editor.prevTab") && SHELL_WORD_KEYS.has(stroke)) return false;
+  return ALLOWED_ACTION_IDS.has(id);
+}
 
 /** Whether `stroke` starts a binding of an allowed action. */
 export function isAllowedIdeShortcut(
@@ -137,13 +161,10 @@ export function isAllowedIdeShortcut(
   bindings: ReadonlyArray<readonly [string, string]>,
   inEditorTab = false,
 ): boolean {
-  return bindings.some(([binding, id]) => {
-    if (id === "terminal.newInEditor" && !inEditorTab) return false;
-    if (id === "terminal.new" && inEditorTab) return false;
-    if (!ALLOWED_ACTION_IDS.has(id) || (binding !== stroke && !binding.startsWith(`${stroke} `))) return false;
-    // Ctrl+E stays with the shell (end of line), as in IDEA.
-    return !(id === "navigate.recentFiles" && stroke === "Ctrl+E");
-  });
+  return bindings.some(
+    ([binding, id]) =>
+      (binding === stroke || binding.startsWith(`${stroke} `)) && isAllowedIdeAction(id, stroke, inEditorTab),
+  );
 }
 
 export function installTerminalKeys(target: Window = window): () => void {
@@ -160,7 +181,8 @@ export function installTerminalKeys(target: Window = window): () => void {
     if ((e.target as Element | null)?.closest?.("[data-terminal-find]")) {
       const plain = !e.ctrlKey && !e.altKey && !e.shiftKey;
       if (plain && !e.metaKey && e.key === "Escape") rt.closeTerminalFind();
-      else if (plain && e.metaKey && e.key.toLowerCase() === "f") rt.openTerminalFind();
+      else if (plain && e.metaKey && e.key.toLowerCase() === "f")
+        rt.openTerminalFind(rt.useTerminalFind.getState().target);
       else return;
       e.preventDefault();
       e.stopImmediatePropagation();
@@ -176,13 +198,23 @@ export function installTerminalKeys(target: Window = window): () => void {
     const stroke = strokeOf(e);
     if (stroke && effectiveBindings().some(([b, id]) => id === RUN_COMMAND && b === stroke))
       setContext("terminalCommandRecognised", session.hasRecognisedCommand);
-    const action = terminalKeyAction(e, session.hasSelection);
+    const action = terminalKeyAction(e, session.hasSelection, session.tracksMouse);
     // "Override IDE shortcuts" off: Ctrl+key and Escape reach the IDE keymap first;
     // keys it doesn't bind still get to xterm through its own key handling.
     const t = workflowSettings().terminal;
     if (action.kind === "send" && (e.ctrlKey || e.key === "Escape") && !t.overrideIdeShortcuts) return;
-    if (action.kind === "send" && (e.ctrlKey || e.key === "Escape")) {
-      if (stroke && isAllowedIdeShortcut(stroke, effectiveBindings(), inEditorTab)) return;
+    // With the override on, every key the terminal hands to the IDE limits what runs
+    // there: Ctrl/Escape strokes the shell would otherwise take, and passed-through
+    // ones alike — New Tab's Ctrl+Shift+T is a pass, and un-limited it would run
+    // whatever else shares the key (a user's Reopen Closed Tab) instead (#8651).
+    const toIde = action.kind === "pass" || (action.kind === "send" && (e.ctrlKey || e.key === "Escape"));
+    if (t.overrideIdeShortcuts && toIde) {
+      if (stroke && isAllowedIdeShortcut(stroke, effectiveBindings(), inEditorTab)) {
+        // Only the allowed action runs: another one sharing the key (a user's binding of
+        // Reopen Closed Tab on New Tab's Ctrl+Shift+T) stays out of the terminal, as in IDEA.
+        limitKeyActions(e, (id) => isAllowedIdeAction(id, stroke, inEditorTab));
+        return;
+      }
     }
     // "Move focus to the Editor with Escape": the IDE keymap's Escape (Focus Editor) runs instead.
     if (action.kind === "send" && e.key === "Escape" && t.escapeToEditor) return;
@@ -211,8 +243,9 @@ export function installTerminalKeys(target: Window = window): () => void {
         void executeAction("terminal.closeSession");
         break;
       case "find":
-        if (inEditorTab) return;
-        void executeAction("terminal.find");
+        // A terminal editor tab searches its own session, without the tool window.
+        if (inEditorTab) rt.openTerminalFind(session);
+        else void executeAction("terminal.find");
         break;
     }
     e.preventDefault();

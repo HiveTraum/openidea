@@ -105,8 +105,8 @@ fn read_regular(root: &Path, rel: &Path) -> IdeResult<Option<Option<Vec<u8>>>> {
     if !metadata.is_file() {
         return Ok(None);
     }
-    let resolved = dunce::canonicalize(&path)?;
-    if !resolved.starts_with(dunce::canonicalize(root)?) {
+    let resolved = ide_core::canonicalize(&path)?;
+    if !resolved.starts_with(ide_core::canonicalize(root)?) {
         return Err(IdeError::invalid("The patch contains a path outside its repository"));
     }
     let mut bytes = Vec::new();
@@ -134,9 +134,10 @@ fn apply_in_sandbox(
         fs::write(path, bytes)?;
     }
     let boundary =
-        std::env::join_paths([dunce::canonicalize(root)?]).map_err(|error| IdeError::invalid(error.to_string()))?;
+        std::env::join_paths([ide_core::canonicalize(root)?]).map_err(|error| IdeError::invalid(error.to_string()))?;
     let strip = strip_option(prefix);
-    let mut args = vec!["-c", autocrlf, "apply", "--binary"];
+    let mut args = vec!["-c", autocrlf];
+    args.extend(super::APPLY);
     args.extend(strip.as_deref());
     args.push("-");
     let output = run_raw_env(&worktree, &args, Some(patch.as_bytes()), &[("GIT_CEILING_DIRECTORIES", &boundary)])?;

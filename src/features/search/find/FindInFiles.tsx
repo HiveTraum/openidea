@@ -11,6 +11,8 @@ import {
 } from "react";
 import clsx from "clsx";
 import { openEditorPaths, useEditorRegistry } from "@/editor/api";
+import { disambiguateTitles } from "@/editor/core/model/tabTitles";
+import { useFormFactor } from "@/platform/formFactor";
 import { executeAction } from "@/platform/actions";
 import { choosePath } from "@/platform/choosePath";
 import { setContext } from "@/platform/context";
@@ -94,6 +96,7 @@ import {
   type NamedScope,
   type ScopeTab,
 } from "./store";
+import { useReplacementError } from "./useReplacementError";
 import { ipcFindDeps, openInFindWindow } from "./windowStore";
 import styles from "./FindInFiles.module.css";
 
@@ -105,6 +108,8 @@ async function chooseDirectory(current: string): Promise<string | null> {
 const POPUP_MAX_MATCHES = 2000;
 const SEARCH_DEBOUNCE_MS = 150;
 const ROW = 24;
+
+const FIND_FIELD_SELECTOR = "[data-find-field] :is(input, textarea)";
 
 export function FindInFilesOverlay() {
   const open = useFindPopup((s) => s.open);
@@ -129,7 +134,10 @@ const NAMED_SCOPES: Array<{ value: BuiltinScope; label: string }> = [
 
 function FindInFilesDialog() {
   const s = useFindPopup();
-  const rowHeight = useRowHeight(ROW);
+  const phone = useFormFactor((s) => s.formFactor === "phone");
+  const [showOptions, setShowOptions] = useState(false);
+  const pinned = s.pinned && !phone;
+  const rowHeight = useRowHeight(phone ? 32 : ROW);
   const txt = useTxTemplate();
   const project = useProject((p) => p.project);
   const root = project?.workspace?.projects[0] ?? (project?.workspace ? null : (project?.root ?? null));
@@ -155,6 +163,8 @@ function FindInFilesDialog() {
   const [progress, setProgress] = useState<ReplaceProgress | null>(null);
   const busy = !!running;
   const patternRef = useRef<HTMLInputElement>(null);
+  const lastFieldRef = useRef<HTMLInputElement | HTMLTextAreaElement>(null);
+  const resultsRef = useRef<HTMLDivElement>(null);
   const patternBoxRef = useRef<HTMLDivElement>(null);
   const replaceBoxRef = useRef<HTMLDivElement>(null);
   const maskRef = useRef<HTMLDivElement>(null);
@@ -184,7 +194,7 @@ function FindInFilesDialog() {
         !e.altKey &&
         !e.shiftKey &&
         e.target instanceof HTMLElement &&
-        e.target.matches("[data-find-field] :is(input, textarea)"),
+        e.target.matches(FIND_FIELD_SELECTOR),
     );
     return () => {
       release();
@@ -240,6 +250,11 @@ function FindInFilesDialog() {
   const queryKey = JSON.stringify(query);
 
   const stale = !!query && (state.stale || (state.query ? JSON.stringify(state.query) !== queryKey : !!s.pattern));
+  // An invalid pattern is reported at the pattern only, so the replacement waits for a checked one.
+  const replacementError = useReplacementError(
+    s.replace && !stale && state.status !== "invalid" ? query : null,
+    s.replacement,
+  );
   const currentQuery = useRef(queryKey);
   const [rerun, setRerun] = useState(0);
   useEffect(
@@ -266,6 +281,11 @@ function FindInFilesDialog() {
   }, [session, queryKey, rerun]);
 
   const rows = useMemo(() => matchRows(state.files), [state.files]);
+  // Files that share a name get the parent directory that tells them apart.
+  const directories = useMemo(
+    () => (workspace ? new Map<string, string>() : disambiguateTitles(state.files.map((f) => f.relPath))),
+    [state.files, workspace],
+  );
   const active = rows.length ? Math.min(sel.lead, rows.length - 1) : -1;
   const selected = active >= 0 ? rows[active] : undefined;
   const previewDirectory = selected?.relPath.includes("/") ? dirname(selected.relPath) : "";
@@ -286,11 +306,27 @@ function FindInFilesDialog() {
     clearPreviewCache();
     hideFindPopup();
   };
+  // ⌘/Ctrl-click in the preview opens the declaration in an editor tab, which takes focus: the
+  // popup closes as when opening a result, unless it is pinned. Only focus leaving the popup counts:
+  // a menu that opened it gives focus back to the editor as it closes.
+  // Remove this listener before Dialog restores editor focus when switching to modeless.
+  useLayoutEffect(() => {
+    if (pinned) return;
+    const onFocus = (e: FocusEvent) => {
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      const from = e.relatedTarget instanceof HTMLElement ? e.relatedTarget : null;
+      if (target?.closest(".cm-editor") && !target.closest('[role="dialog"]') && from?.closest('[role="dialog"]')) {
+        close();
+      }
+    };
+    document.addEventListener("focusin", onFocus);
+    return () => document.removeEventListener("focusin", onFocus);
+  });
   /** Opens a result; a pinned popup stays open (IDEA's pin). */
   const openRow = (row: MatchRow | undefined, side = false) => {
     if (!row) return;
     const pos = { line: row.line, col: row.col, endLine: row.line, endCol: row.endCol };
-    if (s.pinned) {
+    if (pinned) {
       rememberFindString("find", s.pattern);
       void openLocation(row.path, pos, { side, focus: false });
       return;
@@ -314,6 +350,7 @@ function FindInFilesDialog() {
   const canReplace = () =>
     !!query &&
     !stale &&
+    !replacementError &&
     !session.current.stale &&
     currentQuery.current === queryKey &&
     session.current.files === state.files;
@@ -478,7 +515,7 @@ function FindInFilesDialog() {
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement;
-    const inField = target.matches("[data-find-field] :is(input, textarea)");
+    const inField = target.matches(FIND_FIELD_SELECTOR);
     if (e.key === "Backspace" && e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey) {
       e.preventDefault();
       clearOptions();
@@ -551,8 +588,33 @@ function FindInFilesDialog() {
   const navigationHint =
     s.pattern.includes("\n") && nextKey && previousKey ? tx`Use ${nextKey} and ${previousKey} to select usages` : "";
 
+  const onFieldFocus = ({ target }: React.FocusEvent<HTMLDivElement>) => {
+    if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) lastFieldRef.current = target;
+  };
+
+  const focusLastField = () => {
+    const last = lastFieldRef.current;
+    (last?.isConnected ? last : patternRef.current)?.focus({ preventScroll: true });
+  };
+
+  // Clicking the label focuses the checkbox. Space (detail 0) should leave focus there.
+  const onToolsClick = (e: MouseEvent<HTMLDivElement>) => {
+    if (e.detail > 0 && e.target instanceof Element && e.target.closest(`label.${styles.maskToggle}`)) {
+      focusLastField();
+    }
+  };
+
+  // The list doesn't take focus. Return it to the field that handles keyboard navigation.
+  const onResultsMouseDown = (e: MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || document.activeElement?.matches(FIND_FIELD_SELECTOR)) return;
+    e.preventDefault();
+    focusLastField();
+  };
+
   const resultsBox = (
     <div
+      ref={resultsRef}
+      onMouseDown={onResultsMouseDown}
       className={clsx(styles.results, stale && styles.outdated)}
       data-stale={stale || undefined}
       aria-busy={stale || state.status === "searching"}
@@ -563,7 +625,10 @@ function FindInFilesDialog() {
         activeIndex={active}
         isSelected={(r) => isRowSelected(sel, r.key)}
         onActivate={(r, i, e) => {
-          if (e.type === "click" && (e as MouseEvent).detail < 2) return onRowClick(i, e as MouseEvent);
+          const select = phone ? s.replace || e.metaKey || e.ctrlKey || e.shiftKey : e.detail < 2;
+          if (e.type === "click" && select) {
+            return onRowClick(i, e as MouseEvent);
+          }
           openRow(r, e.shiftKey);
         }}
         focusable={false}
@@ -613,6 +678,9 @@ function FindInFilesDialog() {
                     </>
                   )}
                   {workspace ? r.relPath : basename(r.relPath)}
+                  {directories.has(r.relPath) && (
+                    <span className={styles.rowDirectory}> {directories.get(r.relPath)}</span>
+                  )}
                 </span>{" "}
                 <span className={styles.rowLine}>{r.line + 1}</span>
               </span>
@@ -635,15 +703,15 @@ function FindInFilesDialog() {
       onResized={saveFindPopupSize}
       position="top"
       transparentBackdrop
-      // IDEA's Find in Files is a modeless dialog: it survives switching to another app.
+      modeless={pinned}
       closeOnDeactivate={false}
-      dismissOnBackdrop={!s.pinned}
+      dismissOnBackdrop={!pinned}
       aria-label={s.replace ? "Replace in Files" : "Find in Files"}
       className={styles.dialog}
     >
       <div className={styles.root} onKeyDown={onKeyDown}>
         <header className={styles.header} data-dialog-drag="">
-          <span className={styles.title}>{s.replace ? tx("Replace in Files") : tx("Find in Files")}</span>
+          {!phone && <span className={styles.title}>{s.replace ? tx("Replace in Files") : tx("Find in Files")}</span>}
           <span className={styles.status} aria-live="polite">
             {stale || state.status === "searching" || state.status === "validating" ? (
               <Spinner size={16} variant="spokes" />
@@ -651,49 +719,73 @@ function FindInFilesDialog() {
             <span className={styles.count}>{summary}</span>
           </span>
           <span className={styles.spacer} />
-          <div className={styles.tools}>
-            <Checkbox
-              className={styles.maskToggle}
-              checked={s.maskEnabled}
-              onChange={enableMask}
-              label={<Mnemonic text={tx("File mask:")} char="K" />}
-            />
-            <div ref={maskRef} className={clsx(styles.mask, !s.maskEnabled && styles.maskOff)}>
-              <input
-                ref={maskInputRef}
-                className={styles.maskInput}
-                value={s.mask}
-                placeholder={projectMasks[0] ?? ""}
-                aria-label={tx("File mask")}
-                spellCheck={false}
-                onChange={(e) => set({ mask: e.target.value, maskEnabled: true })}
-                onBlur={() => s.maskEnabled && rememberMask(s.mask)}
+          {phone && (
+            <>
+              <IconButton
+                icon="filter"
+                title="Options"
+                aria-expanded={showOptions}
+                pressed={showOptions || s.maskEnabled || s.context !== "any"}
+                onClick={() => setShowOptions(!showOptions)}
               />
               <IconButton
-                icon="chevron-down"
-                title="Recent file masks"
-                size="small"
-                iconSize={11}
-                onClick={() => setMaskMenu(true)}
+                icon="open-in-tool-window"
+                title="Open in Find Window"
+                disabled={!query?.pattern}
+                onClick={pin}
               />
+            </>
+          )}
+          {(!phone || showOptions) && (
+            <div className={styles.tools} onClick={onToolsClick}>
+              <Checkbox
+                className={styles.maskToggle}
+                checked={s.maskEnabled}
+                onChange={enableMask}
+                label={<Mnemonic text={tx("File mask:")} char="K" />}
+              />
+              <div ref={maskRef} className={clsx(styles.mask, !s.maskEnabled && styles.maskOff)}>
+                <input
+                  ref={maskInputRef}
+                  className={styles.maskInput}
+                  value={s.mask}
+                  placeholder={projectMasks[0] ?? ""}
+                  aria-label={tx("File mask")}
+                  spellCheck={false}
+                  onChange={(e) => set({ mask: e.target.value, maskEnabled: true })}
+                  onBlur={() => s.maskEnabled && rememberMask(s.mask)}
+                />
+                <IconButton
+                  icon="chevron-down"
+                  title="Recent file masks"
+                  size="small"
+                  iconSize={11}
+                  onClick={() => setMaskMenu(true)}
+                />
+              </div>
+              <IconButton
+                ref={contextRef}
+                icon="filter"
+                title="Search Context"
+                pressed={s.context !== "any"}
+                onClick={() => setContextMenu(true)}
+              />
+              {!phone && (
+                <IconButton
+                  icon="pin"
+                  title="Pin Window"
+                  pressed={s.pinned}
+                  onClick={() => setFindPopupPinned(!s.pinned)}
+                />
+              )}
             </div>
-            <IconButton
-              ref={contextRef}
-              icon="filter"
-              title="Search Context"
-              pressed={s.context !== "any"}
-              onClick={() => setContextMenu(true)}
-            />
-            <IconButton
-              icon="pin"
-              title="Pin Window"
-              pressed={s.pinned}
-              onClick={() => setFindPopupPinned(!s.pinned)}
-            />
-          </div>
+          )}
+          {phone && showOptions && (
+            <Checkbox checked={s.newTab} onChange={setFindPopupNewTab} label="Open results in new tab" />
+          )}
         </header>
         <div className={styles.fields}>
-          <div data-find-field ref={patternBoxRef}>
+          <div data-find-field ref={patternBoxRef} onFocus={onFieldFocus}>
             <SearchField
               ref={patternRef}
               data-autofocus
@@ -736,13 +828,14 @@ function FindInFilesDialog() {
           </div>
           {state.status === "invalid" && state.error && <div className={styles.error}>{state.error}</div>}
           {s.replace && (
-            <div data-find-field ref={replaceBoxRef}>
+            <div data-find-field ref={replaceBoxRef} onFocus={onFieldFocus}>
               <SearchField
                 value={s.replacement}
                 onChange={(v) => set({ replacement: v })}
                 leadingIcon="replace"
                 placeholder="Replace"
                 aria-label="Replace with"
+                invalid={!!replacementError}
                 className={styles.field}
                 multiline
                 maxRows={3}
@@ -760,6 +853,7 @@ function FindInFilesDialog() {
               />
             </div>
           )}
+          {replacementError && <div className={styles.error}>{txt(replacementError)}</div>}
         </div>
         <div className={styles.scopeRow}>
           <Tabs
@@ -811,6 +905,7 @@ function FindInFilesDialog() {
                 }))}
                 onChange={(v) => set({ module: v })}
                 aria-label="Module"
+                searchable
               />
             )}
             {s.scopeTab === "scope" && (
@@ -853,12 +948,18 @@ function FindInFilesDialog() {
           </div>
         </div>
         <div className={styles.split}>
-          {rows.length ? (
-            <SplitGroup orientation="vertical" id="find-popup-split" storageKey={FIND_POPUP_SPLIT_KEY}>
-              <SplitPanel id="results" minSize={rowHeight * 3} defaultSize="33%">
-                {resultsBox}
-              </SplitPanel>
-              <SplitHandle hairline={false} />
+          {rows.length && (!phone || (s.replace && previewMode)) ? (
+            <SplitGroup
+              orientation="vertical"
+              id="find-popup-split"
+              storageKey={phone ? undefined : FIND_POPUP_SPLIT_KEY}
+            >
+              {!phone && (
+                <SplitPanel id="results" minSize={rowHeight * 3} defaultSize="33%">
+                  {resultsBox}
+                </SplitPanel>
+              )}
+              {!phone && <SplitHandle hairline={false} />}
               <SplitPanel id="preview" minSize={96}>
                 {selected && (
                   <div className={styles.previewHeader} title={selected.relPath}>
@@ -876,7 +977,7 @@ function FindInFilesDialog() {
                   </div>
                 )}
                 <div className={styles.previewBox}>
-                  {!stale && previewMode && s.replace && selected ? (
+                  {!stale && previewMode && s.replace && selected && !replacementError ? (
                     <ReplaceDiffPreview
                       lines={diffPreview?.key === diffPreviewKey ? diffPreview.lines : null}
                       line={selected.line}
@@ -886,7 +987,9 @@ function FindInFilesDialog() {
                       path={selected?.path ?? null}
                       line={selected?.line ?? 0}
                       highlights={fileHighlights}
+                      findInFiles
                       version={previewVersion}
+                      findScope={resultsRef}
                     />
                   )}
                 </div>
@@ -896,51 +999,61 @@ function FindInFilesDialog() {
             resultsBox
           )}
         </div>
-        <footer className={styles.footer}>
-          <div className={styles.footerOptions}>
-            <Checkbox
-              checked={s.newTab}
-              onChange={setFindPopupNewTab}
-              label={<Mnemonic text={tx("Open results in new tab")} char="B" />}
-            />
-            {s.replace && <Checkbox checked={previewMode} onChange={setPreviewMode} label="Preview" />}
-          </div>
-          {navigationHint && <span className={styles.hint}>{navigationHint}</span>}
-          {s.replace && (progress || running) && (
-            <div className={styles.footerGroup}>
-              {progress && (
-                <span className={styles.hint} aria-live="polite">
-                  {tx`Replacing… ${progress.done}/${progress.total} files`}
-                </span>
+        {(!phone || s.replace) && (
+          <footer className={styles.footer}>
+            <div className={styles.footerOptions}>
+              {!phone && (
+                <Checkbox
+                  checked={s.newTab}
+                  onChange={setFindPopupNewTab}
+                  label={<Mnemonic text={tx("Open results in new tab")} char="B" />}
+                />
               )}
-              {running && (
-                <Button onClick={() => running.cancel()}>
-                  <T>Stop</T>
+              {s.replace && <Checkbox checked={previewMode} onChange={setPreviewMode} label="Preview" />}
+            </div>
+            {!phone && navigationHint && <span className={styles.hint}>{navigationHint}</span>}
+            {s.replace && (progress || running) && (
+              <div className={styles.footerGroup}>
+                {progress && (
+                  <span className={styles.hint} aria-live="polite">
+                    {tx`Replacing… ${progress.done}/${progress.total} files`}
+                  </span>
+                )}
+                {running && (
+                  <Button onClick={() => running.cancel()}>
+                    <T>Stop</T>
+                  </Button>
+                )}
+              </div>
+            )}
+            {!phone && (
+              <div className={styles.footerGroup}>
+                <kbd className={styles.okHint}>{formatBinding(hostBinding("Meta+Enter"))}</kbd>
+                <Button disabled={!query?.pattern} onClick={pin}>
+                  <T>Open in Find Window</T>
                 </Button>
-              )}
-            </div>
-          )}
-          <div className={styles.footerGroup}>
-            <kbd className={styles.okHint}>{formatBinding(hostBinding("Meta+Enter"))}</kbd>
-            <Button disabled={!query?.pattern} onClick={pin}>
-              <T>Open in Find Window</T>
-            </Button>
-          </div>
-          {s.replace && (
-            <div className={styles.footerGroup}>
-              <Button
-                title={formatBinding("Shift+Alt+Enter")}
-                disabled={stale || !rows.length || busy || state.status === "searching"}
-                onClick={() => void confirmReplaceAll()}
-              >
-                <Mnemonic text={tx("Replace All")} char="A" />
-              </Button>
-              <Button variant="primary" disabled={stale || !selected || busy} onClick={() => void replaceSelected()}>
-                {pendingSelected > 1 ? txt(`Replace ${pendingSelected} Occurrences`) : <T>Replace</T>}
-              </Button>
-            </div>
-          )}
-        </footer>
+              </div>
+            )}
+            {s.replace && (
+              <div className={styles.footerGroup}>
+                <Button
+                  title={formatBinding("Shift+Alt+Enter")}
+                  disabled={stale || !rows.length || busy || !!replacementError || state.status === "searching"}
+                  onClick={() => void confirmReplaceAll()}
+                >
+                  <Mnemonic text={tx("Replace All")} char="A" />
+                </Button>
+                <Button
+                  variant="primary"
+                  disabled={stale || !selected || busy || !!replacementError}
+                  onClick={() => void replaceSelected()}
+                >
+                  {pendingSelected > 1 ? txt(`Replace ${pendingSelected} Occurrences`) : <T>Replace</T>}
+                </Button>
+              </div>
+            )}
+          </footer>
+        )}
       </div>
       <Menu
         open={maskMenu}

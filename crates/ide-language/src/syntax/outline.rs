@@ -8,14 +8,14 @@
 //! - `@trait`: Rust `impl Trait for Type`.
 //! - `@container`: explicit container for tags (Go method receivers).
 //!
-//! Kinds: class interface struct enum enum_member trait function method
+//! Kinds: class (also `object`, `annotation` and `abstract`: a class whose icon differs) interface struct enum enum_member trait function method
 //! constructor field property variable constant module namespace package type
 //! macro event operator key heading impl extension.
 
 use super::Grammar;
 use super::lines::{LineIndex, shift_range};
 use crate::SymbolTag;
-use ide_core::{LanguageId, OutlineItem, Pos, SymbolKind, Visibility};
+use ide_core::{LanguageId, OutlineItem, Pos, SymbolKind, TypeFlavor, Visibility};
 use std::collections::HashMap;
 use tree_sitter::{Node, Query, QueryCursor, StreamingIterator, Tree};
 
@@ -30,10 +30,20 @@ enum ItemKind {
 }
 
 impl ItemKind {
+    /// The flavor a capture kind (`@def.object`) adds to its class.
+    fn flavor(s: &str) -> Option<TypeFlavor> {
+        match s {
+            "object" => Some(TypeFlavor::Object),
+            "annotation" => Some(TypeFlavor::Annotation),
+            "abstract" => Some(TypeFlavor::Abstract),
+            _ => None,
+        }
+    }
+
     fn parse(s: &str) -> Option<Self> {
         use SymbolKind as K;
         Some(Self::Symbol(match s {
-            "class" => K::Class,
+            "class" | "object" | "annotation" | "abstract" => K::Class,
             "interface" => K::Interface,
             "struct" => K::Struct,
             "enum" => K::Enum,
@@ -84,7 +94,7 @@ impl ItemKind {
 
 #[derive(Clone, Copy)]
 enum Role {
-    Def { kind: ItemKind, tag: bool },
+    Def { kind: ItemKind, tag: bool, flavor: Option<TypeFlavor> },
     Name,
     Detail,
     Trait,
@@ -105,9 +115,17 @@ impl OutlineQuery {
         let mut roles = Vec::new();
         for name in query.capture_names() {
             let role = if let Some(k) = name.strip_prefix("def.") {
-                Role::Def { kind: ItemKind::parse(k).ok_or_else(|| format!("unknown kind @{name}"))?, tag: true }
+                Role::Def {
+                    kind: ItemKind::parse(k).ok_or_else(|| format!("unknown kind @{name}"))?,
+                    tag: true,
+                    flavor: ItemKind::flavor(k),
+                }
             } else if let Some(k) = name.strip_prefix("outline.") {
-                Role::Def { kind: ItemKind::parse(k).ok_or_else(|| format!("unknown kind @{name}"))?, tag: false }
+                Role::Def {
+                    kind: ItemKind::parse(k).ok_or_else(|| format!("unknown kind @{name}"))?,
+                    tag: false,
+                    flavor: ItemKind::flavor(k),
+                }
             } else {
                 match *name {
                     "name" => Role::Name,
@@ -134,6 +152,7 @@ struct Raw {
     sel: ide_core::Range,
     kind: ItemKind,
     tag: bool,
+    flavor: Option<TypeFlavor>,
     name: String,
     /// Name used as `container` for nested symbols.
     container_name: String,
@@ -149,6 +168,8 @@ struct Raw {
     self_type: Option<ide_core::Range>,
     /// Base names of a class definition (empty where the grammar has none).
     bases: Vec<String>,
+    /// Whether the declaration carries its implementation, not just its prototype.
+    definition: bool,
 }
 
 struct Built {
@@ -165,12 +186,12 @@ fn collect(g: &Grammar, q: &OutlineQuery, tree: &Tree, text: &str) -> Vec<Built>
     let mut matches = cursor.matches(&q.query, tree.root_node(), src);
     let mut by_node: HashMap<usize, Raw> = HashMap::new();
     while let Some(m) = matches.next() {
-        let mut def: Option<(Node, ItemKind, bool)> = None;
+        let mut def: Option<(Node, ItemKind, bool, Option<TypeFlavor>)> = None;
         let mut names: Vec<Node> = Vec::new();
         let (mut detail, mut trait_, mut container) = (None, None, None);
         for c in m.captures {
             match q.roles[c.index as usize] {
-                Role::Def { kind, tag } => def = Some((c.node, kind, tag)),
+                Role::Def { kind, tag, flavor } => def = Some((c.node, kind, tag, flavor)),
                 Role::Name => names.push(c.node),
                 Role::Detail => detail = Some(c.node),
                 Role::Trait => trait_ = Some(c.node),
@@ -178,7 +199,7 @@ fn collect(g: &Grammar, q: &OutlineQuery, tree: &Tree, text: &str) -> Vec<Built>
                 Role::Ignore => {}
             }
         }
-        let Some((node, kind, tag)) = def else { continue };
+        let Some((node, kind, tag, flavor)) = def else { continue };
         if names.is_empty() {
             continue;
         }
@@ -225,6 +246,7 @@ fn collect(g: &Grammar, q: &OutlineQuery, tree: &Tree, text: &str) -> Vec<Built>
             sel,
             kind,
             tag,
+            flavor,
             name,
             container_name,
             explicit_container: container,
@@ -237,6 +259,7 @@ fn collect(g: &Grammar, q: &OutlineQuery, tree: &Tree, text: &str) -> Vec<Built>
                 .flatten()
                 .map(|t| trait_name(t))
                 .map(|n| idx.range(n.start_byte(), n.end_byte())),
+            definition: is_definition(g, node),
             // The index needs every class's bases; Python is the grammar that has them.
             bases: match kind {
                 ItemKind::Symbol(SymbolKind::Class) if g.spec.name == "python" => {
@@ -255,6 +278,16 @@ fn collect(g: &Grammar, q: &OutlineQuery, tree: &Tree, text: &str) -> Vec<Built>
     let mut raws: Vec<Raw> = by_node.into_values().collect();
     raws.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)).then(a.pattern.cmp(&b.pattern)));
     build_tree(g, raws)
+}
+
+/// Whether a matched declaration carries its implementation. A C/C++ prototype is a
+/// `declaration` or `field_declaration`; every other grammar's outline tag names a
+/// definition, or a construct whose definition the index does not distinguish.
+fn is_definition(g: &Grammar, node: Node) -> bool {
+    if g.spec.name != "c" && g.spec.name != "cpp" {
+        return true;
+    }
+    !matches!(node.kind(), "declaration" | "field_declaration")
 }
 
 fn build_tree(g: &Grammar, raws: Vec<Raw>) -> Vec<Built> {
@@ -316,6 +349,7 @@ pub(crate) fn outline(g: &Grammar, q: &OutlineQuery, tree: &Tree, text: &str) ->
             visibility: b.visibility,
             implements: b.raw.implements,
             self_type: b.raw.self_type,
+            flavor: b.raw.flavor,
         }
     }
     collect(g, q, tree, text).into_iter().map(convert).collect()
@@ -333,6 +367,10 @@ pub(crate) fn outline_nested(
     block: &impl Fn(&LanguageId, &str) -> Vec<OutlineItem>,
 ) -> Vec<OutlineItem> {
     let mut items = outline(g, q, tree, text);
+    if g.spec.name == "cfml" {
+        attach_cfml_scripts(&mut items, tree, text, block);
+        return items;
+    }
     if g.spec.name != "html" {
         return items;
     }
@@ -351,6 +389,46 @@ pub(crate) fn outline_nested(
         }
     }
     items
+}
+
+/// Adds the declarations of each `<cfscript>` block and script-style component to `items`,
+/// inside the innermost entry that covers them.
+fn attach_cfml_scripts(
+    items: &mut Vec<OutlineItem>,
+    tree: &Tree,
+    text: &str,
+    block: &impl Fn(&LanguageId, &str) -> Vec<OutlineItem>,
+) {
+    let lines = LineIndex::new(text);
+    for region in super::cfml::script_regions(tree, text) {
+        let mut decls = block(&region.language, &region.text);
+        shift_outline(&mut decls, lines.pos(region.base));
+        for decl in decls {
+            insert_by_range(items, decl);
+        }
+    }
+}
+
+fn insert_by_range(items: &mut Vec<OutlineItem>, decl: OutlineItem) {
+    let encloses = |outer: &ide_core::Range, inner: &ide_core::Range| {
+        (outer.start.line, outer.start.col) <= (inner.start.line, inner.start.col)
+            && (inner.end.line, inner.end.col) <= (outer.end.line, outer.end.col)
+    };
+    match items.iter_mut().find(|item| encloses(&item.range, &decl.range)) {
+        Some(parent) => {
+            let mut decl = decl;
+            if parent.kind == SymbolKind::Class && decl.kind == SymbolKind::Function {
+                decl.kind = SymbolKind::Method;
+            }
+            insert_by_range(&mut parent.children, decl);
+        }
+        None => {
+            let at = items.partition_point(|item| {
+                (item.range.start.line, item.range.start.col) <= (decl.range.start.line, decl.range.start.col)
+            });
+            items.insert(at, decl);
+        }
+    }
 }
 
 /// Recursively shifts region-local positions in `items` to document coordinates.
@@ -394,7 +472,9 @@ pub(crate) fn tags(g: &Grammar, q: &OutlineQuery, tree: &Tree, text: &str) -> Ve
                     kind: b.kind,
                     container: own_container.map(str::to_owned),
                     range: b.raw.sel,
+                    definition: b.raw.definition,
                     bases: b.raw.bases.clone(),
+                    flavor: b.raw.flavor,
                 });
             }
             let next = if b.raw.tag || matches!(b.raw.kind, ItemKind::Impl | ItemKind::Extension) {
@@ -435,8 +515,13 @@ fn explicit_visibility(node: &Node, text: &str) -> Option<Visibility> {
             continue;
         }
         let t = node_text(&child, text);
-        if child.kind() == "visibility_modifier" && t.starts_with("pub") {
-            // Rust: `pub` / `pub(crate)` / `pub(super)` / `pub(in path)`.
+        // Rust `pub` / `pub(crate)` / `pub(super)` / `pub(in path)` — not PHP/Java
+        // `public`, which also starts with "pub" and would otherwise be Package.
+        let rust_pub = {
+            let t = t.trim();
+            t == "pub" || t.starts_with("pub(") || t.starts_with("pub ")
+        };
+        if child.kind() == "visibility_modifier" && rust_pub {
             let v = if t.trim() == "pub" { Visibility::Public } else { Visibility::Package };
             found = Some(found.map_or(v, |f| narrower(f, v)));
             continue;
@@ -495,6 +580,8 @@ fn implicit_visibility(
             (name.starts_with('_') && !(name.starts_with("__") && name.ends_with("__"))).then_some(Visibility::Private)
         }
         "dart" => name.starts_with('_').then_some(Visibility::Private),
+        // Labelled fields take their type's visibility, so only declarations default to private.
+        "gleam" => matches!(kind, K::Function | K::Constant | K::Enum | K::TypeAlias).then_some(Visibility::Private),
         "typescript" | "tsx" | "javascript" => name.starts_with('#').then_some(Visibility::Private),
         _ => None,
     }
@@ -584,6 +671,35 @@ pub fn merge_kinds(target: &mut [OutlineItem], source: &[OutlineItem]) {
     }
 }
 
+/// Takes the syntax tree's flavor for the declarations a server reported as plain classes, values
+/// or another kind (kotlin-lsp reports a Kotlin `object` as a variable, an `annotation class` as an
+/// interface). Matched by the identifier start only: servers also rename (an unnamed companion
+/// is `Companion` there, `companion` here), and no two declarations start their name together.
+pub fn merge_flavors(target: &mut [OutlineItem], source: &[OutlineItem]) {
+    fn index(items: &[OutlineItem], out: &mut HashMap<ide_core::Pos, TypeFlavor>) {
+        for i in items {
+            if let Some(flavor) = i.flavor {
+                out.insert(i.selection_range.start, flavor);
+            }
+            index(&i.children, out);
+        }
+    }
+    fn apply(items: &mut [OutlineItem], map: &HashMap<ide_core::Pos, TypeFlavor>) {
+        for i in items {
+            if let Some(&flavor) = map.get(&i.selection_range.start) {
+                i.kind = SymbolKind::Class;
+                i.flavor = Some(flavor);
+            }
+            apply(&mut i.children, map);
+        }
+    }
+    let mut map = HashMap::new();
+    index(source, &mut map);
+    if !map.is_empty() {
+        apply(target, &map);
+    }
+}
+
 /// End of `node` without trailing whitespace (C macros and others include the newline).
 fn trimmed_end(node: &Node, text: &str) -> usize {
     let (s, e) = (node.start_byte(), node.end_byte());
@@ -604,6 +720,8 @@ fn name_text(n: &Node, text: &str) -> String {
     } else {
         t
     };
+    // F# quoted identifiers: ``has spaces`` -> `has spaces`.
+    let t = t.strip_prefix("``").and_then(|t| t.strip_suffix("``")).unwrap_or(t);
     clean(t, 120)
 }
 

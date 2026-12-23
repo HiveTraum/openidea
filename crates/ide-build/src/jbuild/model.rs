@@ -171,22 +171,28 @@ pub(super) struct PrepareRecord {
 const MODEL_VERSION: u32 = 1;
 
 /// Files the model depends on: the POM chains, settings, toolchains, the Maven launcher,
-/// and generator inputs (any `src/<set>/<dir>` that isn't Java sources or resources:
-/// `proto`, `antlr4`, `avro`…), but not the Java sources and resources themselves.
+/// linked projects' effective POMs and generator inputs (`proto`, `antlr4`, `avro`…),
+/// excluding Java sources and resources.
 pub(super) fn prepare_fingerprint(
     root: &Path,
     reactor: &[&maven::MavenProject],
     step: &BuildStep,
     local_repo: Option<PathBuf>,
     jar_version: &str,
+    linked: Vec<PathBuf>,
     cancel: &CancellationToken,
 ) -> IdeResult<Option<LaunchFingerprint>> {
     let Some(mut inputs) = maven::model_inputs(root, reactor, local_repo) else { return Ok(None) };
+    inputs.extend(linked);
     for project in reactor {
         let src = subdir(root, &project.dir).join("src");
         for set in fs::read_dir(&src).into_iter().flatten().flatten() {
             for dir in fs::read_dir(set.path()).into_iter().flatten().flatten() {
                 let name = dir.file_name();
+                // Tomcat publishes the WAR's web root separately. Its edits need no Maven prepare run.
+                if project.packaging == "war" && set.file_name() == "main" && name == "webapp" {
+                    continue;
+                }
                 if dir.path().is_dir() && !matches!(name.to_str(), Some("java" | "resources")) {
                     inputs.push(dir.path());
                 }
@@ -227,8 +233,11 @@ pub(super) fn write_json(path: &Path, value: &impl Serialize) -> IdeResult<()> {
     fs::create_dir_all(parent)?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     serde_json::to_writer(file.as_file_mut(), value).map_err(|e| IdeError::internal(e.to_string()))?;
-    file.persist(path).map_err(|e| IdeError::from(e.error))?;
-    Ok(())
+    ide_core::replace::persist(file, path).map_err(|e| {
+        let mut error = IdeError::from(e);
+        error.message = format!("Cannot save the build state {}: {}", path.display(), error.message);
+        error
+    })
 }
 
 /// Whether the generated source roots the model lists still exist: `mvn clean` removes them.
@@ -261,6 +270,7 @@ pub(super) fn maven_step(
         &["-B", "-Dstyle.color=never", maven::LOCAL_REPO_TRACKING_ARG],
         &subdir(root, &top.dir),
     );
+    step.args.extend(top.pom_args().into_iter().flatten().map(str::to_owned));
     step.args.extend(top.options.iter().cloned());
     step.args.push(format!("-Dmaven.ext.class.path={}", jar.display()));
     step.args.push(format!("-Dopenidea.build.output={}", output_root.display()));
@@ -294,12 +304,14 @@ pub(super) fn gradle_step(
     model_file: Option<&Path>,
     tasks: &[String],
 ) -> BuildStep {
+    let [no_cache, no_unsafe_cache] = crate::gradle::NO_CONFIGURATION_CACHE;
     let mut step = gradle_build_step(
         &g.command,
         // The init script configures the evaluated projects, which a configuration cache skips.
-        &["--console=plain", "--no-configuration-cache"],
+        &["--console=plain", no_cache, no_unsafe_cache],
         &subdir(root, &g.dir),
     );
+    step.args.extend(crate::gradle::no_isolated_projects(&step.cwd, &g.env));
     step.args.extend(["--init-script".to_owned(), init.to_string_lossy().into_owned()]);
     step.args.push(format!("-Popenidea.build.output={}", output_root.display()));
     if let Some(file) = model_file {

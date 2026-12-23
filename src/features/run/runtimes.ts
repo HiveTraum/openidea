@@ -9,7 +9,7 @@ import { useProject } from "@/platform/project";
 import { withRunTarget } from "@/platform/runTargetSelection";
 import { call, commands, isTauri } from "@/platform/ipc";
 import { isWindows } from "./jvmTypes";
-import type { LocatedTool, ToolEnv } from "./producers";
+import { projectJavaLauncher, type LocatedTool, type ToolEnv } from "./producers";
 
 const TTL = 60_000;
 
@@ -55,9 +55,16 @@ export async function locateTools(
   const out = new Map<string, LocatedTool | null | undefined>();
   const todo: string[] = [];
   for (const n of names) {
-    const hit = cache.get(`${near}|${n}`);
+    const key = `${near}|${n}`;
+    const hit = cache.get(key);
     if (hit && now - hit.at < TTL) out.set(n, hit.tool);
-    else todo.push(n);
+    else {
+      if (hit) cache.delete(key);
+      todo.push(n);
+    }
+  }
+  if (cache.size > 512) {
+    for (const [key, entry] of cache) if (now - entry.at >= TTL) cache.delete(key);
   }
   if (!todo.length || !isTauri()) return out;
   let found: Map<string, LocatedTool | null | undefined>;
@@ -162,6 +169,11 @@ export async function toolEnv(
     compileDir: compileDir ?? "/tmp/openidea-run",
     macosSysroot,
     windows: isWindows(),
+    // A single Java file runs on the Project JDK, like the project's own launch
+    // configurations; the `java` on the PATH only stands in when none is set.
+    java: names.includes("java")
+      ? projectJavaLauncher(useProject.getState().settings?.languages?.java?.jdk, root, isWindows())
+      : null,
     python: py,
     php: phpInterpreter,
     ...markers,

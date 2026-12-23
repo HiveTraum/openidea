@@ -5,7 +5,7 @@ import { getContext } from "@/platform/context";
 import { lazyComponent } from "@/ui";
 import { registerMenuGroup, registerToolWindow, toolWindowService } from "@/workbench/contributions";
 import { selectionCode } from "./selection";
-import { execute, installConsole } from "./store";
+import { clearOutput, execute, installConsole, toggleShowVariables, useShowVariables } from "./store";
 
 const ID = "pythonConsole";
 
@@ -15,7 +15,7 @@ export function activate(): () => void {
     registerToolWindow({
       id: ID,
       title: "Python Console",
-      icon: "file-python",
+      icon: "toolwindow-python-console",
       anchor: "bottom",
       // Listed under the stripe's "…" until first opened: most projects are not Python ones.
       stripe: "onUse",
@@ -29,6 +29,23 @@ export function activate(): () => void {
         category: "Tools",
         when: "projectOpen",
         run: () => toolWindowService().show(ID, true),
+      },
+      {
+        id: "python.console.clear",
+        title: "Clear Console",
+        category: "Tools",
+        icon: "trash",
+        when: "projectOpen",
+        run: () => clearOutput(),
+      },
+      {
+        id: "python.console.showVariables",
+        title: "Show Variables",
+        category: "Tools",
+        icon: "variable",
+        when: "projectOpen",
+        toggled: () => useShowVariables.getState(),
+        run: () => toggleShowVariables(),
       },
       {
         id: "python.console.executeSelection",

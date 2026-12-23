@@ -11,6 +11,7 @@ import { choosePath } from "@/platform/choosePath";
 import { isTauri } from "@/platform/ipc";
 import { ipcPath } from "@/platform/paths";
 import { runFileRefactoring, type FileRefactorOptions } from "./fileRefactor";
+import { projectFs } from "./fs";
 import {
   isSameOrInside,
   joinPath,
@@ -51,6 +52,8 @@ export type FileRefactorRequest =
       target: string;
       /** The single copied item is a folder. */
       dir?: boolean;
+      /** Non-conflicting name already chosen for a local clipboard item. */
+      initialName?: string;
       /** Save As always opens the copy without changing the remembered Copy option. */
       forceOpenInEditor?: boolean;
       /** Copies into `target` (`name`: the single item's new name); false keeps the dialog open. */
@@ -423,13 +426,50 @@ function MoveDialog({ request }: { request: Extract<FileRefactorRequest, { kind:
 }
 
 const COPY_OPEN_KEY = "openidea.projectTree.copyOpenInEditor";
+const READ_DELAY_MS = 100;
+
+/** Names in `dir`; none for a folder still to create. */
+async function readNames(dir: string): Promise<string[]> {
+  const { listings, root } = useProjectTree.getState();
+  const entries =
+    listings.get(dir) ??
+    (await projectFs(root ?? dir)
+      .readDir(dir)
+      .catch(() => []));
+  return entries.map((e) => e.name);
+}
+
+/** Names in `dir` as the user types it, also when the tree has not listed it; `load` waits for them. */
+function useNamesIn(dir: string): { names: string[]; load: () => Promise<string[]> } {
+  const listing = useProjectTree((s) => s.listings.get(dir));
+  const [read, setRead] = useState<{ dir: string; names: string[] } | null>(null);
+  useEffect(() => {
+    if (listing) return;
+    let alive = true;
+    const timer = setTimeout(() => {
+      void readNames(dir).then((names) => alive && setRead({ dir, names }));
+    }, READ_DELAY_MS);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [dir, listing]);
+  const load = async () => {
+    const names = await readNames(dir);
+    setRead({ dir, names });
+    return names;
+  };
+  if (listing) return { names: listing.map((e) => e.name), load };
+  return { names: read?.dir === dir ? read.names : [], load };
+}
 
 function CopyDialog({ request }: { request: Extract<FileRefactorRequest, { kind: "copy" }> }) {
   const destination = useDestination(request.target);
   const { dest, browsing, browseError } = destination;
   const single = request.paths.length === 1 ? request.paths[0]! : null;
-  const listing = useProjectTree((s) => s.listings.get(dest));
+  const taken = useNamesIn(dest);
   const [name, setName] = useState(() => {
+    if (request.initialName) return request.initialName;
     const own = single ? nameOf(single) : "";
     const taken = new Set((useProjectTree.getState().listings.get(request.target) ?? []).map((e) => fold(e.name)));
     return single ? uniqueName(own, (n) => taken.has(fold(n)), !!request.dir) : "";
@@ -453,12 +493,11 @@ function CopyDialog({ request }: { request: Extract<FileRefactorRequest, { kind:
     // Only on open.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  const siblings = (listing ?? []).map((e) => e.name);
+  const nameError = (siblings: string[]) =>
+    single ? validateName(name, { siblings, caseInsensitive, windows: hostOs() === "windows" }).error : null;
   const error = request.paths.some((p) => isSameOrInside(dest, p) && dest !== parentOf(p))
     ? "Cannot copy a folder into itself"
-    : single
-      ? validateName(name, { siblings, caseInsensitive, windows: hostOs() === "windows" }).error
-      : null;
+    : nameError(taken.names);
   const sourceName = single ? nameOf(single) : null;
   const count = request.paths.length;
   const subject = sourceName
@@ -476,6 +515,10 @@ function CopyDialog({ request }: { request: Extract<FileRefactorRequest, { kind:
       }
     }
     setBusy(true);
+    if (nameError(await taken.load())) {
+      setBusy(false);
+      return;
+    }
     const ok = await request.copy(dest, single ? name : null, openInEditor && !request.dir);
     setBusy(false);
     if (ok) closeFileRefactorDialog();
@@ -510,6 +553,8 @@ function CopyDialog({ request }: { request: Extract<FileRefactorRequest, { kind:
         }}
       >
         <div className={styles.subject}>{subject}</div>
+        {/* OK is outside the form. Enter needs a submit target when both fields are present. */}
+        <button type="submit" hidden disabled={busy || browsing || !!error} />
         <div className={styles.copyFields}>
           {single && (
             <>

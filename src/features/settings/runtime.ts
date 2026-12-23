@@ -9,40 +9,64 @@
  * through `settingsChanged`, which re-reads the effective settings.
  */
 import { LOCALES } from "@/platform/i18n";
+import { registerActions } from "@/platform/actions";
 import { installMonoStack } from "@/platform/fonts";
 import { isTauri, onIdeEvent } from "@/platform/ipc";
 import { applyKeymapSettings } from "@/platform/keymap";
 import { loadSettings, useProject } from "@/platform/project";
+import { quickListToAction, type QuickListValid } from "./quickLists";
+import { contributedThemeAppearance, useContributedThemes } from "@/platform/themes";
+import { currentThemeChoice, useThemeOverride } from "@/workbench/theme";
 import {
   applyAppearanceOptions,
+  applyThemeAppearance,
   applyLigatures,
   installAltDragGuard,
   installIconFont,
   installIdleSave,
+  installLinterOnTheFly,
 } from "./appearanceRuntime";
 import { maybeWarnSystemHotkeys } from "./keymap/systemHotkeys";
 import { validateSettings } from "./model/schema";
 
-export function applyRuntimeSettings(raw: unknown, root: HTMLElement = document.documentElement): void {
+export function applyRuntimeSettings(
+  raw: unknown,
+  root: HTMLElement = document.documentElement,
+  opts: { probeSystemHotkeys?: boolean } = {},
+): void {
   const s = validateSettings(raw);
   applyKeymapSettings(s.keymap, s.keymapOverrides, s.customKeymaps);
   // The keymap just took effect: probe it once for OS-grabbed shortcuts.
-  void maybeWarnSystemHotkeys();
+  if (opts.probeSystemHotkeys) void maybeWarnSystemHotkeys();
 
-  applyAppearanceOptions(s, root);
+  applyAppearanceOptions(s, root, contributedThemeAppearance(currentThemeChoice()));
   applyLigatures(raw, root);
 
   root.lang = LOCALES[s.appearance.locale].tag;
 }
 
 /** Subscribes to settings changes; returns the unsubscribe function. */
-export function trackRuntimeSettings(): () => void {
+export function trackRuntimeSettings(
+  opts: { probeSystemHotkeys?: boolean; registerQuickLists?: boolean } = {},
+): () => void {
   let last: unknown = undefined;
+  let disposeQuickLists = () => {};
+  let lastQuickListsKey = "";
+  const shouldRegisterQuickLists = opts.registerQuickLists !== false;
+  const syncQuickLists = (lists: readonly QuickListValid[]) => {
+    if (!shouldRegisterQuickLists) return;
+    const key = JSON.stringify(lists);
+    if (key === lastQuickListsKey) return;
+    lastQuickListsKey = key;
+    disposeQuickLists();
+    disposeQuickLists = lists.length ? registerActions(lists.map(quickListToAction)) : () => {};
+  };
   const run = (settings: unknown) => {
     if (!settings || settings === last) return;
     last = settings;
     try {
-      applyRuntimeSettings(settings);
+      applyRuntimeSettings(settings, document.documentElement, opts);
+      syncQuickLists(validateSettings(settings).quickLists);
     } catch (e) {
       console.error("applying settings failed", e);
     }
@@ -57,6 +81,13 @@ export function trackRuntimeSettings(): () => void {
   let reload: ReturnType<typeof setTimeout> | undefined;
   const unsubs = [
     useProject.subscribe((s) => run(s.settings)),
+    // A theme's glass and image apply while the user keeps them: follow the theme in effect and its plugin.
+    ...[useContributedThemes, useThemeOverride].map((store) =>
+      store.subscribe(() => {
+        if (useProject.getState().settings)
+          applyThemeAppearance(current(), contributedThemeAppearance(currentThemeChoice()));
+      }),
+    ),
     // One Apply writes several keys: re-read once.
     onIdeEvent("settingsChanged", () => {
       clearTimeout(reload);
@@ -65,6 +96,10 @@ export function trackRuntimeSettings(): () => void {
     () => clearTimeout(reload),
     installAltDragGuard(() => current().appearance.dndWithAltOnly),
     installIdleSave(() => ({ enabled: current().general.saveOnIdle, seconds: current().general.idleSeconds })),
+    installLinterOnTheFly(() => {
+      const rust = current().languages.rust;
+      return rust.checkOnSave && rust.checkOnTheFly;
+    }),
     installIconFont(),
   ];
   installMonoStack();
@@ -72,5 +107,8 @@ export function trackRuntimeSettings(): () => void {
   if (isTauri() && !useProject.getState().settings) {
     loadSettings().catch((e) => console.warn("cannot load settings", e));
   }
-  return () => unsubs.forEach((u) => u());
+  return () => {
+    disposeQuickLists();
+    unsubs.forEach((u) => u());
+  };
 }

@@ -60,6 +60,11 @@ export interface TabItem {
   tooltip?: string;
   /** Trailing content (counts, badges). */
   trailing?: ReactNode;
+  /**
+   * Replaces the label while the tab is being renamed. Rendered outside the tab
+   * button so the field is not nested in it.
+   */
+  editor?: ReactNode;
 }
 
 /**
@@ -73,7 +78,7 @@ export interface TabsDnd {
   onDrop: (payload: string, index: number) => void;
   /** Extra drag payloads accepted onto this strip (shown with the cross-strip insertion line). */
   accepts?: (data: DragData) => boolean;
-  onExternalDrop?: (data: DragData, index: number) => void;
+  onExternalDrop?: (data: DragData, index: number, x?: number, y?: number) => void;
   /**
    * A dragged tab released with no accepting target (the pointer left the
    * window): the editor uses it to detach the tab into a new window. Gets the
@@ -116,6 +121,10 @@ function previewOrder(ids: readonly string[], id: string, index: number): Map<st
 export interface TabStripHandle {
   closeSelected(): boolean;
   togglePinSelected(): boolean;
+  /** Selects the tab after (1) or before (-1) the selected one, wrapping; false with fewer than two tabs. */
+  selectAdjacent?(delta: 1 | -1): boolean;
+  /** Whether `selectAdjacent` has another tab to select. */
+  canSelectAdjacent?(): boolean;
 }
 
 /**
@@ -197,7 +206,7 @@ export function Tabs({
   const protectPinned = variant !== "editor" && !!onTogglePin;
   const given = useGivenTx();
   const scrollRef = useRef<HTMLDivElement>(null);
-  const tabRefs = useRef(new Map<string, HTMLButtonElement>());
+  const tabRefs = useRef(new Map<string, HTMLElement>());
   const middlePressedTab = useRef<HTMLDivElement | null>(null);
   const [overflow, setOverflow] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -207,9 +216,9 @@ export function Tabs({
   const [dragging, setDragging] = useState<string | null>(null);
 
   const register = useContext(TabStripRegistry);
-  const latest = useRef({ items, activeId, onClose, onTogglePin, protectPinned });
+  const latest = useRef({ items, activeId, onSelect, onClose, onTogglePin, protectPinned });
   useLayoutEffect(() => {
-    latest.current = { items, activeId, onClose, onTogglePin, protectPinned };
+    latest.current = { items, activeId, onSelect, onClose, onTogglePin, protectPinned };
   });
   useEffect(
     () =>
@@ -225,6 +234,14 @@ export function Tabs({
           const { items, activeId, onTogglePin } = latest.current;
           if (!onTogglePin || !items.some((it) => it.id === activeId)) return false;
           onTogglePin(activeId!);
+          return true;
+        },
+        canSelectAdjacent: () => latest.current.items.length > 1,
+        selectAdjacent: (delta) => {
+          const { items, activeId, onSelect } = latest.current;
+          if (items.length < 2) return false;
+          const at = items.findIndex((it) => it.id === activeId);
+          onSelect(items[(at + delta + items.length) % items.length]!.id);
           return true;
         },
       }),
@@ -264,7 +281,7 @@ export function Tabs({
         const current = dropState.current.dnd;
         const at = indexAt(x, y);
         if (data.type === current?.type) current.onDrop(data.payload, at);
-        else current?.onExternalDrop?.(data, at);
+        else current?.onExternalDrop?.(data, at, x, y);
       },
     });
   }, [dndType]);
@@ -452,7 +469,7 @@ export function Tabs({
                 } as CSSProperties
               }
               onPointerDown={
-                dnd
+                dnd && !item.editor
                   ? (e) => {
                       if ((closeOnShiftClick && e.shiftKey) || (e.target as Element).closest("[data-tab-close]"))
                         return;
@@ -507,46 +524,66 @@ export function Tabs({
               }}
               onContextMenu={onContextMenu ? (e) => onContextMenu(item.id, e) : undefined}
             >
-              <button
-                ref={(el) => {
-                  if (el) tabRefs.current.set(item.id, el);
-                  else tabRefs.current.delete(item.id);
-                }}
-                type="button"
-                role="tab"
-                id={panelIdPrefix ? `${panelIdPrefix}-tab-${item.id}` : undefined}
-                aria-controls={panelIdPrefix ? `${panelIdPrefix}-panel-${item.id}` : undefined}
-                aria-selected={selected}
-                aria-label={pinned && variant === "editor" && item.text ? `${item.text} ${tx("Pinned")}` : undefined}
-                tabIndex={selected || (!activeId && index === 0) ? 0 : -1}
-                className={clsx(styles.tabButton, item.dimmed && styles.dimmed)}
-                style={item.color ? { color: item.color } : undefined}
-                onMouseDown={keepFocusOnClick ? (e) => e.preventDefault() : undefined}
-                onClick={(e) => {
-                  // Shift+click is mouse-only: a keyboard Enter with Shift held still selects.
-                  if (closeOnShiftClick && e.shiftKey && e.detail > 0 && closable) {
-                    e.preventDefault();
-                    onClose!(item.id);
-                    return;
-                  }
-                  onSelect(item.id);
-                  // Revealing on every click: re-selecting the active tab doesn't change
-                  // `activeId`, so the reveal effect wouldn't re-run (#1740).
-                  revealTab(item.id);
-                }}
-                onDoubleClick={onDoubleClick ? () => onDoubleClick(item.id) : undefined}
-                onKeyDown={(e) => onKeyDown(e, index, item)}
-                {...tooltipAttrs(given(item.tooltip), undefined, true)}
-              >
-                {item.icon && <Icon name={item.icon} size={14} className={styles.tabIcon} />}
-                <span className={clsx(styles.tabLabel, item.italic && styles.italic, item.error && styles.error)}>
-                  {typeof item.label === "string" && !item.verbatim ? <Given>{item.label}</Given> : item.label}
-                </span>
-                {item.trailing}
-                {item.modified && !showClose && !pinModified && (
-                  <span className={styles.modified} aria-label={tx("Modified")} />
-                )}
-              </button>
+              {item.editor ? (
+                <div
+                  ref={(el) => {
+                    if (el) tabRefs.current.set(item.id, el);
+                    else tabRefs.current.delete(item.id);
+                  }}
+                  role="tab"
+                  id={panelIdPrefix ? `${panelIdPrefix}-tab-${item.id}` : undefined}
+                  aria-controls={panelIdPrefix ? `${panelIdPrefix}-panel-${item.id}` : undefined}
+                  aria-selected={selected}
+                  tabIndex={-1}
+                  className={clsx(styles.tabButton, item.dimmed && styles.dimmed)}
+                  style={item.color ? { color: item.color } : undefined}
+                >
+                  {item.icon && <Icon name={item.icon} size={14} className={styles.tabIcon} />}
+                  {item.editor}
+                  {item.trailing}
+                </div>
+              ) : (
+                <button
+                  ref={(el) => {
+                    if (el) tabRefs.current.set(item.id, el);
+                    else tabRefs.current.delete(item.id);
+                  }}
+                  type="button"
+                  role="tab"
+                  id={panelIdPrefix ? `${panelIdPrefix}-tab-${item.id}` : undefined}
+                  aria-controls={panelIdPrefix ? `${panelIdPrefix}-panel-${item.id}` : undefined}
+                  aria-selected={selected}
+                  aria-label={pinned && variant === "editor" && item.text ? `${item.text} ${tx("Pinned")}` : undefined}
+                  tabIndex={selected || (!activeId && index === 0) ? 0 : -1}
+                  className={clsx(styles.tabButton, item.dimmed && styles.dimmed)}
+                  style={item.color ? { color: item.color } : undefined}
+                  onMouseDown={keepFocusOnClick ? (e) => e.preventDefault() : undefined}
+                  onClick={(e) => {
+                    // Shift+click is mouse-only: a keyboard Enter with Shift held still selects.
+                    if (closeOnShiftClick && e.shiftKey && e.detail > 0 && closable) {
+                      e.preventDefault();
+                      onClose!(item.id);
+                      return;
+                    }
+                    onSelect(item.id);
+                    // Revealing on every click: re-selecting the active tab doesn't change
+                    // `activeId`, so the reveal effect wouldn't re-run (#1740).
+                    revealTab(item.id);
+                  }}
+                  onDoubleClick={onDoubleClick ? () => onDoubleClick(item.id) : undefined}
+                  onKeyDown={(e) => onKeyDown(e, index, item)}
+                  {...tooltipAttrs(given(item.tooltip), undefined, true)}
+                >
+                  {item.icon && <Icon name={item.icon} size={14} className={styles.tabIcon} />}
+                  <span className={clsx(styles.tabLabel, item.italic && styles.italic, item.error && styles.error)}>
+                    {typeof item.label === "string" && !item.verbatim ? <Given>{item.label}</Given> : item.label}
+                  </span>
+                  {item.trailing}
+                  {item.modified && !showClose && !pinModified && (
+                    <span className={styles.modified} aria-label={tx("Modified")} />
+                  )}
+                </button>
+              )}
               {pinned && (
                 <span className={styles.closeSlot} data-tab-close>
                   <IconButton

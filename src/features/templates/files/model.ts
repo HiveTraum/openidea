@@ -10,7 +10,7 @@
  * or code template (indented like the directive; a line whose include is
  * empty disappears).
  */
-import { formatDate, pascalCase, snakeCase, kebabCase } from "../live/model";
+import { formatDate, isPascalName, pascalCase, snakeCase, kebabCase } from "../live/model";
 import { BUILTIN_CODE_TEMPLATES, BUILTIN_INCLUDES } from "./builtins";
 
 import type { FileTemplate, FileTemplateKind, NameStyle } from "@/platform/fileTemplates";
@@ -82,7 +82,7 @@ export function styleName(name: string, style: NameStyle): string {
     case "snake":
       return snakeCase(name) || name;
     case "pascal":
-      return /^[A-Z][A-Za-z0-9]*$/.test(name) ? name : pascalCase(name) || name;
+      return isPascalName(name) ? name : pascalCase(name) || name;
     case "kebab":
       return kebabCase(name) || name;
     default:
@@ -98,6 +98,8 @@ export interface PlannedFile {
   /** `$NAME$` value. */
   name: string;
   fileName: string;
+  /** Directory containing the module, before adding its own subdirectory for mod.rs. */
+  rustParentDir?: string;
 }
 
 /**
@@ -106,9 +108,10 @@ export interface PlannedFile {
  * template's naming style.
  */
 export function planFile(
-  t: Pick<FileTemplate, "extension" | "nameStyle" | "dottedPackages" | "fileName">,
+  t: Pick<FileTemplate, "id" | "extension" | "nameStyle" | "dottedPackages" | "fileName">,
   directory: string,
   input: string,
+  kindId?: string,
 ): PlannedFile | null {
   if (t.fileName !== undefined) {
     const fileName = t.fileName;
@@ -141,6 +144,11 @@ export function planFile(
   const name = styleName(last, t.nameStyle);
   if (!name || /[<>:"|?*]/.test(name)) return null;
   const dir = [directory.replace(/\/+$/, ""), ...parts].join("/");
+  if (t.id === "rust" && ext === ".rs" && (kindId === "module" || kindId === "module-dir")) {
+    const folder = kindId === "module-dir" ? `${dir}/${name}` : dir;
+    const fileName = kindId === "module-dir" ? "mod.rs" : name + ext;
+    return { path: `${folder}/${fileName}`, directory: folder, name, fileName, rustParentDir: dir };
+  }
   const fileName = name + ext;
   return { path: `${dir}/${fileName}`, directory: dir, name, fileName };
 }

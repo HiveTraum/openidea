@@ -2,8 +2,10 @@
  * SQL tokens for completion and resolution: words, quoted identifiers, string
  * literals, numbers and punctuation, with comments and whitespace dropped.
  * Dialect-aware (MySQL backticks / `#` comments / backslash escapes,
- * PostgreSQL dollar quoting / nested comments, Snowflake `$$` strings / `//` comments / stages /
- * variant paths). Offsets are UTF-16, like the editor's.
+ * PostgreSQL dollar quoting / `E''` strings / nested comments, SQL Server and SQLite `[names]`,
+ * Snowflake `$$` strings / `//` comments / stages / variant paths). Offsets are UTF-16, like the
+ * editor's. Literals and comments end where `split.rs` of ide-db ends them: the unsafe-statement
+ * check reads the statements it cuts.
  */
 import { sqlWordUpper, type SqlDriver } from "./dialect";
 
@@ -32,6 +34,9 @@ const STAGE_START = /[\p{L}_~%"]/u;
 const STAGE_END = /[\s(),;']/;
 const PATH_OWNER = /[\p{L}\p{N}_$)\]"']/u;
 const TWO_CHAR = new Set(["::", "<=", ">=", "<>", "!=", "||", "->", "=>", ":="]);
+const POSTGRES_TWO_CHAR = new Set(["&&", "@>", "<@", "?|", "?&"]);
+
+const ORACLE_QUOTE_PAIRS: Record<string, string> = { "[": "]", "(": ")", "{": "}", "<": ">" };
 
 function blockCommentEnd(text: string, from: number, nested: boolean): number {
   const end = text.indexOf("*/", from);
@@ -52,11 +57,17 @@ function blockCommentEnd(text: string, from: number, nested: boolean): number {
   return -1;
 }
 
+/** What must follow `--` for MySQL to read a comment. */
+const blankOrControl = (c: string | undefined) => c === undefined || c <= " " || c === "\x7f";
+
 export function lex(text: string, driver: SqlDriver = "sqlite"): Lexed {
   const mysql = driver === "mysql";
   const clickhouse = driver === "clickhouse";
   const snowflake = driver === "snowflake";
   const duckdb = driver === "duckdb";
+  const postgres = driver === "postgres";
+  const sqlite = driver === "sqlite";
+  const sqlServer = driver === "sqlServer";
   const tokens: Token[] = [];
   const comments: Lexed["comments"] = [];
   const n = text.length;
@@ -92,17 +103,21 @@ export function lex(text: string, driver: SqlDriver = "sqlite"): Lexed {
     const next = text[i + 1];
     if (c === " " || c === "\t" || c === "\n" || c === "\r") {
       i++;
-    } else if ((c === "-" && next === "-") || (c === "#" && mysql) || (c === "/" && next === "/" && snowflake)) {
+    } else if (
+      (c === "-" && next === "-" && (!mysql || blankOrControl(text[i + 2]))) ||
+      (c === "#" && mysql) ||
+      (c === "/" && next === "/" && snowflake)
+    ) {
       const end = text.indexOf("\n", i);
       const to = end < 0 ? n : end;
       comments.push({ from: i, to, open: true });
       i = to;
     } else if (c === "/" && next === "*") {
-      const end = blockCommentEnd(text, i + 2, driver === "postgres" || duckdb);
+      const end = blockCommentEnd(text, i + 2, postgres || sqlServer || duckdb);
       const to = end < 0 ? n : end + 2;
       comments.push({ from: i, to, open: end < 0 });
       i = to;
-    } else if (duckdb && (c === "E" || c === "e") && next === "'") {
+    } else if ((postgres || duckdb) && (c === "E" || c === "e") && next === "'") {
       const to = quoted(i + 1, "'", true);
       push("string", i, to);
       i = to;
@@ -111,14 +126,19 @@ export function lex(text: string, driver: SqlDriver = "sqlite"): Lexed {
       push("string", i, to);
       i = to;
     } else if (c === '"') {
-      const to = quoted(i, '"', clickhouse);
+      const to = quoted(i, '"', mysql || clickhouse);
       push(mysql ? "string" : "quoted", i, to);
       i = to;
-    } else if (c === "`" && (mysql || clickhouse)) {
+    } else if (c === "`" && (mysql || clickhouse || sqlite)) {
       const to = quoted(i, "`", clickhouse);
       push("quoted", i, to);
       i = to;
-    } else if (c === "$" && (driver === "postgres" || duckdb)) {
+    } else if (c === "[" && (sqlite || sqlServer) && text.includes("]", i)) {
+      // An unclosed bracket (a name being typed) must not swallow the rest of the text.
+      const to = sqlServer ? quoted(i, "]", false) : text.indexOf("]", i) + 1;
+      push("quoted", i, to);
+      i = to;
+    } else if (c === "$" && (postgres || duckdb)) {
       const m = /^\$([\p{L}_][\p{L}\p{N}_]*)?\$/u.exec(text.slice(i, i + 64));
       if (m) {
         const tag = m[0];
@@ -159,7 +179,12 @@ export function lex(text: string, driver: SqlDriver = "sqlite"): Lexed {
     } else if (WORD_START.test(c)) {
       let j = i + 1;
       while (j < n && WORD_PART.test(text[j]!)) j++;
-      if (snowflake && text.startsWith("://", j)) {
+      const delim = text[j + 1];
+      if (driver === "oracle" && text[j] === "'" && delim && !/\s/.test(delim) && /^n?q$/i.test(text.slice(i, j))) {
+        const close = text.indexOf((ORACLE_QUOTE_PAIRS[delim] ?? delim) + "'", j + 2);
+        j = close < 0 ? n : close + 2;
+        push("string", i, j);
+      } else if (snowflake && text.startsWith("://", j)) {
         // A location of PUT / GET (`file:///tmp/data.csv`): one token, and its `//` no comment.
         while (j < n && !STAGE_END.test(text[j]!)) j++;
         push("param", i, j);
@@ -179,7 +204,8 @@ export function lex(text: string, driver: SqlDriver = "sqlite"): Lexed {
       i = j;
     } else {
       const two = text.slice(i, i + 2);
-      const len = two === "->" && text[i + 2] === ">" ? 3 : TWO_CHAR.has(two) || (duckdb && two === "//") ? 2 : 1;
+      const pair = TWO_CHAR.has(two) || (postgres && POSTGRES_TWO_CHAR.has(two)) || (duckdb && two === "//");
+      const len = two === "->" && text[i + 2] === ">" ? 3 : pair ? 2 : 1;
       push("punct", i, i + len);
       i += len;
     }
@@ -187,13 +213,28 @@ export function lex(text: string, driver: SqlDriver = "sqlite"): Lexed {
   return { tokens, comments };
 }
 
-/** Whether `pos` lies inside a string literal, quoted identifier or comment (not at its edge). */
-export function inLiteral(lexed: Lexed, pos: number): "string" | "quoted" | "comment" | null {
-  for (const c of lexed.comments) if (pos > c.from && (pos < c.to || (c.open && pos === c.to))) return "comment";
-  for (const t of lexed.tokens) {
-    if (t.from >= pos) break;
-    if ((t.kind === "string" || t.kind === "quoted") && pos > t.from && (pos < t.to || !closed(t))) return t.kind;
+/** Last item in a sorted `from`-ordered array with `item.from < pos`, or `undefined`. */
+function lastBefore<T extends { from: number }>(items: readonly T[], pos: number): T | undefined {
+  let lo = 0;
+  let hi = items.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (items[mid]!.from < pos) lo = mid + 1;
+    else hi = mid;
   }
+  return lo > 0 ? items[lo - 1] : undefined;
+}
+
+/**
+ * Whether `pos` lies inside a string literal, quoted identifier or comment (not at its edge).
+ * Not inside `[name]`: names are completed there.
+ */
+export function inLiteral(lexed: Lexed, pos: number): "string" | "quoted" | "comment" | null {
+  const c = lastBefore(lexed.comments, pos);
+  if (c && (pos < c.to || (c.open && pos === c.to))) return "comment";
+  const t = lastBefore(lexed.tokens, pos);
+  if (t && t.text[0] !== "[" && (t.kind === "string" || t.kind === "quoted") && (pos < t.to || !closed(t)))
+    return t.kind;
   return null;
 }
 
@@ -213,7 +254,7 @@ function closed(t: Token): boolean {
 export function identName(t: Token): string {
   if (t.kind !== "quoted") return t.text;
   if (t.value !== undefined) return t.value;
-  const q = t.text[0]!;
+  const q = t.text[0] === "[" ? "]" : t.text[0]!;
   const body = t.text.endsWith(q) && t.text.length > 1 ? t.text.slice(1, -1) : t.text.slice(1);
   return body.split(q + q).join(q);
 }

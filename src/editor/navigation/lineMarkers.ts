@@ -6,8 +6,8 @@
  */
 import type { Location, OutlineItem, Range, SymbolKind } from "@/platform/ipc";
 import { tx } from "@/platform/i18n";
-import { targetLabel } from "@/editor/lsp/files";
-import { baseName, type SuperMethod } from "./structureNav";
+import { phpTypeName, targetLabel } from "@/editor/lsp/files";
+import { baseName, outlineSignature, type SuperMethod } from "./structureNav";
 
 export type MarkerKind = "implemented" | "overridden" | "implementing" | "overriding";
 
@@ -22,7 +22,10 @@ export const MARKER_ICONS: Record<MarkerKind, string> = {
 };
 
 export interface MarkerCandidate {
-  /** Outline name (`eat(String)` with jdtls), matched against supertypes' members. */
+  /**
+   * Outline signature, matched against supertypes' members: `eat(String)` (jdtls names it so),
+   * or `eat(String)` from `eat` + `(String s): void` (java-analyzer puts the parameters in `detail`).
+   */
   symbol: string;
   /** Bare name for titles. */
   name: string;
@@ -34,6 +37,10 @@ export interface MarkerCandidate {
   abstract: boolean;
   /** Can have implementations / overriders (asked with an implementation request). */
   inheritable: boolean;
+  /** Indexed library methods are queried only for the visible gutter. */
+  viewportInheritors?: boolean;
+  /** An interface or trait: its subtypes implement it rather than inherit from it. */
+  interface?: boolean;
   /** Can implement / override a supertype's method (looked up in the type hierarchy). */
   overriding: boolean;
   /** Identifier position of the enclosing type (methods). */
@@ -177,6 +184,7 @@ export function markerCandidates(
           method: false,
           abstract: ABSTRACT_TYPES.has(it.kind) || ABSTRACT.test(p),
           inheritable: !NOT_INHERITABLE.test(p),
+          interface: ABSTRACT_TYPES.has(it.kind),
           overriding: false,
           owner: null,
         });
@@ -190,7 +198,7 @@ export function markerCandidates(
         // Rust: a trait method is required unless it has a body (`fn f(&self);`).
         const rust = options.rustTraits === true;
         out.push({
-          symbol: it.name,
+          symbol: outlineSignature(it),
           name: baseName(it.name),
           line: at.line,
           col: at.col,
@@ -375,7 +383,9 @@ export function enclosingTypeName(lines: readonly string[] | null | undefined, t
 /** Display name of a target: the type itself for type markers, the type around it for methods. */
 export function targetName(lines: readonly string[] | null | undefined, target: Location, method: boolean): string {
   if (!method) {
-    const name = targetLabel(lines?.[target.range.start.line] ?? "", target.range.start.col);
+    const { line, col } = target.range.start;
+    const text = lines?.[line] ?? "";
+    const name = phpTypeName(target.path, text, col) ?? targetLabel(text, col);
     if (name) return name;
   }
   return enclosingTypeName(lines, target);
@@ -383,7 +393,7 @@ export function targetName(lines: readonly string[] | null | undefined, target: 
 
 const MAX_NAMES = 8;
 
-function nameList(names: readonly string[]): string {
+export function nameList(names: readonly string[]): string {
   const unique = [...new Set(names)].sort((a, b) => a.localeCompare(b));
   const shown = unique.slice(0, MAX_NAMES).join(", ");
   return unique.length > MAX_NAMES ? tx`${shown} and ${unique.length - MAX_NAMES} more` : shown;

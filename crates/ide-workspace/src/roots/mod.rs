@@ -15,6 +15,7 @@ mod maven;
 pub use detect::{PYTHON_FILES, affects_roots, detect};
 pub use java::unmanaged_java_source_paths;
 
+use ide_core::IpcPath;
 use ide_core::settings::ProjectStructureSettings;
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -47,6 +48,14 @@ pub struct SourceFolder {
     pub detected_from: Option<String>,
 }
 
+impl SourceFolder {
+    /// Whether this root is an auto-detected excluded linked Git worktree.
+    pub fn is_detected_worktree(&self) -> bool {
+        self.kind == RootKind::Excluded
+            && self.detected_from.as_deref().is_some_and(|from| from == ".git" || from.ends_with("/.git"))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectRoots {
@@ -54,6 +63,9 @@ pub struct ProjectRoots {
     pub roots: Vec<SourceFolder>,
     /// Every auto-detected root, including ones the user overrode or unmarked.
     pub detected: Vec<SourceFolder>,
+    /// Folders of the Maven modules linked from outside the project (absolute), whose roots are in
+    /// `detected` too. Only the `project_roots` command fills them in.
+    pub linked_modules: Vec<IpcPath>,
 }
 
 /// `/`-separated, no leading `./` or `/`, no trailing `/` (mirrors the UI's `normalizeFolder`).
@@ -93,7 +105,7 @@ impl ProjectRoots {
             }
         }
         roots.sort_by(|a, b| a.path.cmp(&b.path));
-        Self { roots, detected }
+        Self { roots, detected, linked_modules: Vec::new() }
     }
 
     /// The innermost root containing `rel` (a project-relative path).

@@ -1,4 +1,5 @@
-//! Maven profiles for the Java language server. jdtls (m2e) has no setting for the
+//! Maven profiles for the Java language servers. java-analyzer takes them as `mvn -P` does
+//! (`maven.profiles`). jdtls (m2e) has no setting for the
 //! profiles a project is imported with; it takes them from `<activeProfiles>` of the
 //! user `settings.xml`. The profiles chosen in the Maven tool window are therefore
 //! passed as a copy of the user's settings with those profiles activated.
@@ -31,6 +32,23 @@ pub fn configure_jdtls(cfg: &mut LanguageServerConfig, root: &Path, s: &Settings
     }
 }
 
+/// Passes the same profiles to java-analyzer, `!id` entries included. Through `settings`, so a
+/// running server re-imports instead of restarting. Servers without the option ignore it.
+pub fn configure_java_analyzer(cfg: &mut LanguageServerConfig, s: &Settings, profiles: &[String]) {
+    if cfg.name != "java-analyzer" {
+        return;
+    }
+    let profiles = s.languages.java.maven.profiles(profiles);
+    if profiles.is_empty() {
+        return;
+    }
+    let layer = json!({ "maven": { "profiles": profiles } });
+    match &mut cfg.settings {
+        Some(settings) => merge(settings, layer),
+        None => cfg.settings = Some(layer),
+    }
+}
+
 /// The Maven tool window's offline mode of the last sync, for jdtls (m2e) too: without it the
 /// import keeps downloading from the repositories while `mvn` runs with `-o`.
 pub fn configure_offline(cfg: &mut LanguageServerConfig, offline: bool) {
@@ -44,9 +62,10 @@ pub fn configure_offline(cfg: &mut LanguageServerConfig, offline: bool) {
     }
 }
 
-/// The user settings m2e reads (Settings › Maven, else `~/.m2/settings.xml`, with the
-/// configured local repository) with `active` added to `<activeProfiles>`. Named after its
-/// content: m2e reloads a settings file only when the configured path changes.
+/// The user settings m2e reads (Settings › Maven, else the one `.mvn/maven.config` names, else
+/// `~/.m2/settings.xml`, with the configured local repository) with `active` added to
+/// `<activeProfiles>`. Named after its content: m2e reloads a settings file only when the
+/// configured path changes.
 fn write_settings(root: &Path, s: &Settings, active: &[&str], dir: &Path) -> Option<PathBuf> {
     let (_, base) = crate::apply::m2e_user_settings(root, s, &crate::home_dir().unwrap_or_default());
     let Some(text) = with_active_profiles(&base, active) else {
@@ -207,13 +226,14 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut s = Settings::default();
         s.languages.java.maven.user_settings = "config files/settings.xml".into();
-        s.languages.java.maven.active_profiles = " a, c, !d, a ".into();
+        s.languages.java.maven.active_profiles = " +a, +c, !d, a ".into();
         std::fs::create_dir_all(tmp.path().join("config files")).unwrap();
         std::fs::write(tmp.path().join("config files/settings.xml"), "<settings><mirrors/></settings>").unwrap();
         let mut cfg = jdtls();
         configure_jdtls(&mut cfg, tmp.path(), &s, &["b".into(), "!c".into(), "d".into()], &tmp.path().join("cache"));
         let text = std::fs::read_to_string(user_settings(&cfg).unwrap()).unwrap();
         assert!(text.contains("<mirrors/>"));
+        assert!(!text.contains("<activeProfile>+"), "{text}");
         assert_eq!(text.matches("<activeProfile>a</activeProfile>").count(), 1);
         assert!(text.contains("<activeProfile>b</activeProfile>"));
         assert!(!text.contains("<activeProfile>c</activeProfile>"));
@@ -224,6 +244,23 @@ mod tests {
         let text = std::fs::read_to_string(user_settings(&cfg).unwrap()).unwrap();
         assert!(text.contains("<activeProfile>a</activeProfile>"));
         assert!(text.contains("<activeProfile>c</activeProfile>"));
+    }
+
+    #[test]
+    fn java_analyzer_takes_the_selected_profiles_as_maven_does() {
+        let mut s = Settings::default();
+        s.languages.java.maven.active_profiles = "a".into();
+        let mut cfg: LanguageServerConfig =
+            serde_json::from_value(json!({ "name": "java-analyzer", "command": "java-analyzer" })).unwrap();
+        cfg.settings = Some(json!({ "maven": { "useCli": false } }));
+        configure_java_analyzer(&mut cfg, &s, &["test".into(), "!dev".into()]);
+        assert_eq!(cfg.settings.unwrap(), json!({ "maven": { "useCli": false, "profiles": ["a", "test", "!dev"] } }));
+
+        // Nothing selected leaves the option out: the server goes back to its default.
+        let mut cfg = LanguageServerConfig { settings: None, ..jdtls() };
+        cfg.name = "java-analyzer".into();
+        configure_java_analyzer(&mut cfg, &Settings::default(), &[]);
+        assert_eq!(cfg.settings, None);
     }
 
     #[test]

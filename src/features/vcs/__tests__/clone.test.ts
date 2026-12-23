@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cloneDirName, joinPath, parseCloneDepth, validateClone } from "../clone";
+import { cloneDirName, httpsCloneUrl, isSshAccessError, joinPath, parseCloneDepth, validateClone } from "../clone";
 import { outgoingQuery } from "../remoteUi";
 
 describe("cloneDirName", () => {
@@ -29,6 +29,12 @@ describe("joinPath / validateClone", () => {
     expect(validateClone("https://h/r", "rel/dir")).toMatch(/absolute/);
     expect(validateClone("https://h/r", "/abs/r")).toBeNull();
   });
+  it("accepts UNC directories as the Windows picker writes them", () => {
+    expect(validateClone("https://h/r", "\\\\wsl.localhost\\Ubuntu\\opt\\apps\\code")).toBeNull();
+    expect(validateClone("https://h/r", "\\\\server\\share\\dev")).toBeNull();
+    expect(validateClone("https://h/r", "//wsl.localhost/Ubuntu/opt/apps/code")).toBeNull();
+    expect(validateClone("https://h/r", "C:\\dev")).toBeNull();
+  });
 });
 
 describe("parseCloneDepth", () => {
@@ -44,7 +50,34 @@ describe("parseCloneDepth", () => {
 
 describe("outgoingQuery", () => {
   it("uses the upstream range when tracked", () => {
-    expect(outgoingQuery("origin/main")).toEqual({ branch: "HEAD", range: "@{u}..HEAD", limit: 1000 });
+    expect(outgoingQuery("origin/main")).toEqual({
+      branch: "HEAD",
+      range: "@{u}..HEAD",
+      limit: 1000,
+    });
     expect(outgoingQuery(null).range).toBeNull();
+  });
+});
+
+describe("httpsCloneUrl", () => {
+  it("turns SSH addresses of hosting services into HTTPS", () => {
+    expect(httpsCloneUrl("git@github.com:l0ng-ai/opengui.git")).toBe("https://github.com/l0ng-ai/opengui.git");
+    expect(httpsCloneUrl("git@github.com:12345/repo.git")).toBe("https://github.com/12345/repo.git");
+    expect(httpsCloneUrl("ssh://git@gitlab.com/group/sub/app.git")).toBe("https://gitlab.com/group/sub/app.git");
+    expect(httpsCloneUrl("ssh://git@github.com:22/12345/repo.git")).toBe("https://github.com/12345/repo.git");
+  });
+  it("leaves HTTPS, self-hosted, and malformed addresses alone", () => {
+    expect(httpsCloneUrl("https://github.com/o/r.git")).toBeNull();
+    expect(httpsCloneUrl("git@git.example.com:o/r.git")).toBeNull();
+    expect(httpsCloneUrl("git@github.com/o/r.git")).toBeNull();
+    expect(httpsCloneUrl("git@github.com:")).toBeNull();
+  });
+});
+
+describe("isSshAccessError", () => {
+  it("recognises refused keys and hidden repositories", () => {
+    expect(isSshAccessError("ERROR: Repository not found.\nfatal: Could not read from remote repository.")).toBe(true);
+    expect(isSshAccessError("git@github.com: Permission denied (publickey).")).toBe(true);
+    expect(isSshAccessError("fatal: destination path 'x' already exists")).toBe(false);
   });
 });

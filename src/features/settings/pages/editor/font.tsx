@@ -4,13 +4,14 @@
  */
 
 import { FontPicker } from "../../components/FontPicker";
+import { useSettingFocus } from "../../components/settingFocus";
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { Checkbox, type SelectOption, SplitGroup, SplitHandle, SplitPanel, T } from "@/ui";
 import { monoFontFamily } from "@/platform/fonts";
 import { NumberInput, Row, SearchLabel, Select } from "../../components/Form";
 import { useLabelMatch, usePageContext, useSetting } from "../../components/context";
 import { FONT_WEIGHTS, fontWeightOf, fontWeightVars } from "@/platform/editorSettings";
-import { LIMITS } from "../../model/schema";
+import { DEFAULT_SETTINGS, LIMITS } from "../../model/schema";
 import type { PageSpec } from "../spec";
 import { EditorSections, type EditorSection, sectionLabels } from "./kit";
 import styles from "./Editor.module.css";
@@ -26,7 +27,14 @@ function FontRow() {
     <Row label="Font" htmlFor={id} className={styles.fontRow}>
       <span className={styles.fontFamily}>
         <span className={styles.fontSelect}>
-          <FontPicker id={id} value={family} onChange={setFamily} label="Font" monoOnly={monoOnly} />
+          <FontPicker
+            id={id}
+            value={family}
+            onChange={setFamily}
+            label="Font"
+            monoOnly={monoOnly}
+            defaultFamily={DEFAULT_SETTINGS.editor.fontFamily}
+          />
         </span>
         <span className={matched ? styles.matched : undefined}>
           <Checkbox
@@ -41,27 +49,33 @@ function FontRow() {
 }
 
 function SizeRow() {
+  const rowRef = useRef<HTMLDivElement>(null);
   const [size, setSize] = useSetting<number>("editor.fontSize");
   const [line, setLine] = useSetting<number>("editor.lineHeight");
   const sizeId = useId();
   const lineId = useId();
+
+  useSettingFocus("fontSize", rowRef, () => document.getElementById(sizeId));
+
   return (
-    <Row label="Size" htmlFor={sizeId} className={styles.fontRow}>
-      <NumberInput id={sizeId} value={size} onChange={setSize} {...LIMITS.fontSize} aria-label="Size" unit="px" />
-      <span className={styles.inline}>
-        <label htmlFor={lineId} className={styles.inlineLabel}>
-          <SearchLabel text="Line height" />
-        </label>
-        <NumberInput
-          id={lineId}
-          value={line}
-          onChange={setLine}
-          {...LIMITS.lineHeight}
-          aria-label="Line height"
-          unit="px"
-        />
-      </span>
-    </Row>
+    <div ref={rowRef}>
+      <Row label="Size" htmlFor={sizeId} className={styles.fontRow}>
+        <NumberInput id={sizeId} value={size} onChange={setSize} {...LIMITS.fontSize} aria-label="Size" unit="px" />
+        <span className={styles.inline}>
+          <label htmlFor={lineId} className={styles.inlineLabel}>
+            <SearchLabel text="Line height" />
+          </label>
+          <NumberInput
+            id={lineId}
+            value={line}
+            onChange={setLine}
+            {...LIMITS.lineHeight}
+            aria-label="Line height"
+            unit="px"
+          />
+        </span>
+      </Row>
+    </div>
   );
 }
 

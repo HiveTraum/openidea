@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   ChannelFrame,
   DbDriver,
@@ -10,8 +10,10 @@ import type {
   SqlStatement,
 } from "@/platform/ipc";
 import { installKeyboardDispatcher, useKeymap } from "@/platform/keymap";
+import { usePairedHost } from "@/platform/hostCommands";
 import { disableRemote, enableRemote } from "@/platform/remote";
 import { useProject } from "@/platform/project";
+import { ContextMenuHost } from "@/ui";
 import { installCellActions } from "./cellActions";
 import { getContext } from "@/platform/context";
 import { ResultsContent, ResultsView } from "./ResultsView";
@@ -36,7 +38,8 @@ import {
   type ResultTab,
 } from "./store";
 import { registerResultTabActions } from "./resultTabActions";
-import { activeTableEditor, installTableEditorFocus } from "./tableEditorFocus";
+import { activeTableEditor, installTableEditorFocus, type TableCommand } from "./tableEditorFocus";
+import { MessagesHost } from "@/workbench/messages";
 import * as contributions from "@/workbench/contributions";
 import { provideToolWindowService } from "@/workbench/contributions";
 
@@ -53,6 +56,7 @@ const backend = vi.hoisted(() => ({
   stream: vi.fn(),
   cancel: vi.fn(),
   connected: vi.fn(),
+  completion: vi.fn(),
   schemas: vi.fn(),
   statements: vi.fn(),
   explain: vi.fn(),
@@ -74,6 +78,7 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
       dbExecuteStream: backend.stream,
       cancelRequest: backend.cancel,
       dbConnected: backend.connected,
+      dbCompletion: backend.completion,
       dbSchemas: backend.schemas,
       dbStatements: backend.statements,
       dbExplain: backend.explain,
@@ -93,6 +98,7 @@ vi.mock("@tanstack/react-virtual", () => ({
     getTotalSize: () => count * 24,
     getVirtualItems: () => Array.from({ length: count }, (_, index) => ({ index, start: index * 24, key: index })),
     scrollToIndex: () => {},
+    measure: () => {},
   }),
 }));
 
@@ -154,6 +160,10 @@ beforeEach(() => {
   backend.stream.mockReset().mockImplementation(streamExecution(backend.execute));
   backend.cancel.mockResolvedValue(undefined);
   backend.connected.mockResolvedValue({ status: "ok", data: ["pg"] });
+  backend.completion.mockResolvedValue({
+    status: "ok",
+    data: { defaultSchema: "public", tables: [], foreignKeys: [] },
+  });
   backend.schemas.mockResolvedValue({ status: "ok", data: ["main"] });
   backend.statements.mockImplementation((_id: unknown, text: string) =>
     Promise.resolve({ status: "ok", data: [{ from: 0, to: text.length, text }] }),
@@ -179,6 +189,27 @@ beforeEach(() => {
 });
 
 describe("editable result grid", () => {
+  it("logs a binary key and value as the bytes the submit writes", async () => {
+    backend.driver = "mysql";
+    const tab = show("SELECT * FROM users", [{ name: "id" }, { name: "name" }], [["0x0102", "0xCAFE"]]);
+    tab.outcome.result!.columns = [
+      { name: "id", typeName: "VARBINARY" },
+      { name: "name", typeName: "BLOB" },
+    ];
+    await act(async () => render(<ResultsView />));
+    fireEvent.doubleClick(await screen.findByRole("gridcell", { name: "0xCAFE" }));
+    const input = screen.getByRole("textbox", { name: "Edit name" });
+    fireEvent.change(input, { target: { value: "0xCAFF" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Submit" })));
+    expect(backend.applyEdits.mock.calls[0]?.[3]).toEqual([
+      { kind: "update", key: [{ column: "id", value: "0x0102" }], values: [{ column: "name", value: "0xCAFF" }] },
+    ]);
+    expect(useDatabase.getState().output.map((line) => line.text)).toContain(
+      "UPDATE public.users SET name = X'CAFF' WHERE id = X'0102'",
+    );
+  });
+
   it("keeps every cell of a pasted row in the submitted edits", async () => {
     show("SELECT * FROM users", [{ name: "id" }, { name: "name" }], [["1", "Ann"]]);
     await act(async () => render(<ResultsView />));
@@ -527,6 +558,192 @@ describe("editable result grid", () => {
   });
 });
 
+describe("SQL copied from a result", () => {
+  it.each([
+    ["postgres", "SELECT * FROM users", undefined, "public.users"],
+    ["postgres", "SELECT * FROM users u", "s2", "s2.users"],
+    ["postgres", "SELECT * FROM Users", undefined, "public.Users"],
+    ["postgres", "SELECT * FROM s2.users", undefined, "s2.users"],
+    ["postgres", 'SELECT * FROM "S 2"."Users"', undefined, '"S 2"."Users"'],
+    ["sqlServer", "SELECT * FROM crm.s2.users", undefined, "crm.s2.users"],
+    ["sqlite", "SELECT * FROM users", "main", "users"],
+    // Not a table the schema is known to have (a temporary table).
+    ["postgres", "SELECT * FROM scratch", undefined, "scratch"],
+    ["postgres", "SELECT 1", undefined, '"MY_TABLE"'],
+  ] as const)("in %s from %s in schema %s is for %s", async (driver, text, schema, target) => {
+    const writeText = vi.fn((_text: string) => Promise.resolve());
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    backend.driver = driver;
+    Object.assign(show(text, [{ name: "id" }, { name: "name" }], [["1", "Ann"]]), { schema });
+    const table = { name: "users", kind: "table" as const, columns: [] };
+    useDatabase.setState({
+      completion: {
+        pg: {
+          defaultSchema: "public",
+          tables: ["public", "s2", "main"].map((s) => ({ ...table, schema: s })),
+          foreignKeys: [],
+        },
+      },
+    });
+    await act(async () =>
+      render(
+        <>
+          <ResultsView />
+          <ContextMenuHost />
+        </>,
+      ),
+    );
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Export Data" })));
+    await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: "Copy as SQL Inserts" })));
+    expect(writeText.mock.lastCall?.[0]).toMatch(new RegExp(`^INSERT INTO ${target.replaceAll(".", "\\.")} \\(`));
+  });
+});
+
+describe("unsubmitted edits of a result", () => {
+  const button = (name: string) => screen.getByRole("button", { name });
+  const command = (name: TableCommand) => activeTableEditor()!.commands![name]!.run([]);
+
+  async function edited() {
+    const tab = show("SELECT * FROM users", [{ name: "id" }, { name: "name" }], [["1", "Ann"]]);
+    Object.assign(tab, { page: 1, total: 1600 });
+    tab.outcome.result!.hasMore = true;
+    await act(async () =>
+      render(
+        <>
+          <ResultsView />
+          <MessagesHost />
+        </>,
+      ),
+    );
+    fireEvent.doubleClick(await screen.findByRole("gridcell", { name: "Ann" }));
+    const input = screen.getByRole("textbox", { name: "Edit name" });
+    fireEvent.change(input, { target: { value: "Changed" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    act(() => screen.getByRole("grid").focus());
+  }
+
+  let uninstall = () => {};
+  beforeEach(() => {
+    uninstall = installTableEditorFocus();
+  });
+  afterEach(() => uninstall());
+
+  it.each<[string, () => void, number, number]>([
+    ["Rerun Query", () => fireEvent.click(button("Rerun Query")), 1, 500],
+    ["First Page", () => fireEvent.click(button("First Page")), 0, 500],
+    ["Previous Page", () => fireEvent.click(button("Previous Page")), 0, 500],
+    ["Next Page", () => fireEvent.click(button("Next Page")), 2, 500],
+    ["Last Page", () => fireEvent.click(button("Last Page")), 3, 500],
+    [
+      "a page size",
+      () => {
+        fireEvent.click(button("Page size"));
+        fireEvent.click(screen.getByRole("option", { name: "100" }));
+      },
+      0,
+      100,
+    ],
+    ["the Reload shortcut", () => command("reload"), 1, 500],
+    ["the Next Page shortcut", () => command("nextPage"), 2, 500],
+    ["the Last Page shortcut", () => command("lastPage"), 3, 500],
+  ])("%s asks before dropping them", async (_label, run, page, pageSize) => {
+    await edited();
+    run();
+    await act(async () => {});
+    expect(screen.getByRole("dialog", { name: "Ignore Unsubmitted Changes" })).toBeVisible();
+    await act(async () => fireEvent.click(button("Cancel")));
+    expect(backend.execute).not.toHaveBeenCalled();
+    expect(screen.getByRole("gridcell", { name: "Changed" })).toBeVisible();
+    expect(useDatabase.getState().results[0]).toMatchObject({ page: 1, pageSize: 500 });
+
+    act(() => screen.getByRole("grid").focus());
+    run();
+    await act(async () => {});
+    await act(async () => fireEvent.click(button("Continue")));
+    expect(backend.execute).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("gridcell", { name: "Changed" })).toBeNull();
+    expect(useDatabase.getState().results[0]).toMatchObject({ page, pageSize });
+  });
+
+  it("does not ask once they are reverted", async () => {
+    await edited();
+    await act(async () => fireEvent.click(button("Revert")));
+    await act(async () => fireEvent.click(button("Next Page")));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(backend.execute).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("counting the rows of a result", () => {
+  /** The server's error for each rejected count query, else 1600 rows. */
+  const rejected = new Map<string, string>();
+  beforeEach(() => {
+    rejected.clear();
+    backend.execute.mockImplementation((_r: unknown, _id: unknown, statements: Array<{ text: string }>) => {
+      const st = statements[0]!;
+      const error = rejected.get(st.text) ?? null;
+      const counted = { ...result([{ name: "" }], [["1600"]]), statement: st.text };
+      return Promise.resolve({ status: "ok", data: [{ statement: st, result: error ? null : counted, error }] });
+    });
+  });
+
+  // Each count query was run on SQL Server (Azure SQL Edge), which gave these errors for the plain wrapper.
+  const orderBy =
+    "[1033] The ORDER BY clause is invalid in views, inline functions, derived tables, subqueries, and common table expressions, unless TOP, OFFSET or FOR XML is also specified.";
+  it.each([
+    ["SELECT a FROM t ORDER BY a", "select count(*) from (\nSELECT a FROM t\n) q", orderBy],
+    [
+      "SELECT a FROM t UNION SELECT a FROM u ORDER BY 1 DESC",
+      "select count(*) from (\nSELECT a FROM t UNION SELECT a FROM u\n) q",
+      orderBy,
+    ],
+    [
+      "WITH x AS (SELECT a FROM t), y (n) AS (SELECT 1)\nSELECT a FROM x CROSS JOIN y ORDER BY a",
+      "WITH x AS (SELECT a FROM t), y (n) AS (SELECT 1)\nselect count(*) from (\nSELECT a FROM x CROSS JOIN y\n) q",
+      "[156] Incorrect syntax near the keyword 'WITH'.",
+    ],
+    [
+      "SELECT a FROM t ORDER BY a OPTION (MAXDOP 1)",
+      "select count(*) from (\nSELECT a FROM t\n) q OPTION (MAXDOP 1)",
+      "[156] Incorrect syntax near the keyword 'OPTION'.",
+    ],
+    // TOP and OFFSET … FETCH keep the ORDER BY that picks their rows; one in parentheses is a subquery's.
+    [
+      "SELECT TOP 2 a FROM t ORDER BY a DESC",
+      "select count(*) from (\nSELECT TOP 2 a FROM t ORDER BY a DESC\n) q",
+      null,
+    ],
+    [
+      "SELECT a FROM t ORDER BY a OFFSET 1 ROWS FETCH NEXT 5 ROWS ONLY",
+      "select count(*) from (\nSELECT a FROM t ORDER BY a OFFSET 1 ROWS FETCH NEXT 5 ROWS ONLY\n) q",
+      null,
+    ],
+    [
+      "SELECT a FROM t WHERE a IN (SELECT TOP 1 a FROM u ORDER BY a)",
+      "select count(*) from (\nSELECT a FROM t WHERE a IN (SELECT TOP 1 a FROM u ORDER BY a)\n) q",
+      null,
+    ],
+  ])("counts SQL Server's %s", async (text, sent, error) => {
+    backend.driver = "sqlServer";
+    if (error) rejected.set(`select count(*) from (\n${text}\n) q`, error);
+    const tab = show(text, [{ name: "a" }], [["1"]]);
+    expect(await countResult(tab.id)).toBe(1600);
+    expect(useDatabase.getState().results[0]?.total).toBe(1600);
+    expect(backend.execute.mock.lastCall?.[2]).toEqual([{ from: 0, to: sent.length, text: sent }]);
+  });
+
+  it.each(["postgres", "mysql", "sqlite", "oracle", "snowflake", "clickhouse", "jdbc"] as const)(
+    "counts %s's query as it is written",
+    async (driver) => {
+      backend.driver = driver;
+      const text = "WITH x AS (SELECT a FROM t) SELECT a FROM x ORDER BY a";
+      const tab = show(text, [{ name: "a" }], [["1"]]);
+      expect(await countResult(tab.id)).toBe(1600);
+      expect(backend.execute.mock.lastCall?.[2]?.[0]?.text).toBe(`select count(*) from (\n${text}\n) q`);
+    },
+  );
+});
+
 describe("read-only results with a reason", () => {
   it.each([
     ["SELECT * FROM a JOIN b ON a.id = b.id", [{ name: "id" }], [["1"]], "Read-only: the query joins several tables."],
@@ -548,12 +765,19 @@ describe("read-only results with a reason", () => {
       [["Ann"]],
       "Read-only: the result has no primary key of public.users.",
     ],
+    [
+      "SELECT name, users.* FROM users",
+      [{ name: "name" }, { name: "id" }, { name: "name" }],
+      [["Ann", "1", "Annie"]],
+      "Read-only: the result has several columns with the same name.",
+    ],
   ])("explains %s", async (text, columns, rows, expected) => {
     show(text, columns, rows);
     await act(async () => render(<ResultsView />));
     expect(await screen.findByRole("note")).toHaveTextContent(expected);
     fireEvent.doubleClick(screen.getByRole("gridcell", { name: String(rows[0]![0]) }));
-    expect(screen.queryByRole("textbox")).toBeNull();
+    expect((screen.getByRole("textbox") as HTMLTextAreaElement).readOnly).toBe(true);
+    expect(screen.queryByRole("button", { name: "Apply" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Submit" })).toBeNull();
     expect(backend.applyEdits).not.toHaveBeenCalled();
   });
@@ -707,6 +931,25 @@ describe("Tab in the results (IDEA: Tab enters the table and moves between its c
     act(() => screen.getByRole("tab", { name: "Output" }).focus());
     await user.tab();
     expect(screen.getByRole("log", { name: "Database output" })).toHaveFocus();
+  });
+});
+
+describe("database output log", () => {
+  it("shows only the console's lines and clears only them", async () => {
+    useDatabase.setState({
+      results: [],
+      activeResult: 0,
+      output: [
+        { id: 1, time: 0, kind: "info", text: "from this console", path: "console.sql" },
+        { id: 2, time: 0, kind: "info", text: "from another console", path: "other.sql" },
+      ],
+    });
+    await act(async () => render(<ResultsContent path="console.sql" />));
+    const log = screen.getByRole("log", { name: "Database output" });
+    expect(log).toHaveTextContent("from this console");
+    expect(log).not.toHaveTextContent("from another console");
+    fireEvent.click(screen.getByRole("button", { name: "Clear All" }));
+    expect(useDatabase.getState().output.map((line) => line.id)).toEqual([2]);
   });
 });
 
@@ -1132,6 +1375,18 @@ describe("result tab reuse (IDEA: new results replace the console's unpinned tab
     }
   });
 
+  it("sends the batch once without opening a stream on an older paired desktop", async () => {
+    usePairedHost.setState({ host: false, commands: ["db_execute"] }, true);
+    try {
+      await runIn("a.sql", "SELECT 1; SELECT 2");
+      expect(backend.stream).not.toHaveBeenCalled();
+      expect(backend.execute).toHaveBeenCalledOnce();
+      expect(strip()).toEqual(["a.sql:SELECT 1", "a.sql:SELECT 2"]);
+    } finally {
+      usePairedHost.setState(null, true);
+    }
+  });
+
   it.each([
     { started: false, stopped: false },
     { started: true, stopped: false },
@@ -1297,7 +1552,8 @@ describe("result tab reuse (IDEA: new results replace the console's unpinned tab
     }
   });
 
-  it.each(["clickhouse", "jdbc"] as const)("keeps %s results in their editor session", async (driver) => {
+  const sessionDrivers = ["clickhouse", "jdbc", "mysql", "sqlite", "sqlServer", "oracle"] as const;
+  it.each(sessionDrivers)("keeps %s results in their editor session", async (driver) => {
     const first = "/project/console.sql";
     const second = "/project/console_1.sql";
     useDatabase.setState({
@@ -1496,5 +1752,88 @@ describe("a console request in flight", () => {
       await pending;
     });
     expect(screen.queryByText(/Executing/)).toBeNull();
+  });
+
+  it("does not block console execution on cold completion metadata", async () => {
+    show("SELECT 1", [{ name: "id" }], [["1"]]);
+    backend.completion.mockImplementation(() => new Promise(() => {}));
+    useDatabase.setState({
+      sources: [{ id: "ch", name: "ClickHouse", driver: "clickhouse", readOnly: true }],
+      completion: {},
+      results: [],
+      activeResult: null,
+      consoles: { "console.sql": "ch" },
+      consoleSchemas: {},
+    });
+    await act(async () => render(<ResultsView />));
+    await act(async () => {
+      await executeConsole("console.sql", "SHOW CREATE TABLE default.events", 0, 32);
+    });
+    expect(backend.completion).not.toHaveBeenCalled();
+    expect(backend.execute).toHaveBeenCalledWith(
+      expect.any(Number),
+      "ch",
+      [{ from: 0, to: 32, text: "SHOW CREATE TABLE default.events" }],
+      0,
+      500,
+      null,
+      expect.any(Number),
+      "console.sql",
+      null,
+    );
+  });
+
+  it("stops immediately when cancelled while loading default completion metadata", async () => {
+    show("SELECT 1", [{ name: "id" }], [["1"]]);
+    backend.completion.mockImplementation(() => new Promise(() => {}));
+    useDatabase.setState({
+      completion: {},
+      results: [],
+      activeResult: null,
+      consoles: { "console.sql": "pg" },
+      consoleSchemas: {},
+    });
+    await act(async () => render(<ResultsView />));
+    let pending!: Promise<unknown>;
+    await act(async () => {
+      pending = executeConsole("console.sql", "SELECT 1", 0, 8);
+      await vi.waitFor(() => expect(backend.completion).toHaveBeenCalledOnce());
+    });
+    const stopButton = screen.getByRole("button", { name: "Stop" });
+    await act(async () => {
+      fireEvent.click(stopButton);
+      await pending;
+    });
+    expect(backend.cancel).toHaveBeenCalledTimes(1);
+    expect(backend.execute).not.toHaveBeenCalled();
+    expect(useDatabase.getState().running["console.sql"]).toBeUndefined();
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+  });
+
+  it("stops immediately when cancelled while waiting on console session setup", async () => {
+    show("SELECT 1", [{ name: "id" }], [["1"]]);
+    useDatabase.setState({
+      sources: [{ id: "pg", name: "Local", driver: "postgres", options: { transaction: "manual" } }],
+      results: [],
+      activeResult: null,
+      consoles: { "console.sql": "pg" },
+    });
+    backend.setConsoleManualCommit.mockImplementation(() => new Promise(() => {}));
+    await act(async () => render(<ResultsView />));
+    let pending!: Promise<unknown>;
+    await act(async () => {
+      pending = executeConsole("console.sql", "SELECT 1", 0, 8);
+      await vi.waitFor(() => expect(backend.setConsoleManualCommit).toHaveBeenCalled());
+    });
+    expect(useDatabase.getState().running["console.sql"]).toBeTypeOf("number");
+    const stopButton = screen.getByRole("button", { name: "Stop" });
+    await act(async () => {
+      fireEvent.click(stopButton);
+      await pending;
+    });
+    expect(backend.cancel).toHaveBeenCalledTimes(1);
+    expect(backend.execute).not.toHaveBeenCalled();
+    expect(useDatabase.getState().running["console.sql"]).toBeUndefined();
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
   });
 });

@@ -35,6 +35,8 @@ export interface GitSettingsValid {
   inlineBlame: boolean;
   inlineBlameClickable: boolean;
   showBranchInProjectView: boolean;
+  /** Also show incoming/outgoing commit counts and the working-tree marker beside the branch. */
+  showSyncDetailsInProjectView: boolean;
   syncBranchOperations: boolean;
   executable: string;
   cloneSubmodules: boolean;
@@ -103,6 +105,8 @@ export interface VcsSettingsValid {
   createChangelistsAutomatically: boolean;
   /** Off: diffs the user opens show in a separate window. */
   diffAsEditorTab: boolean;
+  /** The plugin whose merge editor resolves conflicts; empty for the built-in one. */
+  mergeEditor: string;
   limitHistory: boolean;
   historyLimit: number;
   git: GitSettingsValid;
@@ -119,7 +123,18 @@ export interface VcsSettingsValid {
   /** Directory Mappings: repository roots excluded from / added to the detected ones. */
   mappings: { excluded: string[]; added: string[] };
   /** Settings › Version Control › Subversion (`ide-core::workflow_settings::SvnSettings`). */
-  svn: { executable: string; interactive: boolean; useCustomConfigDir: boolean; configDir: string };
+  svn: {
+    executable: string;
+    interactive: boolean;
+    useCustomConfigDir: boolean;
+    configDir: string;
+    branchConfigurations: Record<string, SvnBranchConfigValid>;
+  };
+}
+
+export interface SvnBranchConfigValid {
+  trunkUrl: string;
+  branchLocations: string[];
 }
 
 /** Mirrors `ide-core::workflow_settings::LogLevelColors` defaults. */
@@ -135,8 +150,11 @@ export interface LogLevelColorsValid {
 export interface BuildSettingsValid {
   openToolWindow: BuildToolWindowWhen;
   focusToolWindow: BuildToolWindowWhen;
+  javacHeapMb?: number;
   /** Build an Xcode project in the background until it has a build log for code insight. */
   xcodeIndexBuild: boolean;
+  /** Extra javac arguments for projects built from their Project Structure. */
+  javacOptions: string;
 }
 
 export interface ConsoleSettingsValid {
@@ -165,6 +183,7 @@ export interface DebuggerSettingsValid {
   debugServerPage: boolean;
   flutterHotReloadOnSave: boolean;
   hotSwapAfterCompile: HotSwapPolicy;
+  builtInServerPort: number;
   python: { attachSubprocess: boolean; gevent: boolean };
   cpp: { gdbExecutable: string; lldbDapExecutable: string };
 }
@@ -206,6 +225,7 @@ export interface TerminalSettingsValid {
   shellPath: string;
   tabName: string;
   appTitleAsTabName: TerminalAppTitle;
+  keepSshTabName: boolean;
   audibleBell: boolean;
   closeOnExit: boolean;
   mouseReporting: boolean;
@@ -217,6 +237,7 @@ export interface TerminalSettingsValid {
   rightClickPaste: boolean;
   overrideIdeShortcuts: boolean;
   shellIntegration: boolean;
+  useProjectSdks: boolean;
   highlightHyperlinks: boolean;
   runCommandsUsingIde: boolean;
   optionAsMeta: boolean;
@@ -238,6 +259,8 @@ export interface TerminalSettingsValid {
 
 export interface ActionsOnSaveValid {
   optimizeImports: boolean;
+  /** Rearrange Code on save (languages that have it). */
+  rearrange: boolean;
   cleanup: boolean;
 }
 
@@ -316,6 +339,7 @@ export const DEFAULT_WORKFLOW: WorkflowSettings = {
     showDirtyDirectories: false,
     createChangelistsAutomatically: false,
     diffAsEditorTab: true,
+    mergeEditor: "",
     limitHistory: true,
     historyLimit: 1000,
     git: {
@@ -323,7 +347,8 @@ export const DEFAULT_WORKFLOW: WorkflowSettings = {
       annotate: { ignoreWhitespace: true, movement: "none" },
       inlineBlame: false,
       inlineBlameClickable: true,
-      showBranchInProjectView: false,
+      showBranchInProjectView: true,
+      showSyncDetailsInProjectView: false,
       syncBranchOperations: true,
       executable: "",
       cloneSubmodules: true,
@@ -386,12 +411,13 @@ export const DEFAULT_WORKFLOW: WorkflowSettings = {
     shelf: { removeApplied: false },
     issueNavigation: [],
     mappings: { excluded: [], added: [] },
-    svn: { executable: "", interactive: true, useCustomConfigDir: false, configDir: "" },
+    svn: { executable: "", interactive: true, useCustomConfigDir: false, configDir: "", branchConfigurations: {} },
   },
   build: {
-    openToolWindow: "always",
+    openToolWindow: "onError",
     focusToolWindow: "never",
     xcodeIndexBuild: true,
+    javacOptions: "",
   },
   console: {
     softWrap: false,
@@ -431,6 +457,7 @@ export const DEFAULT_WORKFLOW: WorkflowSettings = {
     debugServerPage: false,
     flutterHotReloadOnSave: true,
     hotSwapAfterCompile: "ask",
+    builtInServerPort: 63342,
     cpp: { gdbExecutable: "", lldbDapExecutable: "" },
     python: { attachSubprocess: true, gevent: false },
   },
@@ -448,6 +475,7 @@ export const DEFAULT_WORKFLOW: WorkflowSettings = {
     shellPath: "",
     tabName: "Local",
     appTitleAsTabName: "running",
+    keepSshTabName: false,
     audibleBell: true,
     closeOnExit: true,
     mouseReporting: true,
@@ -457,6 +485,7 @@ export const DEFAULT_WORKFLOW: WorkflowSettings = {
     rightClickPaste: false,
     overrideIdeShortcuts: true,
     shellIntegration: true,
+    useProjectSdks: false,
     highlightHyperlinks: true,
     runCommandsUsingIde: true,
     optionAsMeta: false,
@@ -471,7 +500,7 @@ export const DEFAULT_WORKFLOW: WorkflowSettings = {
     fallbackFontFamily: "",
     columnWidth: 1,
   },
-  actionsOnSave: { optimizeImports: false, cleanup: false },
+  actionsOnSave: { optimizeImports: false, rearrange: false, cleanup: false },
   externalTools: [],
   externalDiff: { enabled: false, path: "", parameters: "%1 %2 %3" },
   agentSecurity: {
@@ -511,6 +540,7 @@ export function validateVcs(raw: unknown): VcsSettingsValid {
     showDirtyDirectories: bool(v.showDirtyDirectories, d.showDirtyDirectories),
     createChangelistsAutomatically: bool(v.createChangelistsAutomatically, d.createChangelistsAutomatically),
     diffAsEditorTab: bool(v.diffAsEditorTab, d.diffAsEditorTab),
+    mergeEditor: text(v.mergeEditor, d.mergeEditor).trim(),
     limitHistory: bool(v.limitHistory, d.limitHistory),
     historyLimit: num(v.historyLimit, d.historyLimit, L.historyLimit, true),
     git: {
@@ -522,6 +552,7 @@ export function validateVcs(raw: unknown): VcsSettingsValid {
       inlineBlame: bool(g.inlineBlame, d.git.inlineBlame),
       inlineBlameClickable: bool(g.inlineBlameClickable, d.git.inlineBlameClickable),
       showBranchInProjectView: bool(g.showBranchInProjectView, d.git.showBranchInProjectView),
+      showSyncDetailsInProjectView: bool(g.showSyncDetailsInProjectView, d.git.showSyncDetailsInProjectView),
       syncBranchOperations: bool(g.syncBranchOperations, d.git.syncBranchOperations),
       executable: text(g.executable, d.git.executable).trim(),
       cloneSubmodules: bool(g.cloneSubmodules, d.git.cloneSubmodules),
@@ -598,8 +629,27 @@ export function validateVcs(raw: unknown): VcsSettingsValid {
       interactive: bool(obj(v.svn).interactive, usePlatform.getState().os !== "windows" && d.svn.interactive),
       useCustomConfigDir: bool(obj(v.svn).useCustomConfigDir, d.svn.useCustomConfigDir),
       configDir: text(obj(v.svn).configDir, d.svn.configDir),
+      branchConfigurations: Object.fromEntries(
+        Object.entries(obj(obj(v.svn).branchConfigurations))
+          .map(([k, cfg]) => {
+            const c = obj(cfg);
+            return [
+              k.trim(),
+              {
+                trunkUrl: text(c.trunkUrl, "").trim(),
+                branchLocations: strings(c.branchLocations, []).filter((s) => s.trim().length > 0),
+              },
+            ] as const;
+          })
+          .filter(([k]) => k.length > 0),
+      ),
     },
   };
+}
+
+/** The optional size is stored as a positive u32, never as free-form JVM arguments. */
+export function javacHeapMb(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 0xffff_ffff ? value : null;
 }
 
 export function validateBuild(raw: unknown): BuildSettingsValid {
@@ -609,7 +659,9 @@ export function validateBuild(raw: unknown): BuildSettingsValid {
   return {
     openToolWindow: oneOf(v.openToolWindow, when, d.openToolWindow),
     focusToolWindow: oneOf(v.focusToolWindow, when, d.focusToolWindow),
+    javacHeapMb: javacHeapMb(v.javacHeapMb) ?? undefined,
     xcodeIndexBuild: bool(v.xcodeIndexBuild, d.xcodeIndexBuild),
+    javacOptions: text(v.javacOptions, d.javacOptions),
   };
 }
 
@@ -657,6 +709,7 @@ export function validateDebugger(raw: unknown): DebuggerSettingsValid {
     debugServerPage: bool(v.debugServerPage, d.debugServerPage),
     flutterHotReloadOnSave: bool(v.flutterHotReloadOnSave, d.flutterHotReloadOnSave),
     hotSwapAfterCompile: oneOf(v.hotSwapAfterCompile, ["ask", "always", "never"] as const, d.hotSwapAfterCompile),
+    builtInServerPort: num(v.builtInServerPort, d.builtInServerPort, { min: 1024, max: 65535 }, true),
     python: {
       attachSubprocess: bool(py.attachSubprocess, d.python.attachSubprocess),
       gevent: bool(py.gevent, d.python.gevent),
@@ -707,6 +760,7 @@ export function validateTerminal(raw: unknown): TerminalSettingsValid {
     shellPath: text(v.shellPath, d.shellPath).trim(),
     tabName: nonEmpty(v.tabName, d.tabName),
     appTitleAsTabName: oneOf(v.appTitleAsTabName, ["running", "always", "off"] as const, d.appTitleAsTabName),
+    keepSshTabName: bool(v.keepSshTabName, d.keepSshTabName),
     audibleBell: bool(v.audibleBell, d.audibleBell),
     closeOnExit: bool(v.closeOnExit, d.closeOnExit),
     mouseReporting: bool(v.mouseReporting, d.mouseReporting),
@@ -716,6 +770,7 @@ export function validateTerminal(raw: unknown): TerminalSettingsValid {
     rightClickPaste: bool(v.rightClickPaste, d.rightClickPaste),
     overrideIdeShortcuts: bool(v.overrideIdeShortcuts, d.overrideIdeShortcuts),
     shellIntegration: bool(v.shellIntegration, d.shellIntegration),
+    useProjectSdks: bool(v.useProjectSdks, d.useProjectSdks),
     highlightHyperlinks: bool(v.highlightHyperlinks, d.highlightHyperlinks),
     runCommandsUsingIde: bool(v.runCommandsUsingIde, d.runCommandsUsingIde),
     optionAsMeta: bool(v.optionAsMeta, d.optionAsMeta),
@@ -735,7 +790,11 @@ export function validateTerminal(raw: unknown): TerminalSettingsValid {
 export function validateActionsOnSave(raw: unknown): ActionsOnSaveValid {
   const v = obj(raw);
   const d = DEFAULT_WORKFLOW.actionsOnSave;
-  return { optimizeImports: bool(v.optimizeImports, d.optimizeImports), cleanup: bool(v.cleanup, d.cleanup) };
+  return {
+    optimizeImports: bool(v.optimizeImports, d.optimizeImports),
+    rearrange: bool(v.rearrange, d.rearrange),
+    cleanup: bool(v.cleanup, d.cleanup),
+  };
 }
 
 export function validateExternalTools(raw: unknown): ExternalToolValid[] {
@@ -827,6 +886,19 @@ export async function setConsoleSoftWrap(softWrap: boolean): Promise<void> {
   });
 }
 
+/**
+ * Settings › Version Control › Confirmation › Open diff as editor tab, written by the diff
+ * viewer's settings menu. Writes the global client layer and updates a conflicting project override
+ * so the choice takes effect at once across the main and diff windows.
+ */
+export async function setDiffAsEditorTab(asEditorTab: boolean): Promise<void> {
+  let settings = await call(commands.settingsSet("global", "vcs.diffAsEditorTab", JSON.stringify(asEditorTab)));
+  if (validateWorkflow(settings).vcs.diffAsEditorTab !== asEditorTab) {
+    settings = await call(commands.settingsSet("project", "vcs.diffAsEditorTab", JSON.stringify(asEditorTab)));
+  }
+  useProject.setState({ settings });
+}
+
 /** React hook over one section, e.g. `useWorkflowSettings((s) => s.terminal)`. */
 export function useWorkflowSettings<T>(select: (s: WorkflowSettings) => T): T {
   return useProject((p) => {
@@ -873,6 +945,8 @@ export const EXTERNAL_TOOL_MACROS: ReadonlyArray<{ name: string; description: st
   { name: "$FileName$", description: "Name of the current file" },
   { name: "$FileNameWithoutExtension$", description: "File name without extension" },
   { name: "$FileExt$", description: "Extension of the current file" },
+  { name: "$FileFQPackage$", description: "Package name" },
+  { name: "$ModuleFileDir$", description: "Module file directory" },
   { name: "$FileRelativePath$", description: "Path of the current file relative to the project" },
   { name: "$FileDirRelativeToProjectRoot$", description: "Directory of the current file relative to the project" },
   { name: "$ProjectFileDir$", description: "Project root directory" },
@@ -881,6 +955,49 @@ export const EXTERNAL_TOOL_MACROS: ReadonlyArray<{ name: string; description: st
   { name: "$ColumnNumber$", description: "Caret column number (1-based)" },
   { name: "$SelectedText$", description: "Text selected in the editor" },
   { name: "$Prompt$", description: "Asks for a value when the tool runs" },
+  { name: "$WORKSPACE_DIR$", description: "" },
+  { name: "$PROJECT_DIR$", description: "" },
+  { name: "$USER_HOME$", description: "" },
+  { name: "$FILE$", description: "" },
+  { name: "$AffectedModuleNames$", description: "" },
+  { name: "$Classpath$", description: "" },
+  { name: "$ClasspathEntry$", description: "" },
+  { name: "$ClipboardContent$", description: "" },
+  { name: "$ContentRoot$", description: "" },
+  { name: "$FileClass$", description: "" },
+  { name: "$FileDirName$", description: "" },
+  { name: "$FileDirPathFromParent(dir)$", description: "" },
+  { name: "$FileDirRelativeToSourcepath$", description: "" },
+  { name: "$FileEncoding$", description: "" },
+  { name: "$FileNameWithoutAllExtensions$", description: "" },
+  { name: "$FilePackage$", description: "" },
+  { name: "$FileParentDir$", description: "" },
+  { name: "$FilePathRelativeToProjectRoot$", description: "" },
+  { name: "$FilePathRelativeToSourcepath$", description: "" },
+  { name: "$FilePrompt$", description: "" },
+  { name: "$FileRelativeDir$", description: "" },
+  { name: "$IsMake$", description: "" },
+  { name: "$JavaDocPath$", description: "" },
+  { name: "$JDKPath$", description: "" },
+  { name: "$ModuleFilePath$", description: "" },
+  { name: "$ModuleName$", description: "" },
+  { name: "$ModuleSdkPath$", description: "" },
+  { name: "$ModuleSourcePath$", description: "" },
+  { name: "$OSName$", description: "" },
+  { name: "$OutputPath$", description: "" },
+  { name: "$Password$", description: "" },
+  { name: "$Projectpath$", description: "" },
+  { name: "$RemoteProjectFileDir$", description: "" },
+  { name: "$SelectionEndColumn$", description: "" },
+  { name: "$SelectionEndLine$", description: "" },
+  { name: "$SelectionStartColumn$", description: "" },
+  { name: "$SelectionStartLine$", description: "" },
+  { name: "$Sourcepath$", description: "" },
+  { name: "$SourcepathEntry$", description: "" },
+  { name: "$TempDir$", description: "" },
+  { name: "$UnixSeparators(path)$", description: "" },
+  { name: "$MODULE_DIR$", description: "" },
+  { name: "$MODULE_WORKING_DIR$", description: "" },
 ];
 
 /** Agents › IDE MCP Server limits on the Run tool window's agent tabs. */

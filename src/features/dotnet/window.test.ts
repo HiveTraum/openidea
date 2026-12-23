@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { getAction } from "@/platform/actions";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock, type MockInstance } from "vitest";
+import { getAction, registerAction } from "@/platform/actions";
 import {
   provideToolWindowService,
   useContributions,
@@ -62,28 +62,124 @@ describe("standalone .NET tool window removal", () => {
     expect(list).toHaveBeenCalled();
   });
 
-  it("offers Build / Restore / Clean for a solution or project file in the Project view context menu", () => {
+  describe("Manage NuGet Packages (#10983)", () => {
+    let show: Mock;
+    let select: MockInstance<typeof store.selectDotnet>;
+    let list: MockInstance<typeof store.listPackages>;
+    const manage = (arg: string) => getAction("dotnet.managePackages")!.run({ ctx: {}, arg });
+
+    beforeEach(() => {
+      show = vi.fn();
+      provideToolWindowService({ show } as unknown as ToolWindowService);
+      store.useDotnet.setState({ selected: "/repo/Lib/Lib.csproj" });
+      select = vi.spyOn(store, "selectDotnet").mockImplementation(async (path) => {
+        store.useDotnet.setState({ selected: path });
+      });
+      list = vi.spyOn(store, "listPackages").mockReturnValue(undefined);
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+      store.resetDotnet();
+    });
+
+    it("opens the NuGet window on the node's project, even when another one was selected, and lists its packages", async () => {
+      await manage("/repo/App/App.csproj");
+      expect(show).toHaveBeenCalledWith("nuget", true);
+      expect(select).toHaveBeenCalledWith("/repo/App/App.csproj");
+      expect(store.useDotnet.getState().selected).toBe("/repo/App/App.csproj");
+      expect(list).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps an already selected project (and its configuration) and refreshes its packages", async () => {
+      await manage("/repo/Lib/Lib.csproj");
+      expect(select).not.toHaveBeenCalled();
+      expect(list).toHaveBeenCalledTimes(1);
+    });
+
+    it("lists nothing when the selection failed or moved to another project meanwhile", async () => {
+      select.mockResolvedValue(undefined);
+      await manage("/repo/App/App.csproj");
+      expect(show).toHaveBeenCalledWith("nuget", true);
+      expect(list).not.toHaveBeenCalled();
+    });
+
+    it("waits for the window's first scan and doesn't abort a running .NET operation", async () => {
+      const scan = vi.spyOn(store, "ensureDotnetModel").mockResolvedValue();
+      store.useDotnet.setState({ busy: true });
+      await manage("/repo/App/App.csproj");
+      expect(scan).toHaveBeenCalled();
+      expect(show).toHaveBeenCalledWith("nuget", true);
+      expect(select).not.toHaveBeenCalled();
+      expect(list).not.toHaveBeenCalled();
+    });
+
+    it("only opens the window for a solution", async () => {
+      await manage("/repo/App.sln");
+      expect(show).toHaveBeenCalledWith("nuget", true);
+      expect(select).not.toHaveBeenCalled();
+      expect(list).not.toHaveBeenCalled();
+    });
+
+    it("is in Find Action", () => {
+      expect(getAction("dotnet.managePackages")).toMatchObject({ title: "Manage NuGet Packages", category: "Build" });
+      expect(getAction("dotnet.managePackages")!.hidden).toBeFalsy();
+    });
+  });
+
+  it("offers Build / Clean for a solution or project file in the Project view context menu (Restore is the shared install item)", () => {
     const actions = (path: string) =>
       menuGroupItems("projectView", { paths: [path], dirs: [false] }).map((i) =>
         i.kind === "action" ? `${i.action} ${String(i.arg)}` : i.kind,
       );
     expect(actions("/repo/src/App/App.csproj")).toEqual([
       "dotnet.build /repo/src/App/App.csproj",
-      "dotnet.restore /repo/src/App/App.csproj",
       "dotnet.clean /repo/src/App/App.csproj",
+      "dotnet.format /repo/src/App/App.csproj",
+      "dotnet.formatVerify /repo/src/App/App.csproj",
+      "dotnet.managePackages /repo/src/App/App.csproj",
+      "dotnet.publish /repo/src/App/App.csproj",
+      // The Entity Framework Core submenu (#8814).
+      undefined,
+      "dotnet.userSecrets /repo/src/App/App.csproj",
       "separator",
+      "dotnet.project.editFile /repo/src/App/App.csproj",
       "dotnet.project.addReference [object Object]",
       "separator",
     ]);
     expect(actions("/repo/Demo.sln")).toEqual([
       "dotnet.build /repo/Demo.sln",
-      "dotnet.restore /repo/Demo.sln",
       "dotnet.clean /repo/Demo.sln",
+      "dotnet.format /repo/Demo.sln",
+      "dotnet.formatVerify /repo/Demo.sln",
       "separator",
       "dotnet.solution.addProject [object Object]",
       "separator",
     ]);
+    expect(actions("/repo/Demo.slnx")).toContain("dotnet.format /repo/Demo.slnx");
+    expect(actions("/repo/App.vbproj")).toContain("dotnet.formatVerify /repo/App.vbproj");
+    // `dotnet format` has no F# support.
+    expect(actions("/repo/App.fsproj").filter((a) => a?.startsWith("dotnet.format"))).toEqual([]);
     expect(actions("/repo/src/App/Program.cs")).toEqual([]);
+  });
+
+  it("runs dotnet format through the Build window's action, with and without verifying", async () => {
+    const runs: unknown[] = [];
+    const off = registerAction({ id: "build.dotnetFormat", title: "x", run: ({ arg }) => void runs.push(arg) });
+    try {
+      await getAction("dotnet.format")!.run({ ctx: {}, arg: "/repo/Demo.sln" });
+      await getAction("dotnet.formatVerify")!.run({ ctx: {}, arg: "/repo/App.csproj" });
+      await getAction("dotnet.format")!.run({ ctx: {}, arg: "/repo/App.fsproj" });
+      expect(runs).toEqual([
+        { file: "/repo/Demo.sln", verify: false },
+        { file: "/repo/App.csproj", verify: true },
+      ]);
+    } finally {
+      off();
+    }
+    // Both are in Find Action.
+    expect(getAction("dotnet.format")).toMatchObject({ title: "Run dotnet format" });
+    expect(getAction("dotnet.format")!.hidden).toBeFalsy();
+    expect(getAction("dotnet.formatVerify")!.hidden).toBeFalsy();
   });
 
   it("keeps .NET solutions and projects visible in the Project tool window's file tree", () => {

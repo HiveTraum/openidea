@@ -1,17 +1,34 @@
 import { describe, expect, it } from "vitest";
-import { splitCommandLine } from "./commandLine";
 import { usePlatform } from "./platformInfo";
 import { DEFAULT_WORKFLOW, validateVcs, validateWorkflow } from "./workflowSettings";
 
 describe("validateWorkflow", () => {
+  it("keeps Rearrange code on save off unless switched on", () => {
+    expect(validateWorkflow({}).actionsOnSave).toEqual({ optimizeImports: false, rearrange: false, cleanup: false });
+    expect(validateWorkflow({ actionsOnSave: { rearrange: true } }).actionsOnSave.rearrange).toBe(true);
+    expect(validateWorkflow({ actionsOnSave: { rearrange: "yes" } }).actionsOnSave.rearrange).toBe(false);
+  });
+
   it("keeps Subversion's interactive mode on unless switched off", () => {
     expect(validateVcs({}).svn).toEqual({
       executable: "",
       interactive: true,
       useCustomConfigDir: false,
       configDir: "",
+      branchConfigurations: {},
     });
-    const svn = { executable: "/opt/svn", interactive: false, useCustomConfigDir: true, configDir: "/tmp/svn" };
+    const svn = {
+      executable: "/opt/svn",
+      interactive: false,
+      useCustomConfigDir: true,
+      configDir: "/tmp/svn",
+      branchConfigurations: {
+        "https://svn.example.com/repos/app": {
+          trunkUrl: "https://svn.example.com/repos/app/trunk",
+          branchLocations: ["https://svn.example.com/repos/app/branches"],
+        },
+      },
+    };
     expect(validateVcs({ svn }).svn).toEqual(svn);
     expect(validateVcs({ svn: { interactive: "no" } }).svn.interactive).toBe(true);
   });
@@ -70,6 +87,24 @@ describe("validateWorkflow", () => {
     expect(DEFAULT_WORKFLOW.vcs.git.syncBranchOperations).toBe(true);
     expect(sync(false)).toBe(false);
     expect(sync("off")).toBe(true);
+  });
+
+  it("shows the branch beside repository roots in the Project view unless switched off", () => {
+    const show = (showBranchInProjectView: unknown) =>
+      validateWorkflow({ vcs: { git: { showBranchInProjectView } } }).vcs.git.showBranchInProjectView;
+    expect(DEFAULT_WORKFLOW.vcs.git.showBranchInProjectView).toBe(true);
+    expect(show(undefined)).toBe(true);
+    expect(show(false)).toBe(false);
+    expect(show("on")).toBe(true);
+  });
+
+  it("keeps incoming/outgoing counts and working-tree markers off unless switched on", () => {
+    const details = (showSyncDetailsInProjectView: unknown) =>
+      validateWorkflow({ vcs: { git: { showSyncDetailsInProjectView } } }).vcs.git.showSyncDetailsInProjectView;
+    expect(DEFAULT_WORKFLOW.vcs.git.showSyncDetailsInProjectView).toBe(false);
+    expect(details(undefined)).toBe(false);
+    expect(details(true)).toBe(true);
+    expect(details("yes")).toBe(false);
   });
 
   it("records the cherry-pick origin unless explicitly turned off", () => {
@@ -136,21 +171,32 @@ describe("validateWorkflow", () => {
 
   it("defaults Build tool window open/focus and rejects unknown values", () => {
     expect(DEFAULT_WORKFLOW.build).toEqual({
-      openToolWindow: "always",
+      openToolWindow: "onError",
       focusToolWindow: "never",
       xcodeIndexBuild: true,
+      javacOptions: "",
     });
     expect(
-      validateWorkflow({ build: { openToolWindow: "onError", focusToolWindow: "always", xcodeIndexBuild: false } })
-        .build,
+      validateWorkflow({
+        build: { openToolWindow: "always", focusToolWindow: "always", xcodeIndexBuild: false, javacOptions: "-g" },
+      }).build,
     ).toEqual({
-      openToolWindow: "onError",
+      openToolWindow: "always",
       focusToolWindow: "always",
       xcodeIndexBuild: false,
+      javacOptions: "-g",
     });
     expect(
       validateWorkflow({ build: { openToolWindow: "sometimes", focusToolWindow: 1, xcodeIndexBuild: "no" } }).build,
     ).toEqual(DEFAULT_WORKFLOW.build);
+  });
+
+  it("accepts only positive whole MiB values for the resident javac heap", () => {
+    const heap = (javacHeapMb: unknown) => validateWorkflow({ build: { javacHeapMb } }).build.javacHeapMb;
+    expect(heap(4096)).toBe(4096);
+    for (const value of [undefined, null, 0, -1, 1.5, "4096", "4g", Infinity, 2 ** 32]) {
+      expect(heap(value)).toBeUndefined();
+    }
   });
 
   it("defaults debugger hotSwapAfterCompile to ask and validates enum options", () => {
@@ -160,6 +206,13 @@ describe("validateWorkflow", () => {
     );
     expect(validateWorkflow({ debugger: { hotSwapAfterCompile: "never" } }).debugger.hotSwapAfterCompile).toBe("never");
     expect(validateWorkflow({ debugger: { hotSwapAfterCompile: "invalid" } }).debugger.hotSwapAfterCompile).toBe("ask");
+  });
+
+  it("defaults debugger builtInServerPort to 63342 and clamps to valid unprivileged ports", () => {
+    expect(DEFAULT_WORKFLOW.debugger.builtInServerPort).toBe(63342);
+    expect(validateWorkflow({ debugger: { builtInServerPort: 63341 } }).debugger.builtInServerPort).toBe(63341);
+    expect(validateWorkflow({ debugger: { builtInServerPort: 80 } }).debugger.builtInServerPort).toBe(1024);
+    expect(validateWorkflow({ debugger: { builtInServerPort: 70000 } }).debugger.builtInServerPort).toBe(65535);
   });
 
   it("defaults C/C++ debugger paths to empty and accepts absolute and relative paths", () => {
@@ -213,13 +266,5 @@ describe("validateWorkflow", () => {
       ["x", "Lint"],
       ["x_", "Again"],
     ]);
-  });
-});
-
-describe("splitCommandLine", () => {
-  it("honours quotes and escapes", () => {
-    expect(splitCommandLine(`/bin/zsh --login`)).toEqual(["/bin/zsh", "--login"]);
-    expect(splitCommandLine(`sh -c "echo 'a b'" x\\ y ''`)).toEqual(["sh", "-c", "echo 'a b'", "x y", ""]);
-    expect(splitCommandLine("  ")).toEqual([]);
   });
 });

@@ -6,6 +6,7 @@ mod compare;
 mod decode_stream;
 mod encoding;
 mod ops;
+mod packages;
 mod private;
 mod rules;
 mod watch;
@@ -20,26 +21,31 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use archive::{
-    ARCHIVE_EXTENSIONS, archive_entry_path, archive_root, is_archive_file, is_archive_path, read_archive_dir,
-    read_archive_entry, split_archive_path,
+    ARCHIVE_EXTENSIONS, archive_entry_path, archive_file_names, archive_root, is_archive_file, is_archive_path,
+    read_archive_dir, read_archive_entry, split_archive_path,
 };
 pub use bytes::{
     ByteRange, FileProbe, MAX_IMAGE_SIZE, MAX_RANGE_LEN, base64, content_path_allowed, image_mime, on_local_drive,
-    probe, read_data_url, read_range, same_share,
+    probe, read_data_url, read_image_head, read_range, same_share,
 };
 pub use compare::{
     DirectoryCompareEntry, DirectoryCompareMode, DirectoryCompareProgress, DirectoryCompareStatus, DirectorySyncAction,
     DirectorySyncFailure, DirectorySyncOperation, DirectorySyncProgress, compare_directories, copy_merge,
+    is_archive_comparison_root,
 };
 pub use decode_stream::{DecodedReader, decode_stream};
 use encoding::SNIFF_LEN;
 pub use encoding::{
     Fallback, LARGE_FILE_THRESHOLD, MAX_OPEN_SIZE, READ_ONLY_THRESHOLD, decode_properties_escapes, encode,
-    encode_properties_ascii, save_properties_text, write_atomic, write_atomic_private, write_atomic_strict,
+    encode_properties_ascii, save_file, save_file_strict, save_properties_text, sync, sync_file, write_atomic,
+    write_atomic_private, write_atomic_strict, write_atomic_unsynced,
 };
+pub use packages::find_package_dir;
 pub use private::create_private_dir;
-pub use rules::ExcludeMatcher;
-pub use watch::{WatchMode, Watcher};
+pub use rules::{ExcludeMatcher, GitignoreStack};
+#[cfg(windows)]
+pub use watch::RecursiveWatchSet;
+pub use watch::{WatchMode, WatchScope, Watcher};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -80,35 +86,33 @@ pub fn mtime_ms(meta: &fs::Metadata) -> f64 {
 
 /// Case-insensitive natural ordering: `file2 < file10`, `a < B`.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
+    // The unread tails: every step borrows from the names, so sorting a folder does not allocate here.
+    let (mut x, mut y) = (a, b);
     loop {
-        match (x.peek().copied(), y.peek().copied()) {
+        match (x.chars().next(), y.chars().next()) {
             (None, None) => break,
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
-                let take = |it: &mut std::iter::Peekable<std::str::Chars<'_>>| {
-                    let mut s = String::new();
-                    while let Some(c) = it.peek().copied().filter(char::is_ascii_digit) {
-                        s.push(c);
-                        it.next();
-                    }
-                    s
-                };
-                let (n, m) = (take(&mut x), take(&mut y));
+                let split = |s: &str| s.bytes().position(|b| !b.is_ascii_digit()).unwrap_or(s.len());
+                let ((n, rest_x), (m, rest_y)) = (x.split_at(split(x)), y.split_at(split(y)));
                 let (nt, mt) = (n.trim_start_matches('0'), m.trim_start_matches('0'));
                 let ord = nt.len().cmp(&mt.len()).then_with(|| nt.cmp(mt)).then_with(|| n.len().cmp(&m.len()));
                 if ord != Ordering::Equal {
                     return ord;
                 }
+                (x, y) = (rest_x, rest_y);
             }
             (Some(c), Some(d)) => {
-                let ord = c.to_lowercase().cmp(d.to_lowercase());
+                let ord = if c.is_ascii() && d.is_ascii() {
+                    c.to_ascii_lowercase().cmp(&d.to_ascii_lowercase())
+                } else {
+                    c.to_lowercase().cmp(d.to_lowercase())
+                };
                 if ord != Ordering::Equal {
                     return ord;
                 }
-                x.next();
-                y.next();
+                (x, y) = (&x[c.len_utf8()..], &y[d.len_utf8()..]);
             }
         }
     }
@@ -124,15 +128,22 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 ///
 /// Inside an archive (`<archive>!/<entry>`, or the archive file itself) lists its entries.
 pub fn read_dir(dir: &Path, excludes: &[String]) -> IdeResult<Vec<FileEntry>> {
-    read_dir_with(dir, excludes, None)
+    read_dir_in(dir, dir, excludes)
+}
+
+/// Like [`read_dir`], but anchors exclusions at the repository enclosing `root`, or at `root` outside Git.
+pub fn read_dir_in(dir: &Path, root: &Path, excludes: &[String]) -> IdeResult<Vec<FileEntry>> {
+    read_dir_with(dir, excludes, None, Some(root))
 }
 
 /// [`read_dir`] matching `.gitignore` / `.ignore` with `shared` rules (a watcher's, kept current by its
 /// events) instead of rules looked up afresh: on a network share each lookup is several round trips.
+/// When the directory has no enclosing repository, `exclude_base` anchors root-relative excludes.
 pub(crate) fn read_dir_with(
     dir: &Path,
     excludes: &[String],
     shared: Option<&rules::GitignoreStack>,
+    exclude_base: Option<&Path>,
 ) -> IdeResult<Vec<FileEntry>> {
     if let Some((archive, entry)) = split_archive_path(dir) {
         return read_archive_dir(&archive, &entry);
@@ -147,13 +158,16 @@ pub(crate) fn read_dir_with(
     let gitignore = match shared {
         Some(shared) => shared,
         None => {
-            fresh = rules::GitignoreStack::cached(dir);
+            // Nested repositories have their own ignore rules, not their own project exclusion roots.
+            fresh = rules::GitignoreStack::cached(exclude_base.unwrap_or(dir));
             &fresh
         }
     };
-    let base = gitignore.repo_root().unwrap_or(dir).to_path_buf();
+    let base = gitignore.repo_root().or(exclude_base).unwrap_or(dir).to_path_buf();
     let excludes = ExcludeMatcher::new(excludes);
 
+    // Some file system drivers (WinBtrfs) list an entry more than once: the tree keys rows by path.
+    let mut seen = std::collections::HashSet::new();
     let listed: Vec<fs::DirEntry> = fs::read_dir(dir)?
         .filter_map(|entry| match entry {
             Ok(e) => Some(e),
@@ -162,6 +176,7 @@ pub(crate) fn read_dir_with(
                 None
             }
         })
+        .filter(|e| seen.insert(e.file_name()))
         .collect();
     // On Windows `DirEntry::metadata` comes with the listing (FindNextFileW) at no further
     // cost; a separate stat per entry was one network round trip each on an SMB share.
@@ -285,12 +300,12 @@ pub fn load_text_as(path: &Path, encoding: &str) -> IdeResult<LoadedText> {
     encoding::load_text_as(path, encoding)
 }
 
-/// Writes atomically (temp file + rename), re-encoding to `encoding`.
-/// Returns the new mtime in ms. Fails with `InvalidInput` when the text has
-/// characters `encoding` cannot represent (rather than corrupting them).
+/// [`save_file`] of `text` encoded in `encoding`. Returns the new mtime in ms. Fails with
+/// `InvalidInput` when the text has characters `encoding` cannot represent (rather than
+/// corrupting them).
 pub fn save_text(path: &Path, text: &str, encoding: &str, has_bom: bool) -> IdeResult<f64> {
     let bytes = encode(text, encoding, has_bom)?;
-    write_atomic(path, &bytes)
+    save_file(path, &bytes)
 }
 
 /// Creates an empty file (and missing parent directories). Fails with
@@ -322,10 +337,21 @@ pub fn rename(from: &Path, to: &Path) -> IdeResult<()> {
 pub fn validate_rename(from: &Path, to: &Path) -> IdeResult<()> {
     ops::validate_rename(from, to)
 }
+/// Whether two existing paths reach the same file or folder, however they are spelled:
+/// through links, with another case or with a trailing separator.
+pub fn same_file(a: &Path, b: &Path) -> IdeResult<bool> {
+    ops::reach_same_file(a, b)
+}
 /// Moves to the OS trash (recoverable), like IDEA's safe delete for files.
-/// Deletes permanently when the trash is unavailable.
+/// When the trash is unavailable (or the system has none, see [`has_trash`]) the item
+/// stays in place and the error is `Unavailable` with `ErrorData::TrashUnavailable`,
+/// its message the reason; [`delete_permanently`] is then the caller's choice.
 pub fn delete(path: &Path) -> IdeResult<()> {
     ops::delete(path, !cfg!(test))
+}
+/// Whether this system has a trash [`delete`] can move items to (none on Android).
+pub fn has_trash() -> bool {
+    ops::has_trash()
 }
 /// Deletes without going through the trash.
 pub fn delete_permanently(path: &Path) -> IdeResult<()> {
@@ -344,10 +370,18 @@ pub fn copy(from: &Path, to: &Path) -> IdeResult<()> {
 /// boundary for the outer repository's rules. Symlinks to files are visited, symlinked
 /// directories are not followed.
 pub fn walk_files(root: &Path, excludes: &[String], visit: impl Fn(&Path) + Send + Sync) {
+    walk_files_below(root, root, excludes, visit);
+}
+
+/// [`walk_files`] for the folder `dir` of the project `root`; nothing when `dir` is excluded.
+pub fn walk_files_below(root: &Path, dir: &Path, excludes: &[String], visit: impl Fn(&Path) + Send + Sync) {
     let excludes = Arc::new(ExcludeMatcher::new(excludes));
+    if dir.strip_prefix(root).is_ok_and(|rel| !rel.as_os_str().is_empty() && excludes.is_excluded(rel)) {
+        return;
+    }
     let base = root.to_path_buf();
-    let mut builder = ignore::WalkBuilder::new(root);
-    builder.hidden(false).require_git(ide_core::ignored::inside_git_repo(root)).follow_links(false);
+    let mut builder = ignore::WalkBuilder::new(dir);
+    builder.hidden(false).require_git(ide_core::ignored::inside_git_repo(dir)).follow_links(false);
     builder.filter_entry(move |entry| {
         if entry.depth() > 0 && entry.file_name() == ".git" {
             return false;
@@ -395,8 +429,43 @@ pub struct FsBatch {
     /// below ignored folders. Kept apart from worktree changes (no Local History,
     /// deployment or `fsChanged`): the index tracks their filenames, not contents.
     pub ignored: Vec<PathBuf>,
+    /// The ignored entries language servers follow (files, plus removed paths whose kind
+    /// is no longer known), with the change that produced them. A generated type file
+    /// that appears reloads the server's project; an edited one only updates its snapshot.
+    pub ignored_changes: PathChanges,
     /// Subtrees whose ignore rules changed (including repository-level rules).
     pub ignore_rules: Vec<PathBuf>,
+    /// Files changed, created or removed in generated source folders below excluded or
+    /// ignored build output (see [`is_generated_source`]). Only language servers hear of
+    /// them: a code generator's output reaches a running server without a restart, while
+    /// the rest of the build folder stays out of the project's views and index.
+    pub generated: PathChanges,
+    /// The OS dropped events (FSEvents "must scan subdirs" during a large checkout, inotify
+    /// queue overflow): files in this scope may have changed without being listed above.
+    pub rescan: Option<WatchScope>,
+}
+
+/// Files created, modified or removed in one batch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PathChanges {
+    pub created: Vec<PathBuf>,
+    pub modified: Vec<PathBuf>,
+    pub removed: Vec<PathBuf>,
+}
+
+impl PathChanges {
+    pub fn is_empty(&self) -> bool {
+        self.created.is_empty() && self.modified.is_empty() && self.removed.is_empty()
+    }
+}
+
+/// Whether `rel` (relative to a project folder) is in a folder build tools write generated
+/// sources to: Maven's `generated-sources` / `generated-test-sources` and Gradle's
+/// `build/generated`.
+pub fn is_generated_source(rel: &Path) -> bool {
+    let parts: Vec<_> = rel.components().map(|c| c.as_os_str()).collect();
+    parts.iter().any(|p| *p == "generated-sources" || *p == "generated-test-sources")
+        || parts.windows(2).any(|w| w[0] == "build" && w[1] == "generated")
 }
 
 impl FsBatch {
@@ -407,7 +476,10 @@ impl FsBatch {
             && self.vcs.is_empty()
             && self.excluded_dirs.is_empty()
             && self.ignored.is_empty()
+            && self.ignored_changes.is_empty()
             && self.ignore_rules.is_empty()
+            && self.generated.is_empty()
+            && self.rescan.is_none()
     }
 }
 
@@ -452,6 +524,165 @@ mod tests {
     }
 
     #[test]
+    fn natural_ordering_edge_cases() {
+        use Ordering::{Equal, Greater, Less};
+        let nines = format!("v{}", "9".repeat(39));
+        let big = format!("v1{}", "0".repeat(39));
+        let next = format!("v1{}1", "0".repeat(38));
+        let (big_b, next_a) = (format!("{big}b"), format!("{next}a"));
+        let cases: &[(&str, &str, Ordering)] = &[
+            // Equal values: more leading zeros sorts later, before the rest of the name is read.
+            ("a01", "a1", Greater),
+            ("a001", "a01", Greater),
+            ("a01b", "a1c", Greater),
+            ("0", "00", Less),
+            ("00", "1", Less),
+            // Digit runs compare by value, past what a u64 holds.
+            ("a9", "a10", Less),
+            ("a10", "a9z", Greater),
+            (&big, &nines, Greater),
+            (&big, &next, Less),
+            (&big_b, &next_a, Less),
+            // Digits at the start and end, and against other characters.
+            ("2a", "10a", Less),
+            ("file", "file1", Less),
+            ("10", "a", Less),
+            ("1", "_", Less),
+            ("a1", "a_", Less),
+            // Case is ignored until the strings are otherwise the same.
+            ("A", "a", Less),
+            ("a", "B", Less),
+            ("File1", "file1", Less),
+            ("fileA2", "filea10", Less),
+            ("AB", "a", Greater),
+            // Each character is compared by its own lowercase form, which may be several characters.
+            ("İ", "i", Greater),
+            ("İa", "iz", Greater),
+            ("İ", "i\u{307}", Greater),
+            ("İ", "j", Less),
+            ("ß", "ss", Greater),
+            ("ß", "z", Greater),
+            ("ẞ", "ß", Greater),
+            ("Σ", "σ", Less),
+            ("Σ", "ς", Greater),
+            ("É", "é", Less),
+            ("É", "f", Greater),
+            // Only ASCII digits form numbers.
+            ("٢", "١٠", Greater),
+            ("１０", "２", Less),
+            ("9", "١", Less),
+            ("1١", "10", Less),
+            // Empty names and prefixes.
+            ("", "", Equal),
+            ("", "a", Less),
+            ("", "0", Less),
+            ("ab", "abc", Less),
+            ("a1", "a1a", Less),
+            ("A", "aa", Less),
+        ];
+        for &(a, b, expected) in cases {
+            assert_eq!(natural_cmp(a, b), expected, "{a:?} vs {b:?}");
+            assert_eq!(natural_cmp(b, a), expected.reverse(), "{b:?} vs {a:?}");
+        }
+    }
+
+    /// The comparator as first written, kept as the oracle for the order it defined.
+    fn natural_cmp_reference(a: &str, b: &str) -> Ordering {
+        let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
+        loop {
+            match (x.peek().copied(), y.peek().copied()) {
+                (None, None) => break,
+                (None, Some(_)) => return Ordering::Less,
+                (Some(_), None) => return Ordering::Greater,
+                (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
+                    let take = |it: &mut std::iter::Peekable<std::str::Chars<'_>>| {
+                        let mut s = String::new();
+                        while let Some(c) = it.peek().copied().filter(char::is_ascii_digit) {
+                            s.push(c);
+                            it.next();
+                        }
+                        s
+                    };
+                    let (n, m) = (take(&mut x), take(&mut y));
+                    let (nt, mt) = (n.trim_start_matches('0'), m.trim_start_matches('0'));
+                    let ord = nt.len().cmp(&mt.len()).then_with(|| nt.cmp(mt)).then_with(|| n.len().cmp(&m.len()));
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                (Some(c), Some(d)) => {
+                    let ord = c.to_lowercase().cmp(d.to_lowercase());
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                    x.next();
+                    y.next();
+                }
+            }
+        }
+        a.cmp(b)
+    }
+
+    #[test]
+    fn natural_ordering_matches_reference() {
+        const PARTS: &[&str] = &[
+            "0",
+            "00",
+            "1",
+            "9",
+            "10",
+            "1234567890123456789012345678901234567890",
+            "a",
+            "A",
+            "b",
+            "z",
+            "i",
+            "İ",
+            "\u{307}",
+            "s",
+            "ß",
+            "ẞ",
+            "σ",
+            "Σ",
+            "ς",
+            "é",
+            "É",
+            "中",
+            "١",
+            "１",
+            "😀",
+            "_",
+            ".",
+            "-",
+            " ",
+        ];
+        let mut state = 0x5EED_u64;
+        let mut next = move |n: usize| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % n
+        };
+        let mut names = Vec::new();
+        for _ in 0..2_000 {
+            let parts: Vec<&str> = (0..next(8)).map(|_| PARTS[next(PARTS.len())]).collect();
+            // A sibling that shares a prefix, so comparisons reach past the first few characters.
+            let mut sibling = parts.clone();
+            sibling.truncate(next(parts.len() + 1));
+            sibling.extend((0..next(3)).map(|_| PARTS[next(PARTS.len())]));
+            names.push(parts.concat());
+            names.push(sibling.concat());
+        }
+        for (i, a) in names.iter().enumerate() {
+            for b in [&names[i ^ 1], &names[next(names.len())], a] {
+                assert_eq!(natural_cmp(a, b), natural_cmp_reference(a, b), "{a:?} vs {b:?}");
+            }
+        }
+        let mut expected = names.clone();
+        expected.sort_by(|a, b| natural_cmp_reference(a, b));
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(names, expected);
+    }
+
+    #[test]
     fn decodes_text_like_the_editor() {
         let (gbk, _, _) = encoding_rs::GBK.encode("// 中文搜索验证 Chinese");
         assert_eq!(decode_text(&gbk, Some("gbk")).as_deref(), Some("// 中文搜索验证 Chinese"));
@@ -487,6 +718,45 @@ mod tests {
         delete(&f).unwrap();
         assert!(!f.exists());
         assert_eq!(delete(&f).unwrap_err().kind, ide_core::error::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_failed_trash_keeps_the_item_and_says_why() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("x");
+        fs::write(&f, "1").unwrap();
+        let err = ops::delete_with(&f, true, |_| Err("the volume has no Trash".into())).unwrap_err();
+        assert_eq!(err.kind, ide_core::error::ErrorKind::Unavailable);
+        assert_eq!(err.data, Some(ide_core::error::ErrorData::TrashUnavailable));
+        assert_eq!(err.message, "the volume has no Trash");
+        assert_eq!(fs::read_to_string(&f).unwrap(), "1");
+
+        let dir = tmp.path().join("d");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        ops::delete_with(&dir, true, |_| Err("no".into())).unwrap_err();
+        assert!(dir.join("sub").is_dir());
+
+        let mut trashed = None;
+        ops::delete_with(&f, true, |p| {
+            trashed = Some(p.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(trashed.as_deref(), Some(f.as_path()));
+    }
+
+    #[test]
+    fn deleting_without_the_trash_is_permanent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("x");
+        fs::write(&f, "1").unwrap();
+        ops::delete_with(&f, false, |_| panic!("the trash is not used")).unwrap();
+        assert!(!f.exists());
+        let dir = tmp.path().join("d");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/y"), "2").unwrap();
+        delete_permanently(&dir).unwrap();
+        assert!(!dir.exists());
     }
 }
 

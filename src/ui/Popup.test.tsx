@@ -1,14 +1,26 @@
 import { useRef, useState } from "react";
-import { describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { getContext, setContext } from "@/platform/context";
 import { registerAction } from "@/platform/actions";
 import { usePlatform } from "@/platform/platformInfo";
+import { installKeyboardDispatcher, useKeymap } from "@/platform/keymap";
 import { Popup } from "./Popup";
 import { ContextMenuHost, Menu, MenuList, hideContextMenu, showContextMenu, useContextMenuStore } from "./Menu";
 import menuStyles from "./Menu.module.css";
+import speedSearchStyles from "./SpeedSearchQuery.module.css";
 import popupStyles from "./Popup.module.css";
 import { Dialog } from "./Dialog";
+import { Icon } from "./icons";
+
+/**
+ * Types `text` into the focused menu one key at a time, as speed search sees it.
+ */
+function typeInMenu(text: string) {
+  for (const key of text) {
+    fireEvent.keyDown(document.activeElement!, { key });
+  }
+}
 
 function Harness({ onClose }: { onClose?: (r: string) => void }) {
   const [open, setOpen] = useState(true);
@@ -33,6 +45,25 @@ function Harness({ onClose }: { onClose?: (r: string) => void }) {
 }
 
 describe("Popup", () => {
+  it("skips a disabled autofocus control", () => {
+    render(
+      <Popup open anchor={{ x: 0, y: 0 }} onClose={() => {}}>
+        <input disabled data-autofocus />
+        <button data-autofocus>Choose</button>
+      </Popup>,
+    );
+    expect(document.activeElement).toBe(screen.getByText("Choose"));
+  });
+
+  it("keeps focus inside when the requested target cannot take focus", () => {
+    render(
+      <Popup open anchor={{ x: 0, y: 0 }} onClose={() => {}}>
+        <div data-autofocus />
+      </Popup>,
+    );
+    expect(document.activeElement).toBe(screen.getByRole("dialog"));
+  });
+
   it("closes on Escape, publishes popupOpen and restores focus", () => {
     const onClose = vi.fn();
     const anchorFocus = document.createElement("button");
@@ -48,6 +79,26 @@ describe("Popup", () => {
     expect(getContext().popupOpen).toBe(false);
     expect(document.activeElement).toBe(anchorFocus);
     anchorFocus.remove();
+  });
+
+  it("consumes just the dismissing phone tap, even when the popup unmounts before click", () => {
+    const root = document.documentElement;
+    root.dataset.formFactor = "phone";
+    try {
+      render(<Harness />);
+      const outside = screen.getByText("outside");
+      const click = vi.fn();
+      outside.addEventListener("click", click);
+      fireEvent.pointerDown(outside, { pointerType: "touch" });
+      expect(screen.queryByRole("dialog")).toBeNull();
+      fireEvent.click(outside, { detail: 1 });
+      expect(click).not.toHaveBeenCalled();
+      fireEvent.pointerDown(outside, { pointerType: "touch" });
+      fireEvent.click(outside, { detail: 1 });
+      expect(click).toHaveBeenCalledOnce();
+    } finally {
+      delete root.dataset.formFactor;
+    }
   });
 
   it("closes on outside pointer down but not inside or on the anchor", () => {
@@ -98,6 +149,152 @@ describe("Popup", () => {
 
   it("resizes by its right edge, bottom edge and corner within the minimums, and reports each size", () => {
     const onResized = vi.fn();
+    const onResizeStart = vi.fn();
+    render(
+      <Popup
+        open
+        anchor={{ x: 0, y: 0 }}
+        onClose={() => {}}
+        aria-label="Branches"
+        resizable="both"
+        minWidth={200}
+        minHeight={100}
+        initialSize={{ w: 400, h: 300 }}
+        onResizeStart={onResizeStart}
+        onResized={onResized}
+      >
+        <div>rows</div>
+      </Popup>,
+    );
+    const popup = screen.getByRole("dialog", { name: "Branches" });
+    expect([popup.style.width, popup.style.height]).toEqual(["400px", "300px"]);
+    expect(popup.hasAttribute("data-resized")).toBe(true);
+    // jsdom lays nothing out: the popup measures what its style says, at the origin.
+    popup.getBoundingClientRect = () =>
+      new DOMRect(0, 0, parseFloat(popup.style.width), parseFloat(popup.style.height));
+    fireEvent.pointerDown(screen.getByRole("separator", { name: "Resize" }), { button: 0 });
+    fireEvent.pointerUp(window);
+    expect(onResizeStart).not.toHaveBeenCalled();
+    const drag = (handle: Element, dx: number, dy: number) => {
+      fireEvent.pointerDown(handle, { button: 0, clientX: 0, clientY: 0 });
+      fireEvent.pointerMove(window, { buttons: 1, clientX: dx, clientY: dy });
+      fireEvent.pointerUp(window);
+      return [popup.style.width, popup.style.height];
+    };
+    expect(drag(popup.querySelector(`.${popupStyles.resizeRight}`)!, 100, 50)).toEqual(["500px", "300px"]);
+    expect(drag(popup.querySelector(`.${popupStyles.resizeBottom}`)!, 50, -100)).toEqual(["500px", "200px"]);
+    expect(drag(screen.getByRole("separator", { name: "Resize" }), -1000, -1000)).toEqual(["200px", "100px"]);
+    expect(onResized.mock.calls).toEqual([[{ w: 500, h: 300 }], [{ w: 500, h: 200 }], [{ w: 200, h: 100 }]]);
+    expect(onResizeStart).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    ["top-start", "Top", "Right", [50, -100], ["450px", "400px"]],
+    ["top-end", "Top", "Left", [-50, -100], ["450px", "400px"]],
+    ["bottom-end", "Bottom", "Left", [-50, 50], ["450px", "350px"]],
+  ] as const)("resizes a %s popup by the edges away from its anchor", (placement, y, x, [dx, dy], expected) => {
+    render(
+      <Popup
+        open
+        anchor={{ x: 500, y: 500 }}
+        placement={placement}
+        onClose={() => {}}
+        aria-label="Branches"
+        resizable="both"
+        initialSize={{ w: 400, h: 300 }}
+      >
+        <div>rows</div>
+      </Popup>,
+    );
+    // Dragged before jsdom, which lays nothing out, positions it: the placement is the requested one.
+    const popup = screen.getByRole("dialog", { name: "Branches" });
+    // Away from the window's origin, so there is room to grow to the left and up.
+    popup.getBoundingClientRect = () =>
+      new DOMRect(500, 400, parseFloat(popup.style.width), parseFloat(popup.style.height));
+    const corner = screen.getByRole("separator", { name: "Resize" });
+    fireEvent.pointerDown(corner, { button: 0, clientX: 0, clientY: 0 });
+    fireEvent.pointerMove(window, { buttons: 1, clientX: dx, clientY: dy });
+    fireEvent.pointerUp(window);
+    expect([popup.style.width, popup.style.height]).toEqual(expected);
+    expect(popup.querySelector(`.${popupStyles[`resize${y}`]}`)).not.toBeNull();
+    expect(popup.querySelector(`.${popupStyles[`resize${x}`]}`)).not.toBeNull();
+  });
+
+  it("holds the anchored top-left corner when resizing a viewport-shifted bottom-start popup", () => {
+    render(
+      <Popup
+        open
+        anchor={{ x: 600, y: 450 }}
+        onClose={() => {}}
+        aria-label="Targets"
+        resizable="both"
+        initialSize={{ w: 700, h: 500 }}
+      >
+        <div>rows</div>
+      </Popup>,
+    );
+    const popup = screen.getByRole("dialog", { name: "Targets" });
+    popup.getBoundingClientRect = () =>
+      new DOMRect(200, 150, parseFloat(popup.style.width), parseFloat(popup.style.height));
+    fireEvent.pointerDown(screen.getByRole("separator", { name: "Resize" }), { button: 0, clientX: 0, clientY: 0 });
+    fireEvent.pointerMove(window, { buttons: 1, clientX: -150, clientY: -100 });
+    fireEvent.pointerUp(window);
+    expect([popup.style.width, popup.style.height]).toEqual(["550px", "400px"]);
+    expect([popup.style.left, popup.style.top]).toEqual(["200px", "150px"]);
+    fireEvent(window, new Event("resize"));
+    expect([popup.style.left, popup.style.top]).not.toEqual(["200px", "150px"]);
+  });
+
+  it("keeps a centered popup centered instead of pinning left/top on resize", () => {
+    render(
+      <Popup
+        open
+        anchor="center"
+        onClose={() => {}}
+        aria-label="Centered"
+        resizable="both"
+        initialSize={{ w: 400, h: 300 }}
+      >
+        <div>rows</div>
+      </Popup>,
+    );
+    const popup = screen.getByRole("dialog", { name: "Centered" });
+    popup.getBoundingClientRect = () =>
+      new DOMRect(312, 234, parseFloat(popup.style.width), parseFloat(popup.style.height));
+    fireEvent.pointerDown(screen.getByRole("separator", { name: "Resize" }), { button: 0, clientX: 0, clientY: 0 });
+    fireEvent.pointerMove(window, { buttons: 1, clientX: 60, clientY: 40 });
+    fireEvent.pointerUp(window);
+    expect([popup.style.width, popup.style.height]).toEqual(["460px", "340px"]);
+    expect([popup.style.left, popup.style.top]).toEqual(["", ""]);
+  });
+
+  it("lets go of the held edges when the window is resized, keeping the size", () => {
+    render(
+      <Popup
+        open
+        anchor={{ x: 500, y: 500 }}
+        placement="top-end"
+        onClose={() => {}}
+        aria-label="Branches"
+        resizable="both"
+        initialSize={{ w: 400, h: 300 }}
+      >
+        <div>rows</div>
+      </Popup>,
+    );
+    const popup = screen.getByRole("dialog", { name: "Branches" });
+    popup.getBoundingClientRect = () => new DOMRect(500, 400, 400, 300);
+    fireEvent.pointerDown(screen.getByRole("separator", { name: "Resize" }), { button: 0, clientX: 0, clientY: 0 });
+    fireEvent.pointerMove(window, { buttons: 1, clientX: -50, clientY: -50 });
+    fireEvent.pointerUp(window);
+    expect([popup.style.right, popup.style.bottom]).not.toContain("");
+    fireEvent(window, new Event("resize"));
+    expect([popup.style.right, popup.style.bottom]).toEqual(["", ""]);
+    expect([popup.style.width, popup.style.height]).toEqual(["450px", "350px"]);
+  });
+
+  it("releases resize listeners and cursor lock when pointercancel interrupts a resize", () => {
+    const onResized = vi.fn();
     render(
       <Popup
         open
@@ -114,21 +311,16 @@ describe("Popup", () => {
       </Popup>,
     );
     const popup = screen.getByRole("dialog", { name: "Branches" });
-    expect([popup.style.width, popup.style.height]).toEqual(["400px", "300px"]);
-    expect(popup.hasAttribute("data-resized")).toBe(true);
-    // jsdom lays nothing out: the popup measures what its style says, at the origin.
     popup.getBoundingClientRect = () =>
       new DOMRect(0, 0, parseFloat(popup.style.width), parseFloat(popup.style.height));
-    const drag = (handle: Element, dx: number, dy: number) => {
-      fireEvent.pointerDown(handle, { button: 0, clientX: 0, clientY: 0 });
-      fireEvent.pointerMove(window, { buttons: 1, clientX: dx, clientY: dy });
-      fireEvent.pointerUp(window);
-      return [popup.style.width, popup.style.height];
-    };
-    expect(drag(popup.querySelector(`.${popupStyles.resizeRight}`)!, 100, 50)).toEqual(["500px", "300px"]);
-    expect(drag(popup.querySelector(`.${popupStyles.resizeBottom}`)!, 50, -100)).toEqual(["500px", "200px"]);
-    expect(drag(screen.getByRole("separator", { name: "Resize" }), -1000, -1000)).toEqual(["200px", "100px"]);
-    expect(onResized.mock.calls).toEqual([[{ w: 500, h: 300 }], [{ w: 500, h: 200 }], [{ w: 200, h: 100 }]]);
+    fireEvent.pointerDown(screen.getByRole("separator", { name: "Resize" }), { button: 0, clientX: 0, clientY: 0 });
+    fireEvent.pointerMove(window, { buttons: 1, clientX: 60, clientY: 40 });
+    fireEvent.pointerCancel(window);
+    expect(onResized).toHaveBeenCalledTimes(1);
+    expect(onResized).toHaveBeenCalledWith({ w: 460, h: 340 });
+    expect(document.querySelector("[data-drag-cursor-surface]")).toBeNull();
+    fireEvent.pointerMove(window, { buttons: 1, clientX: 200, clientY: 200 });
+    expect([popup.style.width, popup.style.height]).toEqual(["460px", "340px"]);
   });
 
   it("has no resize handles and ignores a remembered size unless resizable", () => {
@@ -290,6 +482,30 @@ describe("Menu action enablement", () => {
     }
   });
 
+  it("keeps the text selection a context menu was opened on in a detached window's document", async () => {
+    render(<ContextMenuHost />);
+    const frame = document.body.appendChild(document.createElement("iframe"));
+    const doc = frame.contentDocument!;
+    // WebKit drops the page's selection whenever focus moves.
+    const drop = () => doc.getSelection()!.removeAllRanges();
+    doc.addEventListener("focusin", drop);
+    try {
+      const p = doc.body.appendChild(doc.createElement("p"));
+      p.textContent = "Selected text";
+      doc.getSelection()!.setBaseAndExtent(p.firstChild!, 0, p.firstChild!, 8);
+      const press = new MouseEvent("contextmenu", { bubbles: true });
+      p.dispatchEvent(press);
+      act(() => showContextMenu(press, [{ label: "Copy", run: () => undefined }]));
+      expect(doc.getSelection()!.toString()).toBe("Selected");
+      act(() => hideContextMenu());
+      await act(async () => {});
+      expect(doc.getSelection()!.toString()).toBe("Selected");
+    } finally {
+      act(() => hideContextMenu());
+      frame.remove();
+    }
+  });
+
   it("runs an item's modifier action on ⌘-click (macOS) or Ctrl-click, and shows its hint", () => {
     const os = usePlatform.getState().os;
     try {
@@ -314,6 +530,92 @@ describe("Menu action enablement", () => {
     } finally {
       usePlatform.setState({ os });
     }
+  });
+
+  it("marks a row with a submenu by a chevron, or by ⋯ for the row's own actions", () => {
+    const { container } = render(
+      <MenuList
+        items={[
+          { label: "Plain", submenu: [{ label: "Child", run: () => undefined }] },
+          { label: "Actions", submenuIcon: "more", submenu: [{ label: "Child", run: () => undefined }] },
+        ]}
+        onDone={() => {}}
+      />,
+    );
+    const shape = (name: string) => render(<Icon name={name} size={14} />).container.querySelector("svg")!.innerHTML;
+    const marks = Array.from(container.querySelectorAll("[data-menu-submenu-arrow] svg")).map((m) => m.innerHTML);
+    expect(shape("more")).not.toBe(shape("chevron-right"));
+    expect(marks).toEqual([shape("chevron-right"), shape("more")]);
+  });
+
+  it("opens the submenu of a ⋯ row from the dots only, not by hovering or clicking the row", () => {
+    vi.useFakeTimers();
+    try {
+      const run = vi.fn();
+      const { container } = render(
+        <MenuList
+          items={[
+            {
+              label: "Device",
+              performOnSelect: true,
+              run,
+              submenuIcon: "more",
+              submenu: [{ label: "Pin", run: () => undefined }],
+            },
+            { label: "Plain", performOnSelect: true, run, submenu: [{ label: "Other", run: () => undefined }] },
+          ]}
+          onDone={() => {}}
+        />,
+      );
+      const [device, plain] = screen.getAllByRole("menuitem");
+      act(() => {
+        fireEvent.pointerEnter(device!, { clientX: 5, clientY: 5 });
+        vi.advanceTimersByTime(500);
+      });
+      expect(screen.queryByRole("menuitem", { name: "Pin" })).toBeNull();
+
+      act(() => {
+        fireEvent.pointerEnter(plain!, { clientX: 5, clientY: 20 });
+        vi.advanceTimersByTime(500);
+      });
+      expect(screen.getByRole("menuitem", { name: "Other" })).toBeTruthy();
+
+      expect(container.querySelector("[data-menu-submenu-more]")).toHaveAttribute("data-tooltip", "More Actions");
+      fireEvent.click(container.querySelector("[data-menu-submenu-more]")!);
+      expect(run).not.toHaveBeenCalled();
+      expect(screen.getByRole("menuitem", { name: "Pin" })).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows the hint of a ⋯ row as a tooltip, so no native title appears beside the dots' tooltip", () => {
+    render(
+      <MenuList
+        items={[
+          { label: "Device", hint: "UDID-1", submenuIcon: "more", submenu: [{ label: "Pin" }] },
+          { label: "Plain", hint: "UDID-2", submenu: [{ label: "Other" }] },
+        ]}
+        onDone={() => {}}
+      />,
+    );
+    const [device, plain] = screen.getAllByRole("menuitem");
+    expect(device).toHaveAttribute("data-tooltip", "UDID-1");
+    expect(device).not.toHaveAttribute("title");
+    expect(plain).toHaveAttribute("title", "UDID-2");
+  });
+
+  it("runs a ⋯ row when its label is clicked", () => {
+    const run = vi.fn();
+    render(
+      <MenuList
+        items={[{ label: "Device", performOnSelect: true, run, submenuIcon: "more", submenu: [{ label: "Pin" }] }]}
+        onDone={() => {}}
+      />,
+    );
+    fireEvent.click(screen.getByRole("menuitem", { name: /Device/ }));
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("menuitem", { name: "Pin" })).toBeNull();
   });
 
   it("highlights the row under the pointer without moving focus", () => {
@@ -358,8 +660,36 @@ describe("Menu action enablement", () => {
     fireEvent.keyDown(save, { key: "ArrowDown" });
     expect(screen.getByRole("menuitem", { name: "Close" })).toHaveFocus();
     fireEvent.pointerLeave(save);
-    fireEvent.pointerEnter(save);
+    fireEvent.pointerEnter(save, { clientX: 10, clientY: 10 });
     expect(active).toEqual(["Save", "Close", "Save"]);
+  });
+
+  it("keeps the row chosen with the keyboard while rows scroll under a resting pointer", () => {
+    render(<MenuList items={["One", "Two", "Three", "Four"].map((label) => ({ label }))} onDone={() => {}} />);
+    const row = (name: string) => screen.getByRole("menuitem", { name });
+    const at = { clientX: 40, clientY: 20 };
+    fireEvent.pointerEnter(row("One"), at);
+    fireEvent.keyDown(row("One"), { key: "ArrowDown" });
+    fireEvent.pointerLeave(row("One"), at);
+    fireEvent.pointerEnter(row("Four"), at);
+    fireEvent.pointerMove(row("Four"), at);
+    expect(row("Two")).toHaveFocus();
+    fireEvent.keyDown(row("Two"), { key: "ArrowDown" });
+    expect(row("Three")).toHaveFocus();
+    // It hovers again once it moves, though it stays on the row that scrolled under it.
+    expect(row("Four")).toHaveAttribute("tabindex", "-1");
+    fireEvent.pointerMove(row("Four"), { clientX: 41, clientY: 20 });
+    expect(row("Four")).toHaveAttribute("tabindex", "0");
+  });
+
+  it("does not hover the row a menu opened with under the pointer once a key was pressed", () => {
+    render(<MenuList items={["One", "Two", "Three"].map((label) => ({ label }))} onDone={() => {}} />);
+    const row = (name: string) => screen.getByRole("menuitem", { name });
+    row("One").focus();
+    fireEvent.keyDown(row("One"), { key: "Home" });
+    fireEvent.pointerEnter(row("Three"), { clientX: 40, clientY: 20 });
+    fireEvent.keyDown(row("One"), { key: "ArrowDown" });
+    expect(row("Two")).toHaveFocus();
   });
 
   it.each(["enter submenu", "enter padding", "stop", "move away", "switch submenu", "unmount"])(
@@ -504,29 +834,51 @@ describe("Menu action enablement", () => {
       expect(done).toHaveBeenCalledTimes(1);
     });
 
-    it("leaves a digit that numbers no row alone", () => {
+    it("types a digit that numbers no row into the speed search", () => {
       const run = vi.fn();
       render(<MenuList numbers items={[{ label: "Project View", run }]} onDone={() => {}} />);
       fireEvent.keyDown(screen.getByRole("menuitem", { name: "Project View" }), { key: "5" });
       expect(run).not.toHaveBeenCalled();
+      expect(screen.queryByRole("menuitem")).toBeNull();
+      expect(screen.getByRole("menu")).toHaveFocus();
     });
 
-    it("keeps first-letter speed search for non-digit keys", () => {
+    it("filters the rows by typed letters and runs the match on Enter", () => {
       const run = vi.fn();
       render(
         <MenuList
           numbers
           items={[
-            { label: "Project View", run },
-            { label: "Terminal", run: () => {} },
+            { label: "Project View", run: () => {} },
+            { label: "Terminal", run },
           ]}
           onDone={() => {}}
         />,
       );
-      fireEvent.keyDown(screen.getByRole("menuitem", { name: "Project View" }), { key: "t" });
+      typeInMenu("term");
+      expect(screen.getAllByRole("menuitem").map((row) => row.textContent)).toEqual(["Terminal"]);
       expect(screen.getByRole("menuitem", { name: "Terminal" })).toHaveFocus();
-      fireEvent.keyDown(screen.getByRole("menuitem", { name: "Terminal" }), { key: "Enter" });
-      expect(run).not.toHaveBeenCalled();
+      fireEvent.keyDown(document.activeElement!, { key: "Enter" });
+      expect(run).toHaveBeenCalledTimes(1);
+    });
+
+    it("hides the numbers while a query is typed, and types digits into it", () => {
+      const java11 = vi.fn();
+      render(
+        <MenuList
+          numbers
+          items={[
+            { label: "Java 11", run: java11 },
+            { label: "Java 2", run: () => {} },
+          ]}
+          onDone={() => {}}
+        />,
+      );
+      typeInMenu("java ");
+      expect(document.querySelectorAll("[data-menu-number]")).toHaveLength(0);
+      typeInMenu("2");
+      expect(java11).not.toHaveBeenCalled();
+      expect(screen.getAllByRole("menuitem").map((row) => row.textContent)).toEqual(["Java 2"]);
     });
 
     it("does not number submenu rows", () => {
@@ -558,6 +910,363 @@ describe("Menu action enablement", () => {
       act(() => showContextMenu({ x: 0, y: 0 }, rows(3)));
       expect(document.querySelectorAll("[data-menu-number]")).toHaveLength(0);
       act(() => hideContextMenu());
+    });
+  });
+
+  describe("speed search", () => {
+    const rows = (...labels: string[]) => labels.map((label) => ({ label, run: () => {} }));
+    const labels = () => screen.getAllByRole("menuitem").map((row) => row.textContent);
+    const shownQuery = () => document.querySelector(`.${menuStyles.speedQuery}`)?.textContent;
+
+    it("filters the rows as letters are typed, activates the first match and runs it on Enter", () => {
+      const rename = vi.fn();
+      const done = vi.fn();
+      render(
+        <MenuList
+          items={[
+            { label: "Checkout", run: () => {} },
+            { label: "Rebase onto", run: () => {} },
+            { label: "Rename…", run: rename },
+            { label: "Delete", run: () => {} },
+          ]}
+          onDone={done}
+        />,
+      );
+      typeInMenu("re");
+      expect(labels()).toEqual(["Rebase onto", "Rename…"]);
+      expect(screen.getByRole("menuitem", { name: "Rebase onto" })).toHaveFocus();
+      typeInMenu("n");
+      expect(labels()).toEqual(["Rename…"]);
+      const row = screen.getByRole("menuitem", { name: "Rename…" });
+      expect(row).toHaveFocus();
+      expect(row).toHaveClass(menuStyles.active!);
+      expect(Array.from(row.querySelectorAll("mark"), (mark) => mark.textContent)).toEqual(["Ren"]);
+      expect(shownQuery()).toBe("ren");
+      fireEvent.keyDown(row, { key: "Enter" });
+      expect(rename).toHaveBeenCalledTimes(1);
+      expect(done).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps the width it had when typing began until the query is cleared", () => {
+      render(<MenuList items={rows("Open", "Save as a copy", "Close")} onDone={() => {}} />);
+      const menu = screen.getByRole("menu");
+      vi.spyOn(menu, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 240, 90));
+      typeInMenu("clo");
+      expect(labels()).toEqual(["Close"]);
+      expect(menu.style.minWidth).toBe("240px");
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      expect(menu.style.minWidth).toBe("");
+    });
+
+    it("shows every row again as Backspace erases the query", () => {
+      render(<MenuList items={rows("Open", "Save", "Close")} onDone={() => {}} />);
+      typeInMenu("sa");
+      expect(labels()).toEqual(["Save"]);
+      fireEvent.keyDown(document.activeElement!, { key: "Backspace" });
+      expect(labels()).toEqual(["Save", "Close"]);
+      fireEvent.keyDown(document.activeElement!, { key: "Backspace" });
+      expect(labels()).toEqual(["Open", "Save", "Close"]);
+      expect(document.querySelector(`.${menuStyles.speedSearch}`)).toBeNull();
+    });
+
+    it("erases the whole query on ⌘⌫ and its last word on ⌥⌫", () => {
+      render(<MenuList items={rows("Push to origin", "Pull")} onDone={() => {}} />);
+      typeInMenu("push to");
+      expect(labels()).toEqual(["Push to origin"]);
+      fireEvent.keyDown(document.activeElement!, { key: "Backspace", altKey: true });
+      expect(labels()).toEqual(["Push to origin"]);
+      expect(shownQuery()).toBe("push ");
+      fireEvent.keyDown(document.activeElement!, { key: "Backspace", metaKey: true });
+      expect(labels()).toEqual(["Push to origin", "Pull"]);
+    });
+
+    it("types a space into a query, but runs the active row on a space with none", () => {
+      const run = vi.fn();
+      render(<MenuList items={[...rows("Open File", "Open"), { label: "Save", run }]} onDone={() => {}} />);
+      typeInMenu("open f");
+      expect(labels()).toEqual(["Open File"]);
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      fireEvent.keyDown(document.activeElement!, { key: "End" });
+      fireEvent.keyDown(document.activeElement!, { key: " " });
+      expect(run).toHaveBeenCalledTimes(1);
+    });
+
+    it("clears the query on Escape without closing the menu, and closes on the next Escape", () => {
+      const onClose = vi.fn();
+      render(<Menu open onClose={onClose} anchor={{ x: 0, y: 0 }} items={rows("Open", "Save", "Close")} />);
+      typeInMenu("sa");
+      expect(labels()).toEqual(["Save"]);
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      expect(onClose).not.toHaveBeenCalled();
+      expect(labels()).toEqual(["Open", "Save", "Close"]);
+      expect(screen.getByRole("menuitem", { name: "Open" })).toHaveFocus();
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps focus in the menu when nothing matches, and Backspace brings the rows back", () => {
+      render(<MenuList items={rows("Open", "Save")} onDone={() => {}} />);
+      typeInMenu("sx");
+      const menu = screen.getByRole("menu");
+      expect(screen.queryByRole("menuitem")).toBeNull();
+      expect(menu).toHaveFocus();
+      expect(screen.getByRole("status")).toHaveClass(speedSearchStyles.noMatch!);
+      fireEvent.keyDown(menu, { key: "Backspace" });
+      expect(labels()).toEqual(["Save"]);
+      expect(screen.getByRole("menuitem", { name: "Save" })).toHaveFocus();
+    });
+
+    it("hides separators and headers while filtering, and keeps disabled matches unselectable", () => {
+      render(
+        <MenuList
+          items={[
+            { kind: "header", label: "Recent" },
+            { label: "Stash", disabled: true },
+            { kind: "separator" },
+            { label: "Unstash", run: () => {} },
+          ]}
+          onDone={() => {}}
+        />,
+      );
+      typeInMenu("st");
+      expect(screen.queryByRole("separator")).toBeNull();
+      expect(screen.queryByText("Recent")).toBeNull();
+      expect(labels()).toEqual(["Stash", "Unstash"]);
+      expect(screen.getByRole("menuitem", { name: "Unstash" })).toHaveFocus();
+      fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+      expect(screen.getByRole("menuitem", { name: "Unstash" })).toHaveFocus();
+    });
+
+    it("opens the submenu of a filtered row with Right Arrow, and filters the submenu on its own", () => {
+      render(
+        <MenuList
+          items={[
+            { label: "main", submenu: rows("Checkout") },
+            { label: "develop", submenu: rows("Checkout", "Rename…", "Delete") },
+          ]}
+          onDone={() => {}}
+        />,
+      );
+      typeInMenu("dev");
+      fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
+      const submenu = screen.getAllByRole("menu")[1]!;
+      expect(within(submenu).getByRole("menuitem", { name: "Checkout" })).toHaveFocus();
+      typeInMenu("ren");
+      expect(
+        within(submenu)
+          .getAllByRole("menuitem")
+          .map((row) => row.textContent),
+      ).toEqual(["Rename…"]);
+      expect(within(screen.getAllByRole("menu")[0]!).getAllByRole("menuitem")).toHaveLength(1);
+      // An empty submenu query leaves the parent's query alone.
+      fireEvent.keyDown(document.activeElement!, { key: "Backspace", metaKey: true });
+      fireEvent.keyDown(document.activeElement!, { key: "Backspace" });
+      expect(screen.getAllByRole("menu")).toHaveLength(2);
+      expect(within(screen.getAllByRole("menu")[0]!).getAllByRole("menuitem")).toHaveLength(1);
+    });
+
+    it("takes letters typed with ⌥ on macOS and AltGr elsewhere, but not Ctrl+Alt shortcuts", () => {
+      const os = usePlatform.getState().os;
+      try {
+        usePlatform.setState({ os: "macos" });
+        const { unmount } = render(<MenuList items={rows("Mąka", "Mleko")} onDone={() => {}} />);
+        typeInMenu("m");
+        fireEvent.keyDown(document.activeElement!, { key: "ą", code: "KeyA", altKey: true });
+        expect(labels()).toEqual(["Mąka"]);
+        fireEvent.keyDown(document.activeElement!, { key: "Backspace", altKey: true });
+        expect(labels()).toEqual(["Mąka", "Mleko"]);
+        unmount();
+
+        usePlatform.setState({ os: "windows" });
+        render(<MenuList items={rows("Łódź", "Lublin")} onDone={() => {}} />);
+        const altGr = { ctrlKey: true, altKey: true, modifierAltGraph: true };
+        fireEvent.keyDown(document.activeElement!, { key: "l", code: "KeyL", ctrlKey: true, altKey: true });
+        expect(labels()).toEqual(["Łódź", "Lublin"]);
+        fireEvent.keyDown(document.activeElement!, { key: "ł", code: "KeyL", ...altGr });
+        expect(labels()).toEqual(["Łódź"]);
+        fireEvent.keyDown(document.activeElement!, { key: "Backspace", ctrlKey: true });
+        expect(labels()).toEqual(["Łódź", "Lublin"]);
+      } finally {
+        usePlatform.setState({ os });
+      }
+    });
+
+    it("returns to the row active before typing when the query is cleared", () => {
+      const active: string[] = [];
+      const item = (label: string) => ({ label, onActive: () => active.push(label), run: () => {} });
+      render(<MenuList items={[item("Light"), item("Dark"), item("High Contrast")]} onDone={() => {}} />);
+      fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+      typeInMenu("con");
+      expect(active).toEqual(["Dark", "High Contrast"]);
+      typeInMenu("x");
+      expect(screen.getByRole("menu")).toHaveFocus();
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      expect(screen.getByRole("menuitem", { name: "Dark" })).toHaveFocus();
+      expect(active).toEqual(["Dark", "High Contrast", "Dark"]);
+    });
+
+    it("jumps by letter in a plain context menu, and filters a numbered one", () => {
+      render(<ContextMenuHost />);
+      act(() => showContextMenu({ x: 0, y: 0 }, rows("Open", "Save", "Close")));
+      fireEvent.keyDown(document.activeElement!, { key: "c" });
+      expect(labels()).toEqual(["Open", "Save", "Close"]);
+      expect(screen.getByRole("menuitem", { name: "Close" })).toHaveFocus();
+      act(() => showContextMenu({ x: 0, y: 0 }, rows("Open", "Save", "Close"), { numbers: true }));
+      typeInMenu("sa");
+      expect(labels()).toEqual(["Save"]);
+      act(() => hideContextMenu());
+    });
+
+    it("keeps a context menu's title while filtering, and clears the query on Escape without closing", () => {
+      render(<ContextMenuHost />);
+      act(() => showContextMenu({ x: 0, y: 0 }, rows("Open", "Save", "Close"), { title: "Branch 'develop'" }));
+      typeInMenu("sa");
+      expect(labels()).toEqual(["Save"]);
+      expect(screen.getByText("Branch 'develop'")).toBeInTheDocument();
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      expect(useContextMenuStore.getState().menu).not.toBeNull();
+      expect(labels()).toEqual(["Open", "Save", "Close"]);
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      expect(useContextMenuStore.getState().menu).toBeNull();
+    });
+
+    it("erases the last word on Ctrl+⌫, letters beyond ASCII included", () => {
+      render(<MenuList items={rows("Stare Łódź", "Stare Miasto")} onDone={() => {}} />);
+      typeInMenu("stare łódź");
+      expect(labels()).toEqual(["Stare Łódź"]);
+      fireEvent.keyDown(document.activeElement!, { key: "Backspace", ctrlKey: true });
+      expect(shownQuery()).toBe("stare ");
+      expect(labels()).toEqual(["Stare Łódź", "Stare Miasto"]);
+    });
+
+    it("highlights matches on both sides of a label that keeps its end visible", () => {
+      render(
+        <MenuList
+          items={[{ label: "feature/very-long-branch-name-for-release", preserveLabelEnd: true, run: () => {} }]}
+          onDone={() => {}}
+        />,
+      );
+      typeInMenu("name-for");
+      const row = screen.getByRole("menuitem");
+      const marks = (part: string) => Array.from(row.querySelectorAll(`.${part} mark`), (mark) => mark.textContent);
+      expect(marks(menuStyles.labelStart!)).toEqual(["name"]);
+      expect(marks(menuStyles.labelEnd!)).toEqual(["-for"]);
+    });
+
+    describe("with the global keymap", () => {
+      const initial = useKeymap.getState();
+      const os = usePlatform.getState().os;
+      afterEach(() => {
+        useKeymap.setState(initial);
+        usePlatform.setState({ os });
+      });
+
+      it("types an AltGr character instead of running the Ctrl+Alt shortcut on its key", () => {
+        usePlatform.setState({ os: "windows" });
+        const reformat = vi.fn();
+        useKeymap.setState({ preset: "intellij-windows", overrides: { "test.reformat": ["Ctrl+Alt+L"] } });
+        const dispose = [
+          registerAction({ id: "test.reformat", title: "Reformat", run: reformat }),
+          installKeyboardDispatcher(),
+        ];
+        try {
+          render(<MenuList items={rows("Łódź", "Lublin")} onDone={() => {}} />);
+          const keys = { code: "KeyL", ctrlKey: true, altKey: true };
+          fireEvent.keyDown(document.activeElement!, { key: "ł", ...keys, modifierAltGraph: true });
+          expect(reformat).not.toHaveBeenCalled();
+          expect(labels()).toEqual(["Łódź"]);
+          // Ctrl+Alt+L typing no character stays the shortcut.
+          fireEvent.keyDown(document.activeElement!, { key: "l", ...keys });
+          expect(reformat).toHaveBeenCalledTimes(1);
+        } finally {
+          dispose.forEach((release) => release());
+        }
+      });
+
+      it("types a ⌥ character on macOS instead of running the ⌥ shortcut on its key", () => {
+        usePlatform.setState({ os: "macos" });
+        const action = vi.fn();
+        useKeymap.setState({ preset: "intellij-macos", overrides: { "test.optionA": ["Alt+A"] } });
+        const dispose = [
+          registerAction({ id: "test.optionA", title: "Option A", run: action }),
+          installKeyboardDispatcher(),
+        ];
+        try {
+          render(<MenuList items={rows("Mąka", "Mleko")} onDone={() => {}} />);
+          typeInMenu("m");
+          fireEvent.keyDown(document.activeElement!, { key: "ą", code: "KeyA", altKey: true });
+          expect(action).not.toHaveBeenCalled();
+          expect(labels()).toEqual(["Mąka"]);
+        } finally {
+          dispose.forEach((release) => release());
+        }
+      });
+
+      it("keeps Backspace from the view behind while a query is typed", () => {
+        const drop = vi.fn();
+        useKeymap.setState({ preset: "intellij-macos", overrides: { "test.drop": ["Backspace"] } });
+        const dispose = [registerAction({ id: "test.drop", title: "Drop", run: drop }), installKeyboardDispatcher()];
+        try {
+          render(<MenuList items={rows("Open", "Save")} onDone={() => {}} />);
+          typeInMenu("sa");
+          fireEvent.keyDown(document.activeElement!, { key: "Backspace" });
+          fireEvent.keyDown(document.activeElement!, { key: "Backspace" });
+          expect(drop).not.toHaveBeenCalled();
+          expect(labels()).toEqual(["Open", "Save"]);
+          // Without a query the key reaches the keymap again.
+          fireEvent.keyDown(document.activeElement!, { key: "Backspace" });
+          expect(drop).toHaveBeenCalledTimes(1);
+        } finally {
+          dispose.forEach((release) => release());
+        }
+      });
+    });
+
+    it("moves to the next row starting with a typed letter when turned off", () => {
+      render(<MenuList speedSearch={false} items={rows("Open", "Save", "Close")} onDone={() => {}} />);
+      fireEvent.keyDown(document.activeElement!, { key: "c" });
+      expect(labels()).toEqual(["Open", "Save", "Close"]);
+      expect(screen.getByRole("menuitem", { name: "Close" })).toHaveFocus();
+    });
+  });
+
+  describe("a context menu opened by the right button's press", () => {
+    const open = (items: Parameters<typeof showContextMenu>[1]) => {
+      render(<ContextMenuHost />);
+      fireEvent.mouseDown(document.body, { button: 2, clientX: 10, clientY: 10 });
+      act(() => showContextMenu({ clientX: 10, clientY: 10 }, items));
+    };
+    afterEach(() => act(() => hideContextMenu()));
+
+    it("runs the row the button is released over after dragging onto it", () => {
+      const run = vi.fn();
+      open([
+        { label: "Annotate", run },
+        { label: "Disabled", disabled: true, run },
+      ]);
+      fireEvent.mouseUp(screen.getByRole("menuitem", { name: "Disabled" }), { button: 2, clientX: 40, clientY: 50 });
+      expect(run).not.toHaveBeenCalled();
+      expect(useContextMenuStore.getState().menu).not.toBeNull();
+    });
+
+    it("runs an enabled row released over", () => {
+      const run = vi.fn();
+      open([{ label: "Annotate", run }]);
+      fireEvent.mouseUp(screen.getByRole("menuitem", { name: "Annotate" }), { button: 2, clientX: 40, clientY: 30 });
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(useContextMenuStore.getState().menu).toBeNull();
+    });
+
+    it("stays open after a plain right-click, and closes on a release outside after dragging", () => {
+      const run = vi.fn();
+      open([{ label: "Annotate", run }]);
+      fireEvent.mouseUp(screen.getByRole("menuitem", { name: "Annotate" }), { button: 2, clientX: 11, clientY: 10 });
+      expect(useContextMenuStore.getState().menu).not.toBeNull();
+      act(() => hideContextMenu());
+      open([{ label: "Annotate", run }]);
+      fireEvent.mouseUp(document.body, { button: 2, clientX: 300, clientY: 300 });
+      expect(run).not.toHaveBeenCalled();
+      expect(useContextMenuStore.getState().menu).toBeNull();
     });
   });
 });

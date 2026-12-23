@@ -26,14 +26,16 @@
  * Everything else stays xterm's: real compositions (`compositionstart` … `compositionend`),
  * input events for keys xterm already sent, and input with no IME keydown behind it.
  *
- * A real composition still needs two corrections before xterm sends it:
+ * A real composition still needs three corrections before xterm sends it:
+ * - Cmd pressed during it looks to xterm like a key that ends the composition: it sends the text
+ *   composed so far, unconverted letters included, and the whole text again on `compositionend`;
  * - switching the input source mid-composition (CapsLock with macOS Pinyin) reports a
  *   keyCode-0 keydown before `compositionend`; xterm takes it for a key that ends the
  *   composition and sends the text at once, then sends it again on `compositionend`;
- * - the letters committed by that switch keep the spaces the IME showed between syllables
- *   (`awd` arrives as `aw d`), so the textarea is rewritten to what was typed.
+ * - the letters committed by that switch keep the separators the IME showed between syllables
+ *   (`awd` arrives as `aw d`, `nihao` as `ni'hao`), so the textarea is rewritten to what was typed.
  */
-import { isImeKey, typedImeCommit } from "@/platform/ime";
+import { isImeKey, isQuoteKey, typedImeCommit } from "@/platform/ime";
 
 const MODIFIERS = new Set(["Shift", "Control", "Alt", "Meta"]);
 
@@ -57,6 +59,10 @@ export function ownTerminalInput({ host, textarea, send }: TerminalInputOptions)
   let composing = false;
   /** The composition text the IME displays, from the last `compositionupdate`. */
   let composition = "";
+  /** A key went down during the composition; dictation composes without any. */
+  let keyTyped = false;
+  /** A `'` key went down during the composition: its `'` was typed, not inserted by the IME. */
+  let quoteTyped = false;
   /** The pending keydown went to the input method, so its keypress belongs to it too. */
   let imeKey = false;
   /** The pending key belongs to an IME: its commit is ours to deliver. */
@@ -67,6 +73,10 @@ export function ownTerminalInput({ host, textarea, send }: TerminalInputOptions)
 
   const onKeyDown = (e: KeyboardEvent) => {
     if (composing) {
+      // Cmd types nothing; its composition goes on.
+      if (e.key === "Meta") return e.stopPropagation();
+      if (!MODIFIERS.has(e.key)) keyTyped = true;
+      if (isQuoteKey(e)) quoteTyped = true;
       // The input-source switch, not a key: the commit follows on `compositionend`.
       if (e.keyCode === 0) e.stopPropagation();
       return;
@@ -116,6 +126,8 @@ export function ownTerminalInput({ host, textarea, send }: TerminalInputOptions)
   const onCompositionStart = () => {
     composing = true;
     composition = "";
+    keyTyped = false;
+    quoteTyped = false;
   };
   const onCompositionUpdate = (e: CompositionEvent) => {
     composition = e.data;
@@ -123,7 +135,9 @@ export function ownTerminalInput({ host, textarea, send }: TerminalInputOptions)
   // Runs before xterm reads the commit from the textarea, which it defers by a task.
   const onCompositionEnd = (e: CompositionEvent) => {
     composing = false;
-    const commit = typedImeCommit(e.data, composition);
+    const commit = typedImeCommit(e.data, composition, { keyTyped, quoteTyped });
+    keyTyped = false;
+    quoteTyped = false;
     if (commit !== e.data && textarea.value.endsWith(e.data)) {
       textarea.value = textarea.value.slice(0, -e.data.length) + commit;
     }

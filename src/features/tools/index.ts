@@ -7,6 +7,7 @@
  * `java.downloadJdk` (arg: `DownloadJdkArgs`).
  */
 import { executeAction, registerActions } from "@/platform/actions";
+import { installToolUpdates } from "./autoUpdate";
 import { installExpiredServerPrompts } from "./expired";
 import { installJdkPrompts, registerJdkActions } from "./jdk";
 import {
@@ -18,28 +19,19 @@ import {
 import { installCssModulesHint } from "./cssModules";
 import { installXcodeBspHint } from "./xcodeBsp";
 import { installStyledTemplatesHint } from "./styledTemplates";
-import { activateSettingsPages } from "./settingsPages";
 import {
   installTool,
-  loadToolUpdates,
+  publishToolInstalls,
   publishToolUpdates,
   refreshTools,
+  syncToolsAcrossWindows,
   SETTINGS_PAGE_ID,
   toolByName,
   useTools,
 } from "./store";
 
-/** After startup has settled: a lookup goes to every tool's registry. */
-const UPDATES_DELAY_MS = 60_000;
-
-function lookForToolUpdatesLater(): () => void {
-  const timer = setTimeout(() => void loadToolUpdates(), UPDATES_DELAY_MS);
-  return () => clearTimeout(timer);
-}
-
 export function activate(): () => void {
   const disposers = [
-    activateSettingsPages(),
     registerActions([
       {
         id: "tools.promptInstall",
@@ -97,7 +89,9 @@ export function activate(): () => void {
       },
     ]),
     publishToolUpdates(),
-    lookForToolUpdatesLater(),
+    publishToolInstalls(),
+    syncToolsAcrossWindows(),
+    installToolUpdates(),
     installMissingServerPrompts(),
     installServerReadyExpiry(),
     installServerWarningPrompts(),

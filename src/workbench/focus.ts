@@ -1,16 +1,24 @@
 /** Focus routing between tool windows and the editor area. */
-import { setContext, useContextKeys } from "@/platform/context";
+import { getContext, setContext, useContextKeys } from "@/platform/context";
 import { syncFocusScope } from "@/ui/focusScope";
 import { maybeEditorService } from "./contributions";
 
 export const EDITOR_AREA_SELECTOR = "[data-editor-area]";
 
 let activeTracker: ((el: Element | null) => void) | null = null;
+const focusElementListeners = new Set<(el: Element | null) => void>();
+
+/** Subscribes to explicit focus reports (e.g. clicks inside sandboxed plugin iframes that don't bubble `focusin`). */
+export function onFocusElement(fn: (el: Element | null) => void): () => void {
+  focusElementListeners.add(fn);
+  return () => focusElementListeners.delete(fn);
+}
 
 /** Reports that focus entered `el` (e.g. a sandboxed plugin iframe that does not bubble `focusin`). */
 export function notifyFocusElement(el: Element | null) {
   syncFocusScope(el);
   activeTracker?.(el);
+  for (const fn of focusElementListeners) fn(el);
 }
 
 /** Moves focus to the active editor (or the editor area when none is open). */
@@ -56,6 +64,14 @@ function dropEditorCaret(e: FocusEvent) {
 }
 
 /**
+ * A press on a toolbar action leaves focus where it is, so editor actions find the editor focused.
+ * From a tool window it does take focus, because editor actions are off while a tool window has it.
+ */
+export function keepFocusOnPress(e: { preventDefault(): void }): void {
+  if (!getContext().toolWindowFocus) e.preventDefault();
+}
+
+/**
  * Tracks which workbench part holds focus and publishes `toolWindowFocus`,
  * `activeToolWindow` and `editorAreaFocus`. Returns an uninstaller.
  */
@@ -73,7 +89,7 @@ export function installFocusTracking(onToolWindowFocus: (id: string | null, edit
   const onFocusIn = (e: FocusEvent) => handleFocus(e.target as Element | null);
   const checkIframeFocus = () => {
     const active = document.activeElement;
-    if (active instanceof HTMLIFrameElement && document.hasFocus()) handleFocus(active);
+    if (active instanceof HTMLIFrameElement && document.hasFocus()) notifyFocusElement(active);
   };
   const onWindowBlur = () => {
     checkIframeFocus();
@@ -86,7 +102,7 @@ export function installFocusTracking(onToolWindowFocus: (id: string | null, edit
     queueMicrotask(() => {
       const active = document.activeElement;
       if (active instanceof HTMLIFrameElement && document.hasFocus()) {
-        handleFocus(active);
+        notifyFocusElement(active);
         return;
       }
       if (active && active !== document.body) return;

@@ -168,7 +168,7 @@ it("keeps the RunConfig through debug.startConfig and reruns through its debug p
     expect(useDebugRunSessions.getState().sessions[0]?.configId).toBe(config.id);
     await rerunSession(42);
     expect(ipc.debugStop).toHaveBeenCalledWith(42);
-    expect(restart).toHaveBeenCalledWith(config);
+    expect(restart).toHaveBeenCalledWith({ config, saved: true });
   } finally {
     dispose();
     unregister();
@@ -182,7 +182,7 @@ it("reruns a debug service in place without showing the Debug tool window", asyn
   try {
     await executeAction("debug.startConfig", config);
     await rerunSession(42, { show: false });
-    expect(restart).toHaveBeenCalledWith({ config, show: false });
+    expect(restart).toHaveBeenCalledWith({ config, saved: true, show: false });
   } finally {
     dispose();
     unregister();
@@ -230,4 +230,29 @@ it("exposes a paused child through its originating root rather than the active u
   ]);
   roots[0]!.resume();
   expect(useDebug.getState().active).toBe(2);
+});
+
+// #11900: the run configuration's "Focus run/debug tool window when started" applies to Debug too.
+it.each([
+  [{ focusToolWindow: true }, ["debug", true]],
+  [{ openToolWindow: true }, ["debug"]],
+  [{ openToolWindow: false }, null],
+] as const)("shows the Debug tool window as %o asks", async (options, expected) => {
+  const show = vi.fn();
+  provideToolWindowService({ show } as unknown as ToolWindowService);
+  await startSession(
+    {
+      name: "app",
+      adapter: "js-debug",
+      request: "launch",
+      program: null,
+      args: [],
+      cwd: "/p",
+      env: {},
+      extraJson: null,
+    },
+    { runConfig: { ...config, ...options } },
+  );
+  if (expected) expect(show).toHaveBeenCalledWith(...expected);
+  else expect(show).not.toHaveBeenCalled();
 });

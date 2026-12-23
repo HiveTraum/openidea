@@ -9,7 +9,9 @@ import type { Location, Pos, Range, SymbolKind, SymbolMatch } from "@/bindings";
 import { call, commands } from "@/platform/ipc";
 import { structure, type Locals, type LocalSymbol, type NodeAt } from "@/editor/structure";
 import { comparePos, rangeContains, rangeToOffsets } from "./positions";
+import { isJvmLanguage, matchImports, narrowByImports, packageOf } from "./jvmImports";
 import { tx } from "@/platform/i18n";
+import { charAround } from "@/platform/codePoints";
 
 /** Subtle marker for answers that did not come from the language server. */
 export const SYNTAX_NOTE = "Based on syntax (language server not ready)";
@@ -19,6 +21,8 @@ export interface DeclarationTarget extends Location {
   name?: string;
   kind?: SymbolKind;
   container?: string | null;
+  /** Index symbols only: whether the declaration carries its implementation. */
+  definition?: boolean;
 }
 
 export type DeclarationFallback =
@@ -149,21 +153,42 @@ export async function indexDefinitions(path: string, name: string): Promise<Decl
   const matches = await call(commands.navIndexDefinitions(name, path));
   const symbols = filterSymbols(matches, name, "other").filter((s) => compatibleFiles(path, s.path));
   return rankTargets(
-    symbols.map((s) => ({ path: s.path, range: s.range, name: s.name, kind: s.kind, container: s.container })),
+    symbols.map((s) => ({
+      path: s.path,
+      range: s.range,
+      name: s.name,
+      kind: s.kind,
+      container: s.container,
+      definition: s.definition,
+    })),
     path,
   );
 }
 
-/** Exact-name declarations from the whole project index, filtered by use and language family. */
+/**
+ * Exact-name declarations from the whole project index, filtered by use and language
+ * family. `definitionsOnly` keeps symbols that carry their implementation (C/C++ prototypes
+ * out), for Go to Implementation.
+ */
 export async function projectIndexDefinitions(
   path: string,
   name: string,
   role: UsageRole,
+  definitionsOnly = false,
 ): Promise<DeclarationTarget[]> {
   const matches = await call(commands.findSymbols(name, "all", SYMBOL_LIMIT));
-  const symbols = filterSymbols(matches, name, role).filter((s) => compatibleFiles(path, s.path));
+  const symbols = filterSymbols(matches, name, role).filter(
+    (s) => (!definitionsOnly || s.definition) && compatibleFiles(path, s.path),
+  );
   return rankTargets(
-    symbols.map((s) => ({ path: s.path, range: s.range, name: s.name, kind: s.kind, container: s.container })),
+    symbols.map((s) => ({
+      path: s.path,
+      range: s.range,
+      name: s.name,
+      kind: s.kind,
+      container: s.container,
+      definition: s.definition,
+    })),
     path,
   );
 }
@@ -196,22 +221,63 @@ export async function declarationFallback(
   if (!name) return { kind: "targets", targets: [], ambiguous: false };
   // A member (`obj.name`) can be any member of that name; only a plain name has a syntactic role.
   const role = locals?.status === "notLocal" && locals.reason === "member" ? "other" : usageRole(at);
-  const targets = await projectIndexDefinitions(doc.path, name, role);
+  const targets = await resolveImported(doc, text, name, await projectIndexDefinitions(doc.path, name, role));
   return { kind: "targets", targets, ambiguous: targets.length > 1 };
+}
+
+/** At most this many same-named candidates are read for their package. */
+const MAX_PACKAGE_READS = 20;
+
+/** Of several same-named JVM classes, the one the file's imports or package refer to. */
+async function resolveImported(
+  doc: { path: string; language: string },
+  text: Text,
+  name: string,
+  targets: DeclarationTarget[],
+): Promise<DeclarationTarget[]> {
+  if (!isJvmLanguage(doc.language) || targets.length < 2 || targets.length > MAX_PACKAGE_READS) return targets;
+  return narrowByImports(doc.language, text.toString(), name, targets, await qualifiedNames(name, targets));
+}
+
+/** Fully qualified names of JVM classes called `name`, from the package their files declare. */
+async function qualifiedNames(name: string, targets: readonly DeclarationTarget[]) {
+  const packages = new Map<string, string | null>();
+  await Promise.all(
+    [...new Set(targets.map((t) => t.path))].map(async (path) => {
+      const content = await call(commands.fsReadText(path)).catch(() => null);
+      packages.set(path, content === null ? null : packageOf(content));
+    }),
+  );
+  return (t: DeclarationTarget) => {
+    const pkg = packages.get(t.path);
+    if (pkg === null || pkg === undefined) return null;
+    const outer = t.container ? `${t.container}.` : "";
+    return `${pkg ? `${pkg}.` : ""}${outer}${t.name ?? name}`;
+  };
+}
+
+/**
+ * The project's class that `name` means in a JVM source file by its imports and package, for a
+ * server that doesn't read the other JVM languages' sources. Empty when they name none.
+ */
+export async function importedClassDefinitions(path: string, text: Text, name: string): Promise<DeclarationTarget[]> {
+  const classes = (await projectIndexDefinitions(path, name, "type")).filter((t) => t.kind !== "constructor");
+  if (!classes.length || classes.length > MAX_PACKAGE_READS) return [];
+  return matchImports(text.toString(), name, classes, await qualifiedNames(name, classes));
 }
 
 const IDENT = /^[\p{L}_$][\p{L}\p{N}_$]*$/u;
 const IDENT_PART = /[\p{L}\p{N}_$]/u;
 
 /** Name of a leaf identifier node, or the identifier at `pos` in a macro replacement body. */
-function identifierText(text: Text, at: NodeAt | null, pos: Pos): string | null {
+export function identifierText(text: Text, at: NodeAt | null, pos: Pos): string | null {
   if (at?.node.kind === "preproc_arg") {
     if (pos.line >= text.lines) return null;
     const line = text.line(pos.line + 1).text;
     let from = Math.min(pos.col, line.length);
     let to = from;
-    while (from > 0 && IDENT_PART.test(line[from - 1]!)) from--;
-    while (to < line.length && IDENT_PART.test(line[to]!)) to++;
+    while (from > 0 && IDENT_PART.test(charAround(line, from - 1))) from--;
+    while (to < line.length && IDENT_PART.test(charAround(line, to))) to++;
     const name = line.slice(from, to);
     return IDENT.test(name) ? name : null;
   }

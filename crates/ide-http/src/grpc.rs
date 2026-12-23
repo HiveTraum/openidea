@@ -433,15 +433,22 @@ async fn method_of(
         .ok_or_else(|| IdeError::not_found(format!("{} has no method {}", target.service, target.method)))
 }
 
+/// Fails when `req` does not name a server and a method.
+pub(crate) fn check_sendable(req: &PreparedRequest) -> IdeResult<()> {
+    Target::parse(&req.url).map(drop)
+}
+
 /// Sends `req` and returns the answer as JSON: the message of a unary method,
-/// an array of the messages of a server-streaming one.
+/// an array of the messages of a server-streaming one. `root` is the project, for
+/// its `.proto` files. The server's certificate goes unchecked without `verify_certificate`.
 pub async fn execute(
     req: &PreparedRequest,
     root: Option<&Path>,
+    verify_certificate: bool,
     cancel: &CancellationToken,
 ) -> IdeResult<HttpResponse> {
     let target = Target::parse(&req.url)?;
-    let client = crate::client::shared_grpc()?;
+    let client = crate::client::shared_grpc(verify_certificate)?;
     let method = method_of(&client, &target, &req.headers, root, cancel).await?;
     if method.is_client_streaming() {
         return Err(IdeError::invalid(format!(
@@ -449,7 +456,8 @@ pub async fn execute(
             target.method
         )));
     }
-    let json = req.body.as_deref().map(str::trim).filter(|b| !b.is_empty()).unwrap_or("{}");
+    let json = req.body.as_ref().map(crate::RequestBody::display).unwrap_or_default();
+    let json = if json.trim().is_empty() { "{}" } else { json.trim() };
     let mut deserializer = serde_json::Deserializer::from_str(json);
     let message = DynamicMessage::deserialize(method.input(), &mut deserializer)
         .and_then(|m| deserializer.end().map(|()| m))

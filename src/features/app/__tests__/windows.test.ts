@@ -1,18 +1,27 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beginFeaturesReady, finishFeaturesReady } from "@/platform/startupReadiness";
 
 const projectTrustStatus = vi.fn();
 vi.mock("@/platform/projectTrust", () => ({ confirmProjectTrust: vi.fn(async () => {}) }));
-vi.mock("@/workbench/messages", () => ({ ask: vi.fn() }));
+vi.mock("@/workbench/messages", () => ({ ask: vi.fn(), confirm: vi.fn() }));
 const workspaceAttach = vi.fn();
 const workspaceUpdate = vi.fn();
 const projectCurrent = vi.fn();
 const windowOpenProject = vi.fn();
 const windowOpenFiles = vi.fn();
 const windowGroupJoin = vi.fn();
+const windowGroupSelect = vi.fn();
+const windowGroupHibernate = vi.fn();
+const windowGroupSetHibernationBlocked = vi.fn();
 const windowTakeLaunch = vi.fn();
 const windowCompleteLaunch = vi.fn();
 const wslResolve = vi.fn();
 const windowOpenRemote = vi.fn();
+// The phone opens a project through the paired desktop's `open_project`.
+const phoneOpenProject = vi.fn(async (path: string) => ({
+  status: "ok",
+  data: { root: path, name: path, trusted: true, isGit: false, settings: {} },
+}));
 const cancelClose = vi.fn();
 const notify = vi.fn();
 const listen = vi.fn();
@@ -27,7 +36,13 @@ vi.mock("@/platform/remote", async (original) => ({
   connectRemote: vi.fn(async () => {}),
 }));
 // The backend answers with the global settings, here: whatever the test set up.
-const lightEditOpen = vi.fn(async (_path: string) => ({ status: "ok", data: useProject.getState().settings ?? {} }));
+const lightEditOpen = vi.fn(async (_path: string) => ok({ settings: useProject.getState().settings ?? {} }));
+// Paths ending in `.txt` are files, the rest folders; `/gone` does not exist.
+const fsEntryKind = vi.fn(async (p: string) =>
+  p === "/gone"
+    ? { status: "error", error: { kind: "notFound", message: "gone" } }
+    : ok(p.endsWith(".txt") ? "file" : "dir"),
+);
 const fsReadDir = vi.fn(async (_path: string) => ({ status: "ok", data: [] }));
 const openProject = vi.fn(async (path: string) => {
   const project = { root: path, name: path, trusted: true, isGit: false, settings: {} };
@@ -49,12 +64,17 @@ vi.mock("@/platform/ipc", async (orig) => {
       windowOpenProject: (...a: unknown[]) => windowOpenProject(...a),
       windowOpenFiles: (...a: unknown[]) => windowOpenFiles(...a),
       windowGroupJoin: (...a: unknown[]) => windowGroupJoin(...a),
+      windowGroupSelect: (...a: unknown[]) => windowGroupSelect(...a),
+      windowGroupHibernate: (...a: unknown[]) => windowGroupHibernate(...a),
+      windowGroupSetHibernationBlocked: (...a: unknown[]) => windowGroupSetHibernationBlocked(...a),
       windowTakeLaunch: () => windowTakeLaunch(),
       windowCompleteLaunch: () => windowCompleteLaunch(),
       wslResolve: (p: string) => wslResolve(p),
       windowOpenRemote: (...a: unknown[]) => windowOpenRemote(...a),
+      openProject: (p: string) => phoneOpenProject(p),
       lightEditOpen: (p: string) => lightEditOpen(p),
       fsReadDir: (p: string) => fsReadDir(p),
+      fsEntryKind: (p: string) => fsEntryKind(p),
     },
   };
 });
@@ -69,6 +89,7 @@ vi.mock("@/features/vcs/diffInput", () => ({ openVcsDiff: (data: unknown) => ope
 const {
   openProjectInWindow,
   consumeLaunch,
+  installHibernationGuard,
   installLaunchHandling,
   openFiles,
   openPaths,
@@ -76,10 +97,13 @@ const {
   openProjectWithPolicy,
   windowActions,
 } = await import("../windows");
-const { useProject, startupLaunchHandled, confirmLeaveProject } = await import("@/platform/project");
+const { useProject, startupLaunchHandled, startupLaunchedProject, _resetStartupLaunchForTests, confirmLeaveProject } =
+  await import("@/platform/project");
 const { provideEditorService, provideNotificationService } = await import("@/workbench/contributions");
+const { notifyEditorDocumentChanged } = await import("@/workbench/contributions");
+const { _emitEditorEvent } = await import("@/editor/api");
 const { isRemoteWindow, connectRemote } = await import("@/platform/remote");
-const { ask } = await import("@/workbench/messages");
+const { ask, confirm } = await import("@/workbench/messages");
 const { confirmProjectTrust } = await import("@/platform/projectTrust");
 const { IpcError } = await import("@/platform/ipc");
 provideNotificationService({ notify });
@@ -92,6 +116,8 @@ const openEditorFile = vi.fn<import("@/workbench/contributions").EditorService["
       `${path}${options?.focus ? " (focus)" : ""}${options?.selection ? ` @${options.selection.line}:${options.selection.col}` : ""}`,
     ),
 );
+const dirtyDocuments = vi.fn<() => number[]>(() => []);
+const dirtyCustomDocuments = vi.fn<() => number>(() => 0);
 provideEditorService({
   openFile: openEditorFile,
   openInput: async () => {},
@@ -99,6 +125,8 @@ provideEditorService({
   activeCursor: () => null,
   saveAll: async () => {},
   cancelClose,
+  dirtyDocumentIds: () => dirtyDocuments(),
+  dirtyCustomDocumentCount: () => dirtyCustomDocuments(),
 });
 
 const ok = (data: unknown) => ({ status: "ok", data });
@@ -112,14 +140,30 @@ function deferred() {
 
 beforeEach(() => {
   vi.mocked(ask).mockReset().mockResolvedValue({ button: "attach", checked: false });
+  vi.mocked(confirm).mockReset().mockResolvedValue(true);
   vi.mocked(confirmProjectTrust).mockReset().mockResolvedValue();
   projectTrustStatus.mockReset().mockResolvedValue(ok({ trusted: true }));
   workspaceAttach.mockReset();
   workspaceUpdate.mockReset();
   projectCurrent.mockReset();
-  for (const f of [windowOpenProject, windowOpenFiles, windowGroupJoin, windowTakeLaunch, wslResolve]) f.mockReset();
+  for (const f of [
+    windowOpenProject,
+    windowOpenFiles,
+    windowGroupJoin,
+    windowGroupSelect,
+    windowGroupHibernate,
+    windowGroupSetHibernationBlocked,
+    windowTakeLaunch,
+    wslResolve,
+  ])
+    f.mockReset();
   windowGroupJoin.mockResolvedValue(ok(null));
+  windowGroupSelect.mockResolvedValue(ok(null));
+  windowGroupHibernate.mockResolvedValue(ok(null));
+  windowGroupSetHibernationBlocked.mockResolvedValue(ok(null));
   windowTakeLaunch.mockResolvedValue(null);
+  finishFeaturesReady();
+  _resetStartupLaunchForTests();
   windowCompleteLaunch.mockReset().mockResolvedValue(ok(null));
   wslResolve.mockResolvedValue(null);
   vi.mocked(connectRemote).mockClear();
@@ -130,6 +174,8 @@ beforeEach(() => {
   listen.mockReset();
   holdSplash.mockClear();
   openEditorFile.mockClear();
+  dirtyDocuments.mockReset().mockReturnValue([]);
+  dirtyCustomDocuments.mockReset().mockReturnValue(0);
   openDiff.mockClear();
   vi.mocked(isRemoteWindow).mockReturnValue(false);
   opened.length = 0;
@@ -142,7 +188,7 @@ describe("openProjectInWindow", () => {
   it("opens in this window when the backend says `current`", async () => {
     windowOpenProject.mockResolvedValue(ok({ kind: "current" }));
     await openProjectInWindow("/p/a", false);
-    expect(windowOpenProject).toHaveBeenCalledWith("/p/a", false, []);
+    expect(windowOpenProject).toHaveBeenCalledWith("/p/a", false, [], false);
     expect(openProject).toHaveBeenCalledWith("/p/a");
   });
 
@@ -164,7 +210,7 @@ describe("openProjectInWindow", () => {
     useProject.setState(projectState("/p/b") as never);
     windowOpenProject.mockResolvedValue(ok({ kind: "opened", label: "project-1" }));
     await openProjectInWindow("/p/a", false);
-    expect(windowOpenProject).toHaveBeenCalledWith("/p/a", true, []);
+    expect(windowOpenProject).toHaveBeenCalledWith("/p/a", true, [], false);
     expect(openProject).not.toHaveBeenCalled();
   });
 
@@ -172,7 +218,26 @@ describe("openProjectInWindow", () => {
     useProject.setState({ lightEdit: true });
     windowOpenProject.mockResolvedValue(ok({ kind: "opened", label: "project-1" }));
     await openProjectInWindow("/p/a", false);
-    expect(windowOpenProject).toHaveBeenCalledWith("/p/a", true, []);
+    expect(windowOpenProject).toHaveBeenCalledWith("/p/a", true, [], false);
+  });
+
+  it("opens in the phone's one window, also a project New Project just created (no desktop windows)", async () => {
+    vi.stubEnv("VITE_OPENIDEA_PHONE", "1");
+    useProject.setState(projectState("/p/b") as never);
+    try {
+      await openProjectInWindow("/p/untitled8", true);
+      await openProjectWithPolicy("/p/other");
+      // A worktree or a plugin asking for a new window.
+      const openPath = windowActions().find((a) => a.id === "file.openProjectPath")!;
+      await openPath.run({ arg: { path: "/p/worktree", newWindow: true } } as never);
+      expect(windowOpenProject).not.toHaveBeenCalled();
+      expect(phoneOpenProject.mock.calls.map(([p]) => p)).toEqual(["/p/untitled8", "/p/other", "/p/worktree"]);
+      expect(useProject.getState().project?.root).toBe("/p/worktree");
+      expect(notify).not.toHaveBeenCalled();
+    } finally {
+      sessionStorage.removeItem("openidea.phone.project");
+      vi.unstubAllEnvs();
+    }
   });
 
   it("does nothing locally when another window was focused", async () => {
@@ -222,7 +287,7 @@ describe("replacing a project in this window", () => {
     vi.mocked(isRemoteWindow).mockReturnValue(true);
     windowOpenProject.mockResolvedValue(ok({ kind: "current" }));
     await openProjectWithPolicy("/same");
-    expect(windowOpenProject).toHaveBeenCalledWith("/same", false, []);
+    expect(windowOpenProject).toHaveBeenCalledWith("/same", false, [], false);
     expect(openProject).toHaveBeenCalledWith("/same");
   });
 });
@@ -238,7 +303,7 @@ describe("a recent project opened with a modifier key", () => {
     useProject.setState({ ...projectState("/p/a"), settings: { general: { openProjectIn: policy } } } as never);
     windowOpenProject.mockResolvedValue(ok(newWindow ? { kind: "opened", label: "project-2" } : { kind: "current" }));
     await openProjectWithPolicy("/p/b", [], override);
-    expect(windowOpenProject).toHaveBeenCalledWith("/p/b", newWindow, []);
+    expect(windowOpenProject).toHaveBeenCalledWith("/p/b", newWindow, [], false);
     expect(ask).not.toHaveBeenCalled();
     // Only the current window takes the project here; a new one leaves this project alone.
     expect(openProject.mock.calls).toEqual(newWindow ? [] : [["/p/b"]]);
@@ -247,7 +312,7 @@ describe("a recent project opened with a modifier key", () => {
   it("opens a new window from a window that has no project", async () => {
     windowOpenProject.mockResolvedValue(ok({ kind: "opened", label: "project-2" }));
     await openProjectWithPolicy("/p/b", [], "new");
-    expect(windowOpenProject).toHaveBeenCalledWith("/p/b", true, []);
+    expect(windowOpenProject).toHaveBeenCalledWith("/p/b", true, [], false);
     expect(openProject).not.toHaveBeenCalled();
   });
 
@@ -264,16 +329,16 @@ describe("a recent project opened with a modifier key", () => {
     windowOpenProject.mockResolvedValue(ok({ kind: "opened", label: "project-2" }));
     const action = windowActions().find((a) => a.id === "file.openRecentProject")!;
     await action.run({ arg: { path: "/p/b", window: "new" } } as never);
-    expect(windowOpenProject).toHaveBeenLastCalledWith("/p/b", true, []);
+    expect(windowOpenProject).toHaveBeenLastCalledWith("/p/b", true, [], false);
     await action.run({ arg: "/p/b" } as never);
-    expect(windowOpenProject).toHaveBeenLastCalledWith("/p/b", false, []);
+    expect(windowOpenProject).toHaveBeenLastCalledWith("/p/b", false, [], false);
   });
 
   it("opens a Remote Development project from Open Recent on its host (#6124)", async () => {
     windowOpenRemote.mockResolvedValue(ok({ kind: "focused" }));
     const action = windowActions().find((a) => a.id === "file.openRecentProject")!;
     await action.run({ arg: "wsl://Ubuntu/home/me/api" } as never);
-    expect(windowOpenRemote).toHaveBeenCalledWith({ kind: "wsl", distro: "Ubuntu" }, "/home/me/api", false);
+    expect(windowOpenRemote).toHaveBeenCalledWith({ kind: "wsl", distro: "Ubuntu" }, "/home/me/api", false, false);
     expect(windowOpenProject).not.toHaveBeenCalled();
   });
 });
@@ -326,7 +391,7 @@ describe("loose files (LightEdit)", () => {
     useProject.setState({ settings: { general: { openProjectIn: "new" } } } as never);
     await openPaths(["/x/a.txt", "/work/app"], async (p) => p === "/work/app");
     expect(lightEditOpen).toHaveBeenCalledWith("/x/a.txt");
-    expect(windowOpenProject).toHaveBeenCalledWith("/work/app", true, []);
+    expect(windowOpenProject).toHaveBeenCalledWith("/work/app", true, [], false);
   });
 
   it("opens a dropped folder alone exactly as before", async () => {
@@ -366,8 +431,18 @@ describe("Open Containing Folder as Project", () => {
     activePath = "/x/notes/a.txt";
     windowOpenProject.mockResolvedValue(ok({ kind: "opened", label: "project-1" }));
     await openLightEditFileAsProject();
-    expect(windowOpenProject).toHaveBeenCalledWith("/x/notes", true, ["/x/notes/a.txt"]);
+    expect(windowOpenProject).toHaveBeenCalledWith("/x/notes", true, ["/x/notes/a.txt"], false);
     expect(openProject).not.toHaveBeenCalled();
+  });
+
+  it("opens the folder of the file it is given, not of the active one", async () => {
+    useProject.setState({ lightEdit: true, settings: { general: { openProjectIn: "new" } } } as never);
+    activePath = "/x/notes/a.txt";
+    windowOpenProject.mockResolvedValue(ok({ kind: "opened", label: "project-1" }));
+    await windowActions()
+      .find((a) => a.id === "lightEdit.openProject")!
+      .run({ arg: "/x/site/b.html" } as never);
+    expect(windowOpenProject).toHaveBeenCalledWith("/x/site", true, ["/x/site/b.html"], false);
   });
 
   it("or turns this window into the project and reopens the file there", async () => {
@@ -375,7 +450,7 @@ describe("Open Containing Folder as Project", () => {
     activePath = "/x/notes/a.txt";
     windowOpenProject.mockResolvedValue(ok({ kind: "current" }));
     await openLightEditFileAsProject();
-    expect(windowOpenProject).toHaveBeenCalledWith("/x/notes", false, ["/x/notes/a.txt"]);
+    expect(windowOpenProject).toHaveBeenCalledWith("/x/notes", false, ["/x/notes/a.txt"], false);
     expect(openProject).toHaveBeenCalledWith("/x/notes");
     expect(useProject.getState()).toMatchObject({ lightEdit: false, project: { root: "/x/notes" } });
     expect(opened).toEqual(["/x/notes/a.txt (focus)"]);
@@ -390,6 +465,26 @@ describe("Open Containing Folder as Project", () => {
 });
 
 describe("launch", () => {
+  it("waits for deferred features before opening a launched file", async () => {
+    listen.mockResolvedValueOnce(() => {});
+    windowTakeLaunch.mockResolvedValueOnce({ files: ["/p/early.cs"] });
+    beginFeaturesReady();
+    const dispose = installLaunchHandling();
+    try {
+      await vi.waitFor(() => expect(listen).toHaveBeenCalledOnce());
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(windowTakeLaunch).not.toHaveBeenCalled();
+      expect(opened).toEqual([]);
+      finishFeaturesReady();
+      await startupLaunchHandled();
+      expect(opened).toEqual(["/p/early.cs (focus)"]);
+    } finally {
+      finishFeaturesReady();
+      await startupLaunchHandled();
+      dispose();
+    }
+  });
+
   it("subscribes before taking a launch received while the listener is registering", async () => {
     const registered = deferred();
     const unlisten = vi.fn();
@@ -429,6 +524,32 @@ describe("launch", () => {
     expect(unlisten).toHaveBeenCalledOnce();
     expect(windowTakeLaunch).not.toHaveBeenCalled();
     expect(opened).toEqual([]);
+  });
+
+  it("does not report an error when a remote launch is cancelled", async () => {
+    windowTakeLaunch.mockResolvedValueOnce({
+      remote: { target: { kind: "ssh", config: "box" }, path: "/srv/idea" },
+    });
+    vi.mocked(connectRemote).mockRejectedValueOnce(
+      new IpcError({ kind: "cancelled", message: "Remote connection cancelled" }),
+    );
+    await consumeLaunch();
+    expect(connectRemote).toHaveBeenCalledWith({ kind: "ssh", config: "box" }, "/srv/idea");
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("marks a launch that opened its project here as an explicit launch", async () => {
+    listen.mockResolvedValue(() => {});
+    windowTakeLaunch.mockResolvedValueOnce({ project: "/p", files: [] });
+    await consumeLaunch();
+    expect(startupLaunchedProject()).toBe(true);
+  });
+
+  it("does not mark a files-only launch as an explicit project launch", async () => {
+    listen.mockResolvedValue(() => {});
+    windowTakeLaunch.mockResolvedValueOnce({ files: ["/p/a.txt"] });
+    await consumeLaunch();
+    expect(startupLaunchedProject()).toBe(false);
   });
 
   it("serializes launch events while their project is opening", async () => {
@@ -799,14 +920,14 @@ describe("Attach", () => {
 });
 
 describe("Project tabs", () => {
-  it("opens the project in its own window and joins that window into this window's group", async () => {
+  it("opens the project directly into this window's tab group", async () => {
     useProject.setState(projectState("/p/a"));
     vi.mocked(ask).mockResolvedValueOnce({ button: "tab", checked: false });
     windowOpenProject.mockResolvedValue(ok({ kind: "opened", label: "main-2" }));
     await openProjectWithPolicy("/p/b", ["/p/b/file.txt"]);
     expect(confirmProjectTrust).toHaveBeenCalledWith("/p/b", "local");
-    expect(windowOpenProject).toHaveBeenCalledWith("/p/b", true, ["/p/b/file.txt"]);
-    expect(windowGroupJoin).toHaveBeenCalledWith("main-2");
+    expect(windowOpenProject).toHaveBeenCalledWith("/p/b", true, ["/p/b/file.txt"], true);
+    expect(windowGroupJoin).not.toHaveBeenCalled();
     // The new window opens its own files, and this window keeps its project.
     expect(opened).toEqual([]);
     expect(openProject).not.toHaveBeenCalled();
@@ -817,15 +938,169 @@ describe("Project tabs", () => {
     vi.mocked(ask).mockResolvedValueOnce({ button: "tab", checked: false });
     windowOpenProject.mockResolvedValue(ok({ kind: "focused", label: "main-3" }));
     await openProjectWithPolicy("/p/b");
-    expect(windowGroupJoin).toHaveBeenCalledWith("main-3");
+    expect(windowOpenProject).toHaveBeenCalledWith("/p/b", true, [], true);
   });
   it("reports a window it could not group", async () => {
     useProject.setState(projectState("/p/a"));
     vi.mocked(ask).mockResolvedValueOnce({ button: "tab", checked: false });
-    windowOpenProject.mockResolvedValue(ok({ kind: "opened", label: "main-2" }));
-    windowGroupJoin.mockRejectedValueOnce(new Error("Window closed"));
+    windowOpenProject.mockRejectedValueOnce(new Error("Window closed"));
     await openProjectWithPolicy("/p/b");
     expect(notify).toHaveBeenCalledWith(expect.objectContaining({ level: "error", body: "Window closed" }));
+  });
+  it("keeps project-tab actions enabled while a project is opening in a grouped tab", async () => {
+    const { executeAction, isActionEnabled, isActionKeyEnabled, registerActions } = await import("@/platform/actions");
+    const { useWindowGroup } = await import("@/platform/windowGroups");
+    const dispose = registerActions(windowActions());
+    try {
+      useProject.setState({ project: null, opening: true, openingPath: "ssh://box/srv/idea" } as never);
+      useWindowGroup.setState({
+        tabs: [
+          { label: "main", name: "local", root: "/local", current: false },
+          { label: "project-1", name: "idea", root: "ssh://box/srv/idea", current: true },
+        ],
+      });
+      const tabActionIds = [
+        "window.selectTab",
+        "window.nextTab",
+        "window.previousTab",
+        "window.closeTab",
+        "window.closeOtherTabs",
+        "window.closeTabsToLeft",
+        "window.closeTabsToRight",
+        "window.detachTab",
+        "window.hibernateTab",
+        "window.reorderTabs",
+        "window.setTabColor",
+      ];
+      for (const id of tabActionIds) {
+        const action = windowActions().find((a) => a.id === id)!;
+        expect(isActionEnabled(action), id).toBe(true);
+        expect(isActionKeyEnabled(action), id).toBe(true);
+      }
+      expect(isActionEnabled(windowActions().find((a) => a.id === "window.new")!)).toBe(false);
+      expect(await executeAction("window.selectTab", "main")).toBe(true);
+      expect(windowGroupSelect).toHaveBeenCalledWith("main");
+      expect(await executeAction("window.hibernateTab", "main")).toBe(true);
+      expect(windowGroupHibernate).toHaveBeenCalledWith("main");
+
+      // Outside a window group, tab actions still honour `when: "windowGrouped"`.
+      useWindowGroup.setState({ tabs: [] });
+      expect(isActionEnabled(windowActions().find((a) => a.id === "window.selectTab")!)).toBe(false);
+    } finally {
+      dispose();
+      useWindowGroup.setState({ tabs: [] });
+      useProject.setState({ project: null, opening: false, openingPath: null } as never);
+    }
+  });
+});
+
+describe("Hibernate Tab action", () => {
+  it("notifies the user when the backend refuses to hibernate a tab", async () => {
+    windowGroupHibernate.mockRejectedValueOnce(new Error("Project has an open terminal session"));
+    const action = windowActions().find((a) => a.id === "window.hibernateTab")!;
+    await action.run({ arg: "project-1" } as never);
+    expect(notify).toHaveBeenCalledWith({
+      level: "error",
+      title: "Cannot hibernate tab",
+      body: "Project has an open terminal session",
+      userInitiated: true,
+    });
+  });
+});
+
+describe("installHibernationGuard", () => {
+  const blockedCalls = () => windowGroupSetHibernationBlocked.mock.calls.map(([blocked]) => blocked);
+
+  it("reports only changes of what keeps this window from being hibernated", async () => {
+    const { clearContext, setContext } = await import("@/platform/context");
+    const dispose = installHibernationGuard();
+    try {
+      // Nothing blocks at first, which the backend is told once.
+      expect(blockedCalls()).toEqual([false]);
+      setContext("pullRequestDraft", true);
+      expect(blockedCalls()).toEqual([false, true]);
+      // More blockers, and unrelated context changes, do not reach the backend again.
+      setContext("editorFocus", true);
+      setContext("databaseSessionState", true);
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(blockedCalls()).toEqual([false, true]);
+
+      clearContext("pullRequestDraft");
+      expect(blockedCalls()).toEqual([false, true]);
+      clearContext("databaseSessionState");
+      expect(blockedCalls()).toEqual([false, true, false]);
+
+      // After disposal the backend is not told any more.
+      dispose();
+      setContext("pullRequestDraft", true);
+      expect(blockedCalls()).toEqual([false, true, false]);
+    } finally {
+      dispose();
+      clearContext("pullRequestDraft");
+      clearContext("databaseSessionState");
+      clearContext("editorFocus");
+    }
+  });
+
+  it("counts dirty documents, custom documents and an unsaved Automation prompt", async () => {
+    const { clearContext, setContext } = await import("@/platform/context");
+    const dispose = installHibernationGuard();
+    try {
+      expect(blockedCalls()).toEqual([false]);
+      dirtyDocuments.mockReturnValue([1]);
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(blockedCalls()).toEqual([false, true]);
+      dirtyDocuments.mockReturnValue([]);
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(blockedCalls()).toEqual([false, true, false]);
+
+      dirtyCustomDocuments.mockReturnValue(1);
+      notifyEditorDocumentChanged();
+      expect(blockedCalls()).toEqual([false, true, false, true]);
+      dirtyCustomDocuments.mockReturnValue(0);
+      notifyEditorDocumentChanged();
+      expect(blockedCalls()).toEqual([false, true, false, true, false]);
+
+      dirtyCustomDocuments.mockReturnValue(1);
+      _emitEditorEvent({ type: "docSaved", doc: 1, path: "/p/a.ts" });
+      expect(blockedCalls()).toEqual([false, true, false, true, false, true]);
+      dirtyCustomDocuments.mockReturnValue(0);
+      _emitEditorEvent({ type: "docSaved", doc: 1, path: "/p/a.ts" });
+      expect(blockedCalls()).toEqual([false, true, false, true, false, true, false]);
+
+      setContext("unsavedAutomationPrompt", true);
+      expect(blockedCalls()).toEqual([false, true, false, true, false, true, false, true]);
+      clearContext("unsavedAutomationPrompt");
+      expect(blockedCalls()).toEqual([false, true, false, true, false, true, false, true, false]);
+
+      setContext("unsentAgentImages", true);
+      expect(blockedCalls().slice(-1)).toEqual([true]);
+      clearContext("unsentAgentImages");
+      expect(blockedCalls().slice(-1)).toEqual([false]);
+    } finally {
+      dispose();
+      dirtyDocuments.mockReturnValue([]);
+      dirtyCustomDocuments.mockReturnValue(0);
+      clearContext("unsavedAutomationPrompt");
+      clearContext("unsentAgentImages");
+    }
+  });
+
+  it("counts an open dialog, re-checked when the page's visibility changes", async () => {
+    const dispose = installHibernationGuard();
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    document.body.append(dialog);
+    try {
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(blockedCalls()).toEqual([false, true]);
+      dialog.remove();
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(blockedCalls()).toEqual([false, true, false]);
+    } finally {
+      dialog.remove();
+      dispose();
+    }
   });
 });
 
@@ -867,13 +1142,96 @@ it("confirms detaching an attachment and never removes the primary", async () =>
   expect(useProject.getState().project?.workspace).toBeUndefined();
 });
 
+describe("folders dropped on the Project view's blank area", () => {
+  const drop = (paths: unknown) =>
+    windowActions()
+      .find((a) => a.id === "project.attachDroppedFolders")!
+      .run({ arg: paths } as never);
+  const workspace = (projects: string[]) => {
+    const project = { ...projectState("/p/a").project, workspace: { version: 1, name: "a", projects } };
+    useProject.setState({ project } as never);
+    projectCurrent.mockResolvedValue(project);
+    workspaceAttach.mockResolvedValue(ok("/p/a"));
+  };
+
+  it("follows File › Attach Project's rules: local projects only, hidden from Find Action", () => {
+    const action = windowActions().find((a) => a.id === "project.attachDroppedFolders")!;
+    const attach = windowActions().find((a) => a.id === "project.attachFolder")!;
+    expect(action.when).toBe(attach.when);
+    expect(action.hidden).toBe(true);
+    expect(action.title).toBe("Attach Project…");
+  });
+  it("asks once, then attaches one folder", async () => {
+    workspace(["/p/a"]);
+    await drop(["/p/b"]);
+    expect(confirm).toHaveBeenCalledWith({
+      title: "Attach Project",
+      message: "Would you like to attach the project b?",
+      ok: "Attach",
+    });
+    expect(workspaceAttach).toHaveBeenCalledWith("/p/b");
+    expect(confirmProjectTrust).toHaveBeenCalledWith("/p/b", "local");
+  });
+  it("asks once for several folders and attaches each in order", async () => {
+    workspace(["/p/a"]);
+    await drop(["/p/b", "/p/c"]);
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(confirm).mock.calls[0]![0].message).toBe("Would you like to attach 2 projects?\nb\nc");
+    expect(workspaceAttach.mock.calls).toEqual([["/p/b"], ["/p/c"]]);
+  });
+  it("attaches nothing when cancelled", async () => {
+    workspace(["/p/a"]);
+    vi.mocked(confirm).mockResolvedValueOnce(false);
+    await drop(["/p/b"]);
+    expect(workspaceAttach).not.toHaveBeenCalled();
+  });
+  it("ignores a drop that mixes files and folders", async () => {
+    workspace(["/p/a"]);
+    await drop(["/p/b", "/p/notes.txt"]);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(workspaceAttach).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+  });
+  it("ignores a path that no longer exists", async () => {
+    workspace(["/p/a"]);
+    await drop(["/gone"]);
+    expect(confirm).not.toHaveBeenCalled();
+  });
+  it("skips the primary project and folders already attached, saying which", async () => {
+    workspace(["/p/a", "/p/b"]);
+    await drop(["/p/a", "/p/b", "/p/c"]);
+    expect(notify).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Project not attached", body: "a is the project opened in this window." }),
+    );
+    expect(notify).toHaveBeenCalledWith(expect.objectContaining({ body: "b is already attached." }));
+    expect(vi.mocked(confirm).mock.calls[0]![0].message).toBe("Would you like to attach the project c?");
+    expect(workspaceAttach.mock.calls).toEqual([["/p/c"]]);
+  });
+  it("does not ask when every folder is already in the workspace", async () => {
+    workspace(["/p/a", "/p/b"]);
+    await drop(["/p/b"]);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(workspaceAttach).not.toHaveBeenCalled();
+    expect(notify).toHaveBeenCalledTimes(1);
+  });
+  it("reports a folder the backend rejects and goes on with the rest", async () => {
+    workspace(["/p/a"]);
+    workspaceAttach.mockRejectedValueOnce(new Error("Project folder does not exist: /p/b"));
+    await drop(["/p/b", "/p/c"]);
+    expect(notify).toHaveBeenCalledWith(
+      expect.objectContaining({ level: "error", title: "Cannot open b", body: "Project folder does not exist: /p/b" }),
+    );
+    expect(workspaceAttach.mock.calls).toEqual([["/p/b"], ["/p/c"]]);
+  });
+});
+
 describe("explicit project-window requests", () => {
   it("honours current-window requests even when a project is already open", async () => {
     useProject.setState(projectState("/p/old") as never);
     windowOpenProject.mockResolvedValue(ok({ kind: "current" }));
     const action = windowActions().find((a) => a.id === "file.openProjectPath")!;
     await action.run({ arg: { path: "/p/new", newWindow: false } } as never);
-    expect(windowOpenProject).toHaveBeenCalledWith("/p/new", false, []);
+    expect(windowOpenProject).toHaveBeenCalledWith("/p/new", false, [], false);
     expect(openProject).toHaveBeenCalledWith("/p/new");
   });
   it("opens a new window without replacing the current project", async () => {
@@ -881,7 +1239,7 @@ describe("explicit project-window requests", () => {
     windowOpenProject.mockResolvedValue(ok({ kind: "opened", label: "project-1" }));
     const action = windowActions().find((a) => a.id === "file.openProjectPath")!;
     await action.run({ arg: { path: "/p/new", newWindow: true } } as never);
-    expect(windowOpenProject).toHaveBeenCalledWith("/p/new", true, []);
+    expect(windowOpenProject).toHaveBeenCalledWith("/p/new", true, [], false);
     expect(openProject).not.toHaveBeenCalled();
     expect(useProject.getState().project?.root).toBe("/p/old");
   });
@@ -920,7 +1278,7 @@ describe("trust is asked before a new project window opens", () => {
     expect(vi.mocked(confirmProjectTrust).mock.invocationCallOrder[0]).toBeLessThan(
       windowOpenProject.mock.invocationCallOrder[0]!,
     );
-    expect(windowOpenProject).toHaveBeenCalledWith("/p/b", true, []);
+    expect(windowOpenProject).toHaveBeenCalledWith("/p/b", true, [], false);
   });
 
   it.each(newWindowEntries)("%s opens no window when the user chooses Don't Open", async (_, open) => {
@@ -944,7 +1302,7 @@ describe("trust is asked before a new project window opens", () => {
   it("asks once this window takes the project, before leaving its current one", async () => {
     windowOpenProject.mockResolvedValue(ok({ kind: "current" }));
     await openProjectInWindow("/p/b", false);
-    expect(windowOpenProject).toHaveBeenCalledWith("/p/b", false, []);
+    expect(windowOpenProject).toHaveBeenCalledWith("/p/b", false, [], false);
     expect(confirmProjectTrust).toHaveBeenCalledOnce();
     expect(vi.mocked(confirmProjectTrust).mock.invocationCallOrder[0]).toBeLessThan(
       vi.mocked(confirmLeaveProject).mock.invocationCallOrder[0]!,

@@ -17,6 +17,7 @@ vi.mock("@/platform/ipc", async (importOriginal) => ({
 
 import type { RunConfig } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
+import { registerRunConfigType } from "@/workbench/contributions";
 import { MessagesHost } from "@/workbench/messages";
 import { EditConfigsOverlay } from "./EditConfigsDialog";
 import { ConfigChooserOverlay } from "./ConfigChooser";
@@ -142,6 +143,25 @@ it("keeps other temporary and non-temporary configurations on removal", async ()
   expect(useRun.getState().configs.map((c) => c.id)).toEqual(expect.arrayContaining(["npm:app", other.id]));
 });
 
+it("a moved folder drops the temporary context configurations of the files in it", async () => {
+  const inside: RunConfig = { ...config("go"), id: "context:file:src/tools/gen.go", name: "gen.go", detected: false };
+  const nested: RunConfig = {
+    ...config("cc"),
+    id: "context:build:src/tools/c/main.cxx",
+    name: "main",
+    detected: false,
+  };
+  const sibling: RunConfig = { ...config("go"), id: "context:file:src/toolsx/gen.go", name: "gen.go", detected: false };
+  adoptTemporary(inside);
+  adoptTemporary(nested);
+  adoptTemporary(sibling);
+  dropStaleContextConfigs(["/test-removal/src/tools"]);
+  expect(useRun.getState().temporary).toEqual([sibling.id]);
+  const ids = useRun.getState().configs.map((c) => c.id);
+  expect(ids).not.toContain(inside.id);
+  expect(ids).not.toContain(nested.id);
+});
+
 it("chooser popup Delete removes the selected detection once confirmed", async () => {
   useRun.setState({ chooserOpen: true, editorOpen: false });
   render(
@@ -252,4 +272,23 @@ it("saves an edited configuration next to one that was already invalid", async (
   fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: "app [test]" } });
   expect(screen.getByText("Fix the highlighted fields")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "OK" })).toBeDisabled();
+});
+
+it("blocks saving on a form's own errors only while that unedited configuration is shown", () => {
+  const unregister = registerRunConfigType({
+    id: "stub",
+    label: "Stub",
+    icon: "terminal",
+    fields: [],
+    commandLine: () => null,
+    customForm: ({ onFormErrors }) => <button onClick={() => onFormErrors?.({ port: "In use" })}>report</button>,
+  });
+  const server: RunConfig = { ...config("stub"), id: "user:server", name: "Server", detected: false };
+  useRun.setState({ configs: [...backend, server], editTarget: server.id });
+  render(<EditConfigsOverlay />);
+  fireEvent.click(screen.getByRole("button", { name: "report" }));
+  expect(screen.getByRole("button", { name: "OK" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("treeitem", { name: "Detected app" }));
+  expect(screen.getByRole("button", { name: "OK" })).toBeEnabled();
+  unregister();
 });

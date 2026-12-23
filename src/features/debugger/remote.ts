@@ -6,7 +6,7 @@
  * Only Debug applies to them (`debugOnly`); they launch no process.
  */
 import { tx } from "@/platform/i18n";
-import type { LaunchConfig, RunConfig } from "@/platform/ipc";
+import type { LaunchConfig, RunConfig, RunId } from "@/platform/ipc";
 import { workflowSettings } from "@/platform/workflowSettings";
 import type { RunConfigTypeContribution, RunConfigTypeField } from "@/workbench/contributions";
 
@@ -431,12 +431,12 @@ function debugpyAttach(
 }
 
 /**
- * A Python or Node.js program debugged on a run target (SSH host or container), waiting for the
- * debugger (Run's `debugOnTarget`): debugpy, or Node's inspector for js-debug.
+ * A Python, Node.js or Go program debugged on a run target (SSH host or container), waiting for the
+ * debugger (Run's `debugOnTarget`): debugpy, Node's inspector for js-debug, or Delve's headless server.
  */
 export interface TargetAttach {
   name: string;
-  adapter: "debugpy" | "js-debug";
+  adapter: "debugpy" | "js-debug" | "delve";
   hostName: string;
   port: number;
   /** The project folder on the target. */
@@ -447,10 +447,43 @@ export function isTargetAttach(arg: unknown): arg is TargetAttach & { process?: 
   if (!arg || typeof arg !== "object") return false;
   const a = arg as Partial<TargetAttach>;
   return (
-    (a.adapter === "debugpy" || a.adapter === "js-debug") &&
+    (a.adapter === "debugpy" || a.adapter === "js-debug" || a.adapter === "delve") &&
     typeof a.port === "number" &&
     typeof a.remoteRoot === "string"
   );
+}
+
+/**
+ * A PHP program debugged in a container of a run target (Run's `debugOnTarget`): php-debug listens
+ * on `port` first, then `startProcess` starts the run whose Xdebug connects to it.
+ */
+export interface XdebugListen {
+  name: string;
+  adapter: "php-debug";
+  port: number;
+  /** `[folder in the container, folder here]` of each mount. */
+  mounts: [string, string][];
+  /** Starts the run once the debugger listens; `null`: it did not start. */
+  startProcess: () => Promise<RunId | null>;
+}
+
+export function isXdebugListen(arg: unknown): arg is XdebugListen & { runConfig?: RunConfig } {
+  if (!arg || typeof arg !== "object") return false;
+  const a = arg as Partial<XdebugListen>;
+  return (
+    a.adapter === "php-debug" &&
+    typeof a.port === "number" &&
+    Array.isArray(a.mounts) &&
+    typeof a.startProcess === "function"
+  );
+}
+
+/** Launch request of an `XdebugListen`: php-debug listens, with the container's mounts mapped onto their folders here. */
+export function xdebugListenConfig(listen: XdebugListen, root: string): LaunchConfig {
+  return requestBase(listen, "php-debug", root, "launch", {
+    port: listen.port,
+    pathMappings: Object.fromEntries(listen.mounts),
+  });
 }
 
 /** Attach request of a `TargetAttach`: the project root maps onto the target's folder, as in Attach to Node.js. */
@@ -458,6 +491,8 @@ export function targetAttachConfig(target: TargetAttach, root: string): LaunchCo
   if (target.adapter === "debugpy")
     return debugpyAttach(target.name, root, target.hostName, target.port, { local: root, remote: target.remoteRoot });
   const params = { host: target.hostName, port: String(target.port), remoteRoot: target.remoteRoot };
+  if (target.adapter === "delve")
+    return remoteAttachConfig({ name: target.name, kind: GO_REMOTE, params } as unknown as RunConfig, root)!;
   const launch = remoteAttachConfig({ name: target.name, kind: NODE_REMOTE, params } as unknown as RunConfig, root)!;
   // The program waits at its first line (`--inspect-brk`) only until the breakpoints are set.
   return { ...launch, extraJson: JSON.stringify({ ...JSON.parse(launch.extraJson!), continueOnAttach: true }) };

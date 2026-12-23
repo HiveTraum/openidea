@@ -19,20 +19,29 @@ import clsx from "clsx";
 import { useShallow } from "zustand/react/shallow";
 import { basename } from "@/platform/project";
 import { call, commands, type DbPlanNode, type DbQueryResult } from "@/platform/ipc";
-import { shortcutLabel } from "@/platform/keymap";
+import { formatBinding, hostBinding, shortcutLabel } from "@/platform/keymap";
 import { setContext } from "@/platform/context";
 import { EmptyState, Icon, IconButton, Select, Spinner, Tabs, Tree, showContextMenu, T, Toolbar } from "@/ui";
-import { notifications } from "@/workbench/contributions";
+import { notifications, usePaneShown } from "@/workbench/contributions";
 import { ToolWindowContentTabs } from "@/workbench/toolwindows/ToolWindows";
 import { ChartView } from "./ChartView";
 import { ColumnsPopup } from "./ColumnsPopup";
 import { cellOf, cutLength, hasCutCells, loadCells, loadPage, rowsOf, useCutCells } from "./cutCells";
-import { DataView, ExtractorSelect, PanelToggle, copyFormatOf, exportMenu, type DataPanel } from "./DataView";
-import type { ExportData, ExportFormat } from "./export";
+import {
+  TableColoringMenu,
+  DataView,
+  ExtractorSelect,
+  PanelToggle,
+  copyFormatOf,
+  exportMenu,
+  type DataPanel,
+} from "./DataView";
+import { queryTable, type ExportData, type ExportFormat } from "./export";
 import {
   buildRowEdits,
   emptyEdits,
   hasEdits,
+  duplicateRows,
   revertRows,
   rowsHaveEdits,
   splitTarget,
@@ -48,12 +57,13 @@ import {
   type EditBlockReason,
 } from "./resultEditing";
 import { formatElapsed, pageWindow } from "./resultView";
+import { literalKind } from "./sqlLiteral";
 import { resultTabMenu } from "./resultTabActions";
-import { analyze } from "./sql/analyze";
 import { nameMatcher } from "./sql/dialect";
 import {
   OUTPUT_TAB,
   activeResultFor,
+  cancelConsole,
   resultsFor,
   selectResult,
   clearOutput,
@@ -77,6 +87,7 @@ import {
 import styles from "./Database.module.css";
 import { registerTableEditor, tableEditorChanged, type TableEditorHandle } from "./tableEditorFocus";
 import { tx } from "@/platform/i18n";
+import { discardingEdits } from "./unsubmittedEdits";
 
 function time(t: number): string {
   const d = new Date(t);
@@ -85,8 +96,12 @@ function time(t: number): string {
 }
 
 function Output({ path }: { path?: string }) {
-  const lines = useDatabase(
-    useShallow((s) => (path === undefined ? s.output : s.output.filter((line) => line.path === path))),
+  // Select the whole log and filter it here: a selector that filters runs over
+  // every line on each store update, even when the update touches another slice.
+  const output = useDatabase((s) => s.output);
+  const lines = useMemo(
+    () => (path === undefined ? output : output.filter((line) => line.path === path)),
+    [output, path],
   );
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -119,12 +134,6 @@ function Output({ path }: { path?: string }) {
   );
 }
 
-/** The table a query reads (target of exported SQL inserts), else IDEA's placeholder. */
-function queryTable(text: string, data: Pick<ExportData, "driver">): string {
-  const a = analyze(text, text.length, data.driver);
-  return a.refs.find((r) => r.depth === 0 && r.kind === "table")?.name ?? "MY_TABLE";
-}
-
 const PAGE_SIZES = [10, 100, 500, 1000];
 
 /** Why a result's grid is read-only, as the issue's examples put it. */
@@ -150,7 +159,8 @@ function pagerOf(tab: ResultTab) {
   const state = { page, pageSize, rows: r.rows.length, hasMore: r.hasMore, total: tab.total ?? null };
   const w = pageWindow(state);
   const canPage = pageable(tab) && !tab.busy;
-  const go = (p: number, size = pageSize) => void loadResultPage(tab.id, p, size);
+  const go = (p: number, size = pageSize) =>
+    discardingEdits(keptEdits.get(r), () => void loadResultPage(tab.id, p, size));
   const goLast = async () => {
     let lastPage = w.lastPage;
     if (lastPage === null) {
@@ -426,13 +436,26 @@ export function Result({ tab, onClose }: { tab: ResultTab; onClose?: () => void 
       return { ...e, deletes, inserts: e.inserts.filter((_, i) => !insertsGone.has(i)) };
     });
 
-  const addRow = () => setEdits((e) => ({ ...e, inserts: [...e.inserts, new Map()] }));
+  // Duplicate Row selects the first copy, scrolling to it: the copies go to the end of the page.
+  const [revealCell, setRevealCell] = useState<{ row: number; col: number } | null>(null);
+  const duplicateSelected = (rows: number[]) => {
+    const copy = resultNames.flatMap((name, index) => (sources[index] && !pk?.includes(name) ? [{ name, index }] : []));
+    if (!rows.length) return;
+    setRevealCell({ row: loaded + edits.inserts.length, col: copy[0]?.index ?? 0 });
+    setEdits((e) => duplicateRows(e, rows, copy, value));
+  };
+  // The new row goes to the end of the page: it is selected and scrolled to.
+  const addRow = () => {
+    setRevealCell({ row: loaded + edits.inserts.length, col: 0 });
+    setEdits((e) => ({ ...e, inserts: [...e.inserts, new Map()] }));
+  };
   const restoreRows = (rows: number[]) =>
     setEdits((e) => ({ ...e, deletes: new Set([...e.deletes].filter((d) => !rows.includes(d))) }));
 
   const dirty = hasEdits(edits);
   const submitting = useSyncExternalStore(subscribeResults, () => !!r && submittingResults.has(r));
   const busy = submitting || !!tab.busy;
+  const rerun = () => discardingEdits(edits, () => void rerunResult(tab.id));
 
   const submit = async () => {
     if (!r || !target || !pk || !editable || busy || submittingResults.has(r)) return;
@@ -445,7 +468,9 @@ export function Result({ tab, onClose }: { tab: ResultTab; onClose?: () => void 
       if (keyCells.length) await loadCells(tab, keyCells);
       const list = buildRowEdits(resultNames, rowsOf(r), pk, edits);
       // The Output log shows what the submit is about to change.
-      for (const s of editStatements(driver, target.schema ?? "", target.table, list))
+      const kindOf = (column: string) =>
+        literalKind(driver, r.columns[resultNames.indexOf(column)]?.typeName ?? "", false);
+      for (const s of editStatements(driver, target.schema ?? "", target.table, list, kindOf))
         log("statement", s, undefined, tab.path);
       const n = await withConnection(tab.sourceId, () =>
         call(commands.dbApplyEdits(tab.sourceId, target.schema ?? "", target.table, list)),
@@ -488,16 +513,34 @@ export function Result({ tab, onClose }: { tab: ResultTab; onClose?: () => void 
       columns: gridColumns.map((c) => ({ name: c.name, type: c.type, primaryKey: c.primaryKey })),
       rows: rowsOf(r),
       driver,
-      table: queryTable(text, { driver }),
+      ...queryTable(text, driver, tab.schema, model),
     };
   };
   const showExport = async (at: { x: number; y: number }) => {
     const data = await exportSource();
-    if (data) showContextMenu(at, exportMenu(data, queryTable(text, { driver }), extractor));
+    if (data) showContextMenu(at, exportMenu(data, data.table, extractor));
   };
 
   // Submit / Revert / Go to Column (⌘↩ / ⌥⌘Z / ⌘F12) reach the latest state through the handle, as in the table editor.
   const canSubmit = editable && dirty && !busy;
+  const rowsEditable = editable && !busy && view === "table";
+  // As in IDEA, rows already marked for deletion cannot be deleted again.
+  const canDeleteRows = useCallback(
+    (rows: number[]) => rowsEditable && rows.length > 0 && !rows.every((row) => edits.deletes.has(row)),
+    [rowsEditable, edits.deletes],
+  );
+  // The grid's selected rows, read by the Delete Rows button. Only whether they can be deleted is state, so moving the
+  // selection re-renders the result only when the button turns on or off. The grid reports the rows again when this
+  // callback changes, which is when the rule does.
+  const selectedRows = useRef<number[]>([]);
+  const [canDeleteSelected, setCanDeleteSelected] = useState(false);
+  const onSelectedRowsChange = useCallback(
+    (rows: number[]) => {
+      selectedRows.current = rows;
+      setCanDeleteSelected(canDeleteRows(rows));
+    },
+    [canDeleteRows],
+  );
   const viewRef = useRef<HTMLDivElement>(null);
   const handleRef = useRef<TableEditorHandle>({
     dirty: false,
@@ -521,15 +564,15 @@ export function Result({ tab, onClose }: { tab: ResultTab; onClose?: () => void 
       if (view === "table" && rect) setColumnsAt({ x: rect.left + rect.width / 2, y: rect.top + 48 });
     };
     const pager = r ? pagerOf(tab) : null;
-    const rowsEditable = editable && !busy && view === "table";
     handle.commands = pager
       ? {
-          reload: { enabled: () => !busy, run: () => void rerunResult(tab.id) },
+          reload: { enabled: () => !busy, run: rerun },
           firstPage: { enabled: () => pager.canPrevious, run: () => pager.go(0) },
           previousPage: { enabled: () => pager.canPrevious, run: () => pager.go(pager.page - 1) },
           nextPage: { enabled: () => pager.canNext, run: () => pager.go(pager.page + 1) },
           lastPage: { enabled: () => pager.canLast, run: () => void pager.goLast() },
           addRow: { enabled: () => editable && !busy, run: addRow },
+          duplicateRows: { enabled: (rows) => rowsEditable && rows.length > 0, run: duplicateSelected },
           exportData: {
             enabled: () => true,
             run: () => {
@@ -537,7 +580,7 @@ export function Result({ tab, onClose }: { tab: ResultTab; onClose?: () => void 
               if (rect) void showExport({ x: rect.left, y: rect.bottom });
             },
           },
-          deleteRows: { enabled: (rows) => rowsEditable && rows.length > 0, run: deleteRows },
+          deleteRows: { enabled: canDeleteRows, run: deleteRows },
           restoreRows: {
             enabled: (rows) => rowsEditable && rows.some((row) => edits.deletes.has(row)),
             run: restoreRows,
@@ -558,6 +601,8 @@ export function Result({ tab, onClose }: { tab: ResultTab; onClose?: () => void 
 
   if (!r) return null;
   const tableLabel = target ? `${target.schema ? `${target.schema}.` : ""}${target.table}` : "";
+  // Edits name their columns, so a name that is there twice can't be edited.
+  const duplicateNames = resultNames.some((name, i) => resultNames.slice(0, i).some((other) => eq(name, other)));
   const tablePkCount = detailsValue?.columns.filter((c) => c.primaryKey).length ?? 0;
   let notice: string | null = null;
   if (!editable) {
@@ -566,6 +611,8 @@ export function Result({ tab, onClose }: { tab: ResultTab; onClose?: () => void 
     else if (readOnlySource) notice = tx("Read-only data source.");
     else if (editability.kind === "readonly") notice = readonlyNotice(editability.reason);
     else if (!target) notice = tx("Read-only: the table schema could not be identified in the result database.");
+    else if (detailsValue && tablePkCount > 0 && duplicateNames)
+      notice = tx("Read-only: the result has several columns with the same name.");
     else if (details?.status === "error" || (detailsValue && tablePkCount > 0))
       // The result exists but doesn't carry every key column (or the keys are unknown).
       notice = tx`Read-only: the result has no primary key of ${tableLabel}.`;
@@ -583,7 +630,7 @@ export function Result({ tab, onClose }: { tab: ResultTab; onClose?: () => void 
           title="Rerun Query"
           shortcut={shortcutLabel("db.reloadPage")}
           disabled={busy}
-          onClick={() => void rerunResult(tab.id)}
+          onClick={rerun}
         />
         {!onClose && <PinButton tab={tab} />}
         {view === "table" && (
@@ -603,6 +650,14 @@ export function Result({ tab, onClose }: { tab: ResultTab; onClose?: () => void 
               shortcut={shortcutLabel("db.addRow")}
               disabled={busy}
               onClick={addRow}
+            />
+            {/* After Add Row, as in IDEA's data editor toolbar. */}
+            <IconButton
+              icon="minus"
+              title="Delete Rows"
+              shortcut={shortcutLabel("db.deleteRows")}
+              disabled={!canDeleteSelected}
+              onClick={() => deleteRows(selectedRows.current)}
             />
             <IconButton
               icon="revert"
@@ -631,6 +686,7 @@ export function Result({ tab, onClose }: { tab: ResultTab; onClose?: () => void 
           onClick={(e) => void showExport({ x: e.clientX, y: e.clientY })}
         />
         {view === "table" && <PanelToggle panel={panel} onChange={setPanel} />}
+        {view === "table" && <TableColoringMenu />}
         {onClose && <IconButton icon="close" title="Close" onClick={onClose} />}
       </Toolbar>
       {view === "chart" ? (
@@ -655,6 +711,7 @@ export function Result({ tab, onClose }: { tab: ResultTab; onClose?: () => void 
               loadFull={loadFull}
               panel={panel}
               onPanelChange={setPanel}
+              onSelectedRowsChange={onSelectedRowsChange}
               copyFormat={copyFormatOf(extractor)}
               extractor={{ value: extractor, onChange: setExtractor, table: exportSource }}
               searchOpen={searchOpen}
@@ -668,13 +725,15 @@ export function Result({ tab, onClose }: { tab: ResultTab; onClose?: () => void 
               onEdit={onEdit}
               onResetCell={onResetCell}
               revealColumn={revealColumn}
+              revealCell={revealCell}
               rowMenu={(rows) =>
                 editable && !busy
                   ? [
+                      { kind: "action", action: "db.duplicateRows", arg: { rows, editor: handleRef.current } },
                       {
                         kind: "action",
                         action: "db.deleteRows",
-                        icon: "trash",
+                        icon: "minus",
                         arg: { rows, editor: handleRef.current },
                       },
                       { kind: "action", action: "db.restoreRows", arg: { rows, editor: handleRef.current } },
@@ -834,12 +893,15 @@ function useLatestExecution(path?: string): [string, ConsoleExecution] | undefin
 }
 
 function ExecutingBar({ path, execution }: { path: string; execution: ConsoleExecution }) {
+  const shown = usePaneShown();
   const startedAt = execution.active?.startedAt ?? execution.startedAt;
+  const canStop = useDatabase((s) => path in s.running);
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
+    if (!shown) return;
     const timer = setInterval(() => setNow(Date.now()), 100);
     return () => clearInterval(timer);
-  }, [startedAt]);
+  }, [startedAt, shown]);
   const name = basename(path);
   const count = execution.statements;
   const index = execution.active ? execution.active.index + 1 : null;
@@ -856,6 +918,7 @@ function ExecutingBar({ path, execution }: { path: string; execution: ConsoleExe
         {label}
       </span>
       <span className={styles.executingTime}>{formatElapsed(Math.max(0, now - startedAt))}</span>
+      {canStop && <IconButton icon="stop" title="Stop" tone="danger" onClick={() => cancelConsole(path)} />}
     </div>
   );
 }
@@ -903,7 +966,7 @@ export function ResultsContent({ path, clientSelector }: { path?: string; client
   if (path === undefined && !results.length && !hasOutput)
     return (
       <EmptyState title="No results">
-        <T>Execute a statement in a query console with ⌘↩.</T>
+        {tx`Execute a statement in a query console with ${shortcutLabel("db.execute") ?? formatBinding(hostBinding("Meta+Enter"))}.`}
       </EmptyState>
     );
   const tab = results.find((r) => r.id === active);

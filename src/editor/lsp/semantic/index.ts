@@ -3,6 +3,8 @@
  * `cm-sem-*` classes (styled with the --syn-* tokens) layered over the Lezer
  * highlighting. The view requests tokens as soon as it opens; edits refresh
  * them after a debounce, and existing marks are mapped through the changes.
+ * A server that can't send the whole file (gopls refuses files over 100 KB)
+ * answers `byRange`: the lines on screen are asked for as they come into view.
  *
  * Semantic highlighting (Color Scheme › Language Defaults, IDEA's rainbow
  * identifiers): local variables and parameters additionally get
@@ -14,28 +16,35 @@
  */
 import { syntaxTree } from "@codemirror/language";
 import type { Tree } from "@lezer/common";
-import { Prec, StateEffect, StateField, type EditorState, type Extension, type Text } from "@codemirror/state";
+import {
+  Prec,
+  StateEffect,
+  StateField,
+  type EditorState,
+  type Extension,
+  type Range,
+  type Text,
+} from "@codemirror/state";
 import { Decoration, EditorView, ViewPlugin, type DecorationSet, type ViewUpdate } from "@codemirror/view";
 import type { EditorDocContext } from "@/editor/api";
-import { commands, type SemanticTokens } from "@/platform/ipc";
+import { commands, nextRequestId, type RequestId, type SemanticTokens } from "@/platform/ipc";
 import { editorPrefs } from "@/platform/editorSettings";
 import { debounce, docOf, isUnavailable, lspRequest } from "../lsp";
-import { featureBackoff, onLspRefresh } from "../availability";
-import { languageSemantics, type SemanticRange } from "./languages";
+import { featureBackoff, onLspRefresh, onServerSettled } from "../availability";
+import {
+  ensureLanguageSemantics,
+  languageSemantics,
+  onLanguageSemanticsChanged,
+  type LanguageSemantics,
+  type SemanticRange,
+  type SemanticToken,
+} from "./languages";
 import { previewHighlights } from "@/editor/core/cm/renderLineContent";
+import { highlightingLevelOf, setHighlightingLevel } from "@/editor/core/cm/localAppearance";
 
-// Language folders register their semantics by importing this module; lookups
-// elsewhere go through the re-exported `languageSemantics`.
+// Language folders register their semantics on first use; lookups elsewhere go
+// through the re-exported `languageSemantics`, which loads the language's module.
 export { languageSemantics } from "./languages";
-// Registers each language's semantics (highlighting hooks, construct docs).
-import "./kotlin";
-import "./python";
-import "./php";
-import "./go";
-import "./java";
-import "./javascript";
-import "./cpp";
-import "./razor";
 
 const semanticBackoff = featureBackoff();
 
@@ -61,6 +70,13 @@ const TYPE_CLASS: Record<string, string> = {
   record: "type",
   recordComponent: "property",
   attribute: "annotation",
+  // Roslyn extensions
+  recordClass: "type",
+  recordStruct: "type",
+  delegate: "type",
+  extensionMethod: "function",
+  field: "property",
+  constant: "constant",
   enumMember: "constant",
   property: "property",
   parameter: "parameter",
@@ -104,6 +120,9 @@ export function rainbowIndex(name: string): number {
 /** Locals and parameters only: no fields, statics, constants, library or `self` names. */
 const RAINBOW_TYPES = new Set(["variable", "parameter"]);
 const NOT_LOCAL = new Set(["static", "constant", "defaultLibrary", "global", "classScope", "fileScope"]);
+
+/** A name being typed parses as a zero-width recovery node, and a mark decoration may not be empty. */
+const nonEmpty = (r: { from: number; to: number }) => r.from < r.to;
 
 function rangeCoverage(ranges: Array<{ from: number; to: number }>) {
   ranges.sort((a, b) => a.from - b.from || a.to - b.to);
@@ -164,9 +183,11 @@ export function semanticRanges(
     if (base && base !== "variable") classes.push(`cm-sem-${base}`);
     // `hasOwn`: servers send names like `constructor` (jdtls) that `Object.prototype` also has.
     for (const n of names) if (Object.hasOwn(MODIFIER_CLASS, n)) classes.push(`cm-sem-${MODIFIER_CLASS[n]}`);
-    semantics?.tokenClasses?.({ type, modifiers: names, kind, classes, marksLocals, from, doc, tree });
+    const token: SemanticToken = { type, modifiers: names, kind, classes, marksLocals, from, doc, tree };
+    semantics?.tokenClasses?.(token);
     const local =
       rainbow &&
+      token.local !== false &&
       !constant &&
       !names.includes("selfParameter") &&
       !names.some((n) => NOT_LOCAL.has(n)) &&
@@ -193,7 +214,7 @@ export function semanticRanges(
     );
   }
   out.push(...syntax);
-  return out.sort((a, b) => a.from - b.from || a.to - b.to);
+  return out.filter(nonEmpty).sort((a, b) => a.from - b.from || a.to - b.to);
 }
 
 const markCache = new Map<string, Decoration>();
@@ -220,39 +241,198 @@ export function semanticHighlights(state: EditorState): DecorationSet {
   return state.field(semanticField, false) ?? Decoration.none;
 }
 
+/** Lines asked for above and below the visible ones when a server answers by range. */
+const RANGE_MARGIN = 100;
+
+/** The first and last of the lines `from..to` (0-based, inclusive) that `asked` doesn't cover, or null. */
+export function missingLines(
+  asked: ReadonlyArray<[number, number]>,
+  from: number,
+  to: number,
+): [number, number] | null {
+  const covered = (line: number) => asked.some(([a, b]) => a <= line && line <= b);
+  let first = from;
+  while (first <= to && covered(first)) first++;
+  if (first > to) return null;
+  let last = to;
+  while (covered(last)) last--;
+  return [first, last];
+}
+
+/** `into` with its tokens on lines `first..last` replaced by `answer`'s there, mapped onto `into`'s legend. */
+export function mergeRangeTokens(into: SemanticTokens, answer: SemanticTokens, first: number, last: number) {
+  const index = (names: string[], name: string) => {
+    const i = names.indexOf(name);
+    return i >= 0 ? i : names.push(name) - 1;
+  };
+  const types = answer.tokenTypes.map((t) => index(into.tokenTypes, t));
+  const modifiers = answer.tokenModifiers.map((m) => index(into.tokenModifiers, m));
+  const data: number[] = [];
+  for (let i = 0; i + 4 < into.data.length; i += 5)
+    if (into.data[i]! < first || into.data[i]! > last) data.push(...into.data.slice(i, i + 5));
+  const d = answer.data;
+  for (let i = 0; i + 4 < d.length; i += 5) {
+    if (d[i]! < first || d[i]! > last) continue;
+    let bits = 0;
+    for (let b = 0; b < modifiers.length; b++)
+      if (d[i + 4]! & (1 << b) && modifiers[b]! < 32) bits |= 1 << modifiers[b]!;
+    data.push(d[i]!, d[i + 1]!, d[i + 2]!, types[d[i + 3]!] ?? d[i + 3]!, bits);
+  }
+  into.data = data;
+}
+
+/** After the last edit, how long until the whole file's syntax colours are recomputed (see `rangesIn`). */
+const SETTLE_MS = 300;
+/** More separate edited places than this (Replace All, many carets) are recomputed with the whole file at once. */
+const MAX_WINDOWS = 8;
+
+/** `ranges` grown to whole lines, sorted and merged. */
+function lineWindows(doc: Text, ranges: ReadonlyArray<{ from: number; to: number }>) {
+  const lines = ranges
+    .map((r) => ({
+      from: doc.lineAt(Math.min(r.from, doc.length)).from,
+      to: doc.lineAt(Math.min(Math.max(r.from, r.to), doc.length)).to,
+    }))
+    .sort((a, b) => a.from - b.from);
+  const out: Array<{ from: number; to: number }> = [];
+  for (const r of lines) {
+    const last = out.at(-1);
+    if (last && r.from <= last.to + 1) last.to = Math.max(last.to, r.to);
+    else out.push(r);
+  }
+  return out;
+}
+
 const semanticPlugin = ViewPlugin.fromClass(
   class {
     private refresh = debounce(() => void this.run(), 600);
+    private settle = debounce(() => {
+      if (!this.destroyed) this.refreshSyntax(this.view.state.doc);
+    }, SETTLE_MS);
+    /** Changed ranges (in the current document) waiting for `refreshWindows`; null when none is queued. */
+    private pending: Array<{ from: number; to: number }> | null = null;
+    /** Whether the queued ranges come from an edit or a new tree, which restart the wait for `settle`. */
+    private pendingEdit = false;
+    /** Lines off screen may still have mapped marks: `settle` has not run since the last windowed pass. */
+    private unsettled = false;
     private offReady: () => void;
+    private offSettled: () => void;
+    private offSemantics: () => void;
     private rainbow = editorPrefs().semanticHighlighting;
+    private dimInactive = editorPrefs().dimInactiveCode;
     private docstringFormat = editorPrefs().docstringFormat;
     /** Last answer, re-decorated without a request when Semantic highlighting is toggled. */
     private last: { doc: Text; tokens: SemanticTokens | null } | null = null;
     private destroyed = false;
     private tree: Tree | null = null;
+    private semantics: LanguageSemantics | undefined;
+    /** Edited ranges (in the current document) whose server marks `checkEdited` has yet to check; null when none. */
+    private edited: Array<{ from: number; to: number }> | null = null;
+    /** A whole-file `refreshSyntax` is queued; a later edit that would not need one still runs it. */
+    private wholeQueued = false;
+    /** The tokens of a document the server answers by range, and the lines (0-based, inclusive) asked so far. */
+    private ranged: { doc: Text; tokens: SemanticTokens; lines: Array<[number, number]> } | null = null;
+    /** The range request in flight: one at a time, so fast scrolling doesn't pile them up. */
+    private rangeRequest: RequestId | null = null;
+    private fetchRanges = debounce(() => void this.fetchRange(), 100);
     constructor(private view: EditorView) {
+      this.semantics = languageSemantics(docOf(view)?.language);
       queueMicrotask(() => {
         if (!this.destroyed) this.decorate(this.view.state.doc, null);
       });
       this.offReady = onLspRefresh("semanticTokens", () => this.refresh());
+      // A server whose request timed out while it was loading the project
+      // (`csharp-ls: textDocument/semanticTokens/full timed out`) sends no
+      // `workspace/semanticTokens/refresh` when the load ends; ask once its
+      // long busy spell settles, like the other background features do.
+      this.offSettled = onServerSettled(() => this.refresh());
+      // The language's parse-tree rules may arrive after this view opened (its module is lazy).
+      this.offSemantics = onLanguageSemanticsChanged(() => {
+        if (this.destroyed) return;
+        const semantics = languageSemantics(docOf(this.view)?.language);
+        if (semantics === this.semantics) return;
+        this.semantics = semantics;
+        if (!semantics) return;
+        const last = this.last;
+        if (last && last.doc === this.view.state.doc) this.decorate(last.doc, last.tokens);
+        else this.refreshSyntax(this.view.state.doc);
+      });
       // Requests semantic tokens while the view opens.
       // Later refreshes still use the debounced `refresh`.
       void this.run();
     }
     update(u: ViewUpdate) {
       const tree = syntaxTree(u.state);
-      if (u.docChanged || tree !== this.tree) {
+      const semantics = languageSemantics(docOf(this.view)?.language);
+      // The parser and the document's language are reconfigured in separate transactions.
+      const switched = semantics !== this.semantics;
+      this.semantics = semantics;
+      // The answer in flight is for text that is gone; `run` starts over once the edits settle.
+      if (u.docChanged) this.cancelRange();
+      else if (u.viewportChanged && this.ranged) this.fetchRanges();
+      if (u.docChanged || tree !== this.tree || switched) {
         this.tree = tree;
         this.refresh();
-        const doc = u.state.doc;
-        queueMicrotask(() => {
-          if (!this.destroyed && this.view.state.doc === doc) this.refreshSyntax(doc);
-        });
+        const edited =
+          switched ||
+          semantics?.rangesIn ||
+          semantics?.syntaxRanges ||
+          semantics?.fallbackRanges ||
+          this.wholeQueued ||
+          highlightingLevelOf(u.state) === "none"
+            ? null
+            : this.editedRanges(u);
+        if (semantics?.rangesIn && !switched) {
+          // Recompute the lines on screen and those edited; the rest of the file waits for a pause.
+          const queued = this.pending !== null;
+          const ranges = (this.pending ?? []).map((r) => ({
+            from: u.changes.mapPos(r.from, -1),
+            to: u.changes.mapPos(r.to, 1),
+          }));
+          const reach = semantics.rangesReach ?? 0;
+          const end = u.state.doc.length;
+          u.changes.iterChangedRanges(
+            (_fromA, _toA, from, to) => void ranges.push({ from, to: Math.min(end, to + reach) }),
+          );
+          this.pending = ranges;
+          this.pendingEdit = true;
+          if (!queued) queueMicrotask(() => this.refreshWindows());
+        } else if (edited) {
+          // Without parse-tree colours only the server marks an edit changed can go, and only there.
+          const queued = this.edited !== null;
+          this.edited = edited;
+          if (!queued) queueMicrotask(() => this.checkEdited());
+        } else {
+          this.wholeQueued = true;
+          this.edited = null;
+          const doc = u.state.doc;
+          queueMicrotask(() => {
+            if (!this.destroyed && this.view.state.doc === doc) this.refreshSyntax(doc);
+          });
+        }
+      } else if (u.viewportChanged && this.unsettled && this.pending === null) {
+        // Lines scrolled into view before the pause get their colours now.
+        this.pending = [];
+        queueMicrotask(() => this.refreshWindows());
       }
       const rainbow = editorPrefs().semanticHighlighting;
+      const dimInactive = editorPrefs().dimInactiveCode;
       const docstringFormat = editorPrefs().docstringFormat;
-      if (rainbow === this.rainbow && docstringFormat === this.docstringFormat) return;
+      // The None highlighting level takes the semantic colouring out too; coming back
+      // re-decorates from the cached answer without a new request.
+      if (u.transactions.some((tr) => tr.effects.some((e) => e.is(setHighlightingLevel)))) {
+        const last = this.last;
+        queueMicrotask(() => {
+          if (this.destroyed) return;
+          if (last && last.doc === this.view.state.doc) this.decorate(last.doc, last.tokens);
+          else this.refresh();
+        });
+        return;
+      }
+      if (rainbow === this.rainbow && dimInactive === this.dimInactive && docstringFormat === this.docstringFormat)
+        return;
       this.rainbow = rainbow;
+      this.dimInactive = dimInactive;
       this.docstringFormat = docstringFormat;
       const last = this.last;
       // Settings arrive as a compartment reconfiguration; no dispatching inside an update.
@@ -262,16 +442,104 @@ const semanticPlugin = ViewPlugin.fromClass(
         });
       else this.refresh();
     }
+    /**
+     * `refreshSyntax` limited to the queued ranges and the viewport, through `rangesIn`: there the marks come out
+     * as the whole-file pass would make them. Lines outside keep their mapped marks until `settle` runs it.
+     */
+    refreshWindows() {
+      const ranges = this.pending;
+      const edit = this.pendingEdit;
+      this.pending = null;
+      this.pendingEdit = false;
+      if (this.destroyed || !ranges) return;
+      const state = this.view.state;
+      const doc = state.doc;
+      const semantics = languageSemantics(docOf(this.view)?.language);
+      const windows = lineWindows(doc, [...ranges, this.view.viewport]);
+      if (
+        !semantics?.rangesIn ||
+        highlightingLevelOf(state) === "none" ||
+        windows.length > MAX_WINDOWS ||
+        windows.reduce((n, w) => n + w.to - w.from, 0) > doc.length / 2
+      ) {
+        this.settle.cancel();
+        this.refreshSyntax(doc);
+        return;
+      }
+      const tree = syntaxTree(state);
+      let deco = state.field(semanticField);
+      const { syntax, fallback } = semantics.rangesIn(
+        tree,
+        doc,
+        windows,
+        this.rainbow ? (name) => `cm-sem-rainbow-${rainbowIndex(name)}` : undefined,
+      );
+      for (const w of windows) {
+        const touches = (r: { from: number; to: number }) => r.from <= w.to && r.to >= w.from;
+        const shown = syntax.filter((r) => nonEmpty(r) && touches(r));
+        const covered = rangeCoverage([...shown]);
+        const keep = (from: number, to: number, d: Decoration) =>
+          !d.spec.languageSyntax && !covered(from, to) && d.spec.symbol === doc.sliceString(from, to);
+        const retained: Array<{ from: number; to: number }> = [];
+        deco.between(w.from, w.to, (from, to, d) => {
+          if (keep(from, to, d)) retained.push({ from, to });
+        });
+        const retainedCovered = rangeCoverage(retained);
+        const add: Range<Decoration>[] = shown.map((r) => markFor(r.className, r.source).range(r.from, r.to));
+        for (const r of fallback)
+          if (nonEmpty(r) && touches(r) && !covered(r.from, r.to) && !retainedCovered(r.from, r.to))
+            add.push(markFor(r.className, r.source).range(r.from, r.to));
+        deco = deco.update({ filter: keep, filterFrom: w.from, filterTo: w.to, add, sort: true });
+      }
+      this.view.dispatch({ effects: setSemantic.of(deco) });
+      this.unsettled = true;
+      if (edit) this.settle();
+    }
+    /** `this.edited` with the ranges `u` changed, mapped to its document; null past `MAX_WINDOWS` places. */
+    editedRanges(u: ViewUpdate): Array<{ from: number; to: number }> | null {
+      const ranges = (this.edited ?? []).map((r) => ({
+        from: u.changes.mapPos(r.from, -1),
+        to: u.changes.mapPos(r.to, 1),
+      }));
+      u.changes.iterChangedRanges((_fromA, _toA, from, to) => {
+        if (ranges.length <= MAX_WINDOWS) ranges.push({ from, to });
+      });
+      return ranges.length > MAX_WINDOWS ? null : ranges;
+    }
+    /** `refreshSyntax` for a language without parse-tree colours, limited to the edited ranges. */
+    checkEdited() {
+      const ranges = this.edited;
+      this.edited = null;
+      if (this.destroyed || !ranges) return;
+      const doc = this.view.state.doc;
+      const before = this.view.state.field(semanticField);
+      let deco = before;
+      const filter = (from: number, to: number, d: Decoration) =>
+        !d.spec.languageSyntax && d.spec.symbol === doc.sliceString(from, to);
+      for (const { from, to } of ranges) deco = deco.update({ filter, filterFrom: from, filterTo: to });
+      if (deco.size !== before.size) this.view.dispatch({ effects: setSemantic.of(deco) });
+    }
     refreshSyntax(doc: Text) {
+      this.unsettled = false;
+      this.wholeQueued = false;
+      this.edited = null;
+      if (highlightingLevelOf(this.view.state) === "none") {
+        this.view.dispatch({ effects: setSemantic.of(Decoration.none) });
+        return;
+      }
       const tree = syntaxTree(this.view.state);
       const semantics = languageSemantics(docOf(this.view)?.language);
-      const symbols = semantics?.symbolKinds ? semantics.symbolKinds(tree, doc) : undefined;
+      // Only the parse-tree passes read the kinds here; server tokens use them in `semanticRanges`.
+      const symbols =
+        semantics?.symbolKinds && (semantics.syntaxRanges || semantics.fallbackRanges)
+          ? semantics.symbolKinds(tree, doc)
+          : undefined;
       const syntax = semantics?.syntaxRanges
         ? semantics.syntaxRanges(tree, doc, symbols ?? new Map(), editorPrefs().docstringFormat)
         : [];
       const covered = rangeCoverage(syntax);
       const retained: Array<{ from: number; to: number }> = [];
-      const marks = syntax.map((r) => markFor(r.className, r.source).range(r.from, r.to));
+      const marks = syntax.filter(nonEmpty).map((r) => markFor(r.className, r.source).range(r.from, r.to));
       this.view.state.field(semanticField).between(0, doc.length, (from, to, decoration) => {
         if (
           !decoration.spec.languageSyntax &&
@@ -290,13 +558,18 @@ const semanticPlugin = ViewPlugin.fromClass(
           this.rainbow ? (name) => `cm-sem-rainbow-${rainbowIndex(name)}` : undefined,
           symbols ?? new Map(),
         ))
-          if (!covered(r.from, r.to) && !retainedCovered(r.from, r.to))
+          if (nonEmpty(r) && !covered(r.from, r.to) && !retainedCovered(r.from, r.to))
             marks.push(markFor(r.className, r.source).range(r.from, r.to));
       }
       this.view.dispatch({ effects: setSemantic.of(Decoration.set(marks, true)) });
     }
     decorate(doc: Text, tokens: SemanticTokens | null) {
       this.last = { doc, tokens };
+      this.unsettled = false;
+      if (highlightingLevelOf(this.view.state) === "none") {
+        this.view.dispatch({ effects: setSemantic.of(Decoration.none) });
+        return;
+      }
       const ranges = semanticRanges(
         doc,
         tokens ?? { data: [], tokenTypes: [], tokenModifiers: [] },
@@ -323,20 +596,70 @@ const semanticPlugin = ViewPlugin.fromClass(
       try {
         const tokens = await lspRequest(() => commands.lspSemanticTokens(doc.doc));
         if (view.state.doc !== state.doc) return this.refresh();
+        this.cancelRange();
+        if (tokens?.byRange) {
+          // Marks mapped from before stay until the first range answer replaces them.
+          this.ranged = { doc: state.doc, tokens: { ...tokens, data: [] }, lines: [] };
+          return void this.fetchRange();
+        }
+        this.ranged = null;
         this.decorate(state.doc, tokens);
       } catch (e) {
         if (isUnavailable(e)) semanticBackoff.mark(doc.doc);
       }
     }
+    /** Asks for the lines around the viewport that the server hasn't answered yet. */
+    async fetchRange() {
+      const ranged = this.ranged;
+      const doc = docOf(this.view);
+      const text = this.view.state.doc;
+      if (this.destroyed || !ranged || !doc || this.rangeRequest !== null || text !== ranged.doc) return;
+      const { from, to } = this.view.viewport;
+      const missing = missingLines(
+        ranged.lines,
+        Math.max(0, text.lineAt(from).number - 1 - RANGE_MARGIN),
+        Math.min(text.lines - 1, text.lineAt(to).number - 1 + RANGE_MARGIN),
+      );
+      if (!missing) return;
+      const [first, last] = missing;
+      const request = nextRequestId();
+      this.rangeRequest = request;
+      const range = { start: { line: first, col: 0 }, end: { line: last, col: text.line(last + 1).length } };
+      let answer: SemanticTokens | null;
+      try {
+        answer = await lspRequest(() => commands.lspSemanticTokensRange(request, doc.doc, range));
+      } catch (e) {
+        if (isUnavailable(e)) semanticBackoff.mark(doc.doc);
+        return;
+      } finally {
+        if (this.rangeRequest === request) this.rangeRequest = null;
+      }
+      if (this.destroyed || this.ranged !== ranged || this.view.state.doc !== text) return;
+      ranged.lines.push([first, last]);
+      if (answer) mergeRangeTokens(ranged.tokens, answer, first, last);
+      this.decorate(text, ranged.tokens);
+      // The view may have moved on while the answer was on its way.
+      void this.fetchRange();
+    }
+    cancelRange() {
+      this.fetchRanges.cancel();
+      if (this.rangeRequest !== null) void commands.cancelRequest(this.rangeRequest).catch(() => {});
+      this.rangeRequest = null;
+    }
     destroy() {
       this.destroyed = true;
+      this.cancelRange();
       this.refresh.cancel();
+      this.settle.cancel();
       this.offReady();
+      this.offSettled();
+      this.offSemantics();
     }
   },
 );
 
-export function semanticExtension(ctx?: Pick<EditorDocContext, "large">): Extension {
+export function semanticExtension(ctx?: Partial<Pick<EditorDocContext, "large" | "language">>): Extension {
+  if (ctx?.language) void ensureLanguageSemantics(ctx.language);
   if (ctx?.large) return [];
   // Higher-precedence decoration sources create the *inner* DOM nodes, so this
   // must outrank Lezer's highlighter for Color Scheme attributes to win.
