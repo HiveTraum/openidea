@@ -419,6 +419,7 @@ mod tests {
             truncated: false,
             ttfb_ms: 1.0,
             total_ms: 2.0,
+            grpc: None,
         }
     }
 

@@ -330,6 +330,7 @@ Content-Type: application/json
             truncated: false,
             ttfb_ms: 1.0,
             total_ms: 1.0,
+            grpc: None,
         };
         let mut globals = HashMap::new();
         let result =
