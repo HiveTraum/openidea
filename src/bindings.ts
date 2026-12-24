@@ -770,7 +770,7 @@ export const commands = {
 	coverageImport: (path: IpcPath) => typedError<CoverageSuite, IdeError>(__TAURI_INVOKE("coverage_import", { path })),
 	/**
 	 *  How to run `config` with coverage: the command to launch and where its report will be,
-	 *  or which tool is missing.
+	 *  or which tool is missing. A Java application comes with its classpath resolved.
 	 */
 	coveragePrepare: (config: RunConfig_Deserialize) => typedError<CoveragePrepared_Serialize, IdeError>(__TAURI_INVOKE("coverage_prepare", { config })),
 	/**
@@ -9597,10 +9597,21 @@ export type CoverageReportSpec =
 { kind: "lcov"; runner: string; path: IpcPath; base: IpcPath } | 
 /**  `go test -coverprofile`; import paths under `module` map to `module_dir`. */
 { kind: "goProfile"; path: IpcPath; module: string; moduleDir: IpcPath } | 
+/**
+ *  Data a program built with `go build -cover` left in `dir`, converted to a cover profile by
+ *  `argv` first (`go tool covdata textfmt … -o=<profile>`). `modules` maps the main modules'
+ *  paths to their directories.
+ */
+{ kind: "goCovData"; dir: IpcPath; argv: string[]; cwd: IpcPath; env: { [key in string]: string }; profile: IpcPath; modules: { [key in string]: IpcPath } } | 
 /**  SimpleCov's `.resultset.json`; relative paths resolve against `base`. */
 { kind: "simpleCov"; path: IpcPath; base: IpcPath } | 
 /**  Every JaCoCo XML report (Maven `target/site/jacoco`, Gradle `build/reports/jacoco`) under `dir`. */
 { kind: "jacoco"; dir: IpcPath } | 
+/**
+ *  Execution data `exec` of the JaCoCo agent, reported for the class folders `classes` by
+ *  JaCoCo's command line tool `cli`; `sources` are the source roots files are looked up in.
+ */
+{ kind: "jacocoExec"; java: string; cli: IpcPath; exec: IpcPath; classes: IpcPath[]; sources: IpcPath[] } | 
 /**
  *  The Cobertura reports `dotnet test` left in its results directory `dir`: one per test
  *  project and target framework. `hint` explains why there might be none.
@@ -10686,6 +10697,8 @@ export type DebugCapabilities = {
 	clipboardContext?: boolean,
 	/**  The execution point can be moved ([`DebugManager::set_next_statement`]). */
 	gotoTargets?: boolean,
+	/**  The session shows a core dump: its program can't be resumed, stepped or changed. */
+	coreDump?: boolean,
 };
 
 /**  A completion the adapter offers for an expression (DAP `completions`). */
@@ -22421,7 +22434,8 @@ export type StackFrame_Deserialize = {
 	sourceUrl?: string | null,
 	/**
 	 *  Why the frame has no source to show: `symbols` (none loaded for its module) or
-	 *  `source` (its symbols name a file that isn't on disk and can't be downloaded).
+	 *  `source` (its symbols name a file that isn't on disk and can't be downloaded), or `file`
+	 *  (a core dump's program was built from a file that isn't on disk).
 	 */
 	missingSource?: string | null,
 	/**  The module (DLL file name) of a frame missing its symbols or shown decompiled. */
@@ -22446,7 +22460,8 @@ export type StackFrame_Serialize = {
 	sourceUrl?: string | null,
 	/**
 	 *  Why the frame has no source to show: `symbols` (none loaded for its module) or
-	 *  `source` (its symbols name a file that isn't on disk and can't be downloaded).
+	 *  `source` (its symbols name a file that isn't on disk and can't be downloaded), or `file`
+	 *  (a core dump's program was built from a file that isn't on disk).
 	 */
 	missingSource?: string | null,
 	/**  The module (DLL file name) of a frame missing its symbols or shown decompiled. */

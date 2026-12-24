@@ -191,25 +191,29 @@ async fn greeter_server() -> (u16, tokio::sync::oneshot::Receiver<(http::HeaderM
                 respond.send_response(refused.unwrap(), true).unwrap();
                 continue;
             }
-            let (parts, mut body) = request.into_parts();
-            let mut bytes = Vec::new();
-            while let Some(chunk) = body.data().await {
-                let chunk = chunk.unwrap();
-                body.flow_control().release_capacity(chunk.len()).unwrap();
-                bytes.extend_from_slice(&chunk);
-            }
-            if let Some(seen) = seen.take() {
-                let _ = seen.send((parts.headers, bytes));
-            }
-            let mut stream = respond.send_response(head.body(()).unwrap(), false).unwrap();
-            let messages = [reply("hello"), reply("again")].concat();
-            for part in [&messages[..3], &messages[3..14], &messages[14..]] {
-                stream.send_data(part.to_vec().into(), false).unwrap();
-            }
-            let mut trailers = http::HeaderMap::new();
-            trailers.insert("grpc-status", "0".parse().unwrap());
-            trailers.insert("x-served-by", "test".parse().unwrap());
-            stream.send_trailers(trailers).unwrap();
+            let seen = seen.take();
+            // The request body only arrives while the connection is polled, so it is read off this loop.
+            tokio::spawn(async move {
+                let (parts, mut body) = request.into_parts();
+                let mut bytes = Vec::new();
+                while let Some(chunk) = body.data().await {
+                    let chunk = chunk.unwrap();
+                    body.flow_control().release_capacity(chunk.len()).unwrap();
+                    bytes.extend_from_slice(&chunk);
+                }
+                if let Some(seen) = seen {
+                    let _ = seen.send((parts.headers, bytes));
+                }
+                let mut stream = respond.send_response(head.body(()).unwrap(), false).unwrap();
+                let messages = [reply("hello"), reply("again")].concat();
+                for part in [&messages[..3], &messages[3..14], &messages[14..]] {
+                    stream.send_data(part.to_vec().into(), false).unwrap();
+                }
+                let mut trailers = http::HeaderMap::new();
+                trailers.insert("grpc-status", "0".parse().unwrap());
+                trailers.insert("x-served-by", "test".parse().unwrap());
+                stream.send_trailers(trailers).unwrap();
+            });
         }
     });
     (port, received)
