@@ -122,6 +122,7 @@ const deferred: Feature[] = [
   { name: "thymeleaf", load: () => import("./thymeleaf") },
   { name: "jni", load: () => import("./jni") },
   { name: "jshell", load: () => import("./jshell") },
+  { name: "javadoc", load: () => import("./javadoc") },
   { name: "xml-java", load: () => import("./xml-java") },
   { name: "database", load: () => import("./database") },
   { name: "graphql", load: () => import("./graphql") },
@@ -240,7 +241,7 @@ function activation() {
       finishFeaturesReady();
       // Features register their prefetched views while activating; start the idle prefetch
       // after that so those views are warm before the first time they are opened.
-      if (typeof window !== "undefined") prefetchLazyComponents();
+      if (typeof window !== "undefined") push(prefetchLazyComponents());
     },
     dispose() {
       disposed = true;

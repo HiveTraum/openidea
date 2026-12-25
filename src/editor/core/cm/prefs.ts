@@ -61,6 +61,7 @@ import { closeJavadocTag, enterInBlockComment, enterInDocComment, enterInDocstri
 import { renderDocComments } from "./renderedDocs";
 import {
   cursorLineEnd,
+  replaceQuotes,
   rustLifetimeQuote,
   skipClosingBracket,
   enterInStringLiteral,
@@ -80,6 +81,7 @@ import { emptyTag } from "./emptyTag";
 import { splitTag } from "./splitTag";
 import { attributeTag } from "./attributeTag";
 import { cdata } from "./cdata";
+import { injectLanguage } from "./injectLanguage";
 import { rubyInterpolation } from "./rubyInterpolation";
 import { attributeQuotes } from "./attributeQuotes";
 import { pythonSelf } from "./pythonSelf";
@@ -654,11 +656,15 @@ export function richTextCopyExtension(byDefault: boolean): Extension {
 
 // --- caret / scrolling / mouse ----------------------------------------------
 
+const SHARED_FONT_ZOOM_KEY = "openidea.editorFontZoom";
+const clampFontZoom = (zoom: number) => Math.max(-6, Math.min(36, zoom));
+
 /**
- * Font zoom new editors start from. ⌘/Ctrl+wheel keeps every open editor on the
- * same value (#2480), so editors opened afterwards match the others.
+ * Font zoom new editors start from, also after a restart. ⌘/Ctrl+wheel keeps every open editor
+ * on the same value (#2480), so editors opened afterwards match the others.
  */
-let sharedFontZoom = 0;
+let sharedFontZoom = clampFontZoom(Number(localStorage.getItem(SHARED_FONT_ZOOM_KEY)) || 0);
+let sharedFontZoomVersion = 0;
 const sharedFontZoomListeners = new Set<(zoom: number, reset: boolean) => void>();
 
 export function getSharedFontZoom(): number {
@@ -670,11 +676,27 @@ export function subscribeSharedFontZoom(listener: (zoom: number, reset: boolean)
   return () => void sharedFontZoomListeners.delete(listener);
 }
 
+function storeSharedFontZoom(zoom: number): void {
+  sharedFontZoom = zoom;
+  sharedFontZoomVersion++;
+  if (zoom) localStorage.setItem(SHARED_FONT_ZOOM_KEY, String(zoom));
+  else localStorage.removeItem(SHARED_FONT_ZOOM_KEY);
+}
+
+/** Changes whenever all editors are zoomed: a tab hidden meanwhile takes the zoom when it is shown (`showSharedFontZoom`). */
+export const fontZoomVersion = (): number => sharedFontZoomVersion;
+
+/** Gives `view`, hidden since `version`, the zoom all editors were set to meanwhile. */
+export function showSharedFontZoom(view: EditorView, version: number): void {
+  if (version === sharedFontZoomVersion || view.state.field(fontZoom, false) === undefined) return;
+  if (view.state.field(fontZoom) !== sharedFontZoom) view.dispatch({ effects: setFontZoom.of(sharedFontZoom) });
+}
+
 /** Updates the shared font zoom (for `wheelZoomScope === "all"`) across all open editors and listeners. */
 export function setSharedFontZoom(value: number): void {
-  const next = Math.max(-6, Math.min(36, value));
+  const next = clampFontZoom(value);
   const changed = next !== sharedFontZoom;
-  sharedFontZoom = next;
+  storeSharedFontZoom(next);
   for (const ed of useEditorRegistry.getState().editors) {
     if (ed.view.state.field(fontZoom, false) === undefined) continue;
     if (ed.view.state.field(fontZoom) !== next) ed.view.dispatch({ effects: setFontZoom.of(next) });
@@ -715,7 +737,7 @@ export const fontZoom = StateField.define<number>({
 export function stepFontZoom(view: EditorView, delta: number): void {
   const z = view.state.field(fontZoom, false);
   if (z === undefined) return;
-  const next = Math.max(-6, Math.min(36, z + delta));
+  const next = clampFontZoom(z + delta);
   if (next !== z) view.dispatch({ effects: setFontZoom.of(next) });
 }
 
@@ -726,7 +748,7 @@ export function stepFontZoom(view: EditorView, delta: number): void {
 export function stepAllEditorsFontZoom(origin: EditorView, delta: number): void {
   const current = origin.state.field(fontZoom, false);
   if (current === undefined) return;
-  const next = Math.max(-6, Math.min(36, current + delta));
+  const next = clampFontZoom(current + delta);
   if (next === current) return;
   setSharedFontZoom(next);
 }
@@ -748,7 +770,7 @@ export function resetEditorFontZoom(view: EditorView): void {
 
 /** Resets every open editor's font zoom, and the value new editors start from. */
 export function resetAllEditorsFontZoom(): void {
-  sharedFontZoom = 0;
+  storeSharedFontZoom(0);
   for (const ed of useEditorRegistry.getState().editors) resetEditorFontZoom(ed.view);
   for (const listener of sharedFontZoomListeners) listener(0, true);
 }
@@ -784,7 +806,7 @@ export function stepConfiguredEditorsFontZoom(
  */
 export function stepEveryEditorFontZoom(origin: EditorView | null, delta: number): void {
   const before = origin?.state.field(fontZoom, false);
-  const next = Math.max(-6, Math.min(36, (before ?? sharedFontZoom) + delta));
+  const next = clampFontZoom((before ?? sharedFontZoom) + delta);
   // A notebook cell is not in the registry.
   if (before !== undefined && before !== next) origin!.dispatch({ effects: setFontZoom.of(next) });
   setEveryEditorFontZoom(next);
@@ -1007,11 +1029,17 @@ const caretGlide = ViewPlugin.fromClass(
       this.win.removeEventListener("blur", this.onMouseUp);
     }
     update(u: ViewUpdate) {
+      if (u.docChanged || u.geometryChanged) {
+        this.measureId++;
+        this.set(false);
+        return;
+      }
+      if (!u.selectionSet) return;
       const from = u.startState.selection;
       const to = u.state.selection;
       const dragging =
         this.pointerDown && this.pointerDragged && u.transactions.some((tr) => tr.isUserEvent("select.pointer"));
-      if (!u.selectionSet || u.docChanged || u.geometryChanged || from.ranges.length !== to.ranges.length || dragging) {
+      if (from.ranges.length !== to.ranges.length || dragging) {
         // A drag can start before the click's measure runs; its write must not turn the
         // transition back on after the caret has moved (#5928).
         this.measureId++;
@@ -1046,7 +1074,19 @@ const caretGlide = ViewPlugin.fromClass(
       if (on === this.on) return;
       this.on = on;
       if (!on) this.cancelMoves();
-      this.view.scrollDOM.querySelector(":scope > .cm-cursorLayer")?.classList.toggle("cm-openidea-caretGlide", on);
+      const layer = this.view.scrollDOM.querySelector(":scope > .cm-cursorLayer");
+      if (!layer) return;
+      layer.classList.toggle("cm-openidea-caretGlide", on);
+      if (on) {
+        // Commit the transition rule at each caret's current position before drawSelection writes
+        // the new coordinates in the same measure pass, so engines like WebKit animate the first
+        // click or jump after typing, scrolling, or dragging.
+        for (const caret of layer.querySelectorAll(".cm-cursor")) {
+          const style = this.win.getComputedStyle(caret);
+          void style.left;
+          void style.top;
+        }
+      }
     }
   },
 );
@@ -1189,6 +1229,9 @@ export function prefsExtension(o: PrefsOptions): Extension {
     out.push(Prec.highest(templateStringOnBrace(o.language ?? "", k.pairBrackets)));
   if (k.pairBrackets && !o.readOnly) out.push(Prec.highest(templateBrace(o.language ?? "")));
   if (k.rubyInterpolationOnHash && !o.readOnly && o.language === "ruby") out.push(Prec.highest(rubyInterpolation));
+  // Ahead of the handlers that wrap or replace the selection.
+  if (!o.readOnly && (k.pairQuotes || k.surroundSelection))
+    out.push(Prec.highest(replaceQuotes({ quote: k.pairQuotes, text: k.surroundSelection })));
   if (!k.surroundSelection) out.push(Prec.highest(noSurround));
   else if (!o.readOnly) out.push(surroundWithAngles);
   // Before the closing quote handler, which would step over the pair's second quote.
@@ -1213,6 +1256,7 @@ export function prefsExtension(o: PrefsOptions): Extension {
   if (!o.readOnly && o.language && MARKUP_LANGUAGES.has(o.language)) out.push(tagAttributes, emptyTag(o.language));
   if (!o.readOnly && o.language) out.push(splitTag(o.language));
   if (!o.readOnly && XML_LANGUAGES.has(o.language ?? "")) out.push(cdata);
+  if (!o.readOnly) out.push(injectLanguage);
   // XAML writes a property as `<Button.Content>`: a tag with the attribute's name is another element.
   if (!o.readOnly && o.language === "xml" && !/\.xaml$/i.test(o.path)) out.push(attributeTag);
   if (!o.readOnly && k.reformatBlockOnTypingBrace) {

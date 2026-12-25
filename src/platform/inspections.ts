@@ -28,6 +28,8 @@ export type ProfileOverrides = Readonly<Record<string, InspectionOverride>>;
 
 export interface CustomProfile {
   name: string;
+  /** Free-text description shown in Settings › Editor › Inspections. */
+  description?: string;
   overrides: ProfileOverrides;
 }
 
@@ -37,6 +39,10 @@ export interface InspectionSettingsValid {
   profile: ProfileId;
   default: ProfileOverrides;
   project: ProfileOverrides;
+  /** Description of the `Default` profile. */
+  defaultDescription: string;
+  /** Description of the `Project Default` profile. */
+  projectDescription: string;
   ideProfiles: CustomProfiles;
   projectProfiles: CustomProfiles;
 }
@@ -45,6 +51,8 @@ export const DEFAULT_INSPECTIONS: InspectionSettingsValid = {
   profile: "default",
   default: {},
   project: {},
+  defaultDescription: "",
+  projectDescription: "",
   ideProfiles: {},
   projectProfiles: {},
 };
@@ -89,7 +97,8 @@ function validateCustom(raw: unknown): Record<string, CustomProfile> {
     const o = obj(v);
     if (!key.trim()) continue;
     const name = typeof o.name === "string" && o.name.trim() ? o.name.trim() : key;
-    out[key] = { name, overrides: validateOverrides(o.overrides) };
+    const description = typeof o.description === "string" ? o.description.trim() : "";
+    out[key] = { name, ...(description ? { description } : {}), overrides: validateOverrides(o.overrides) };
   }
   return out;
 }
@@ -104,6 +113,8 @@ export function validateInspections(raw: unknown): InspectionSettingsValid {
     profile,
     default: validateOverrides(r.default),
     project: validateOverrides(r.project),
+    defaultDescription: typeof r.defaultDescription === "string" ? r.defaultDescription.trim() : "",
+    projectDescription: typeof r.projectDescription === "string" ? r.projectDescription.trim() : "",
     ideProfiles: validateCustom(r.ideProfiles),
     projectProfiles: validateCustom(r.projectProfiles),
   };
@@ -140,6 +151,13 @@ export function effectiveProfileId(s: InspectionSettingsValid, hasProject: boole
 export function profileLabel(s: InspectionSettingsValid, id: ProfileId): string {
   if (id === "default" || id === "project") return PROFILE_LABELS[id];
   return customOf(s, id)?.name ?? id;
+}
+
+/** Description of profile `id`; empty when it has none. */
+export function profileDescription(s: InspectionSettingsValid, id: ProfileId): string {
+  if (id === "default") return s.defaultDescription;
+  if (id === "project") return s.projectDescription;
+  return customOf(s, id)?.description ?? "";
 }
 
 /** Overrides of profile `id` (empty when it does not exist). */
@@ -254,6 +272,10 @@ export const CONFLICT_MARKERS_INSPECTION = "builtin:merge-conflict-markers";
 export const HTTP_JSON_BODY_PRODUCER = "http-json-body";
 export const HTTP_JSON_BODY_INSPECTION = "builtin:http-json-body";
 
+/** Names in a Gradle version catalog without an entry (`features/build-tools/unresolvedCatalogReferences.ts`). */
+export const GRADLE_CATALOG_REFERENCE_PRODUCER = "gradle-catalog-unresolved-reference";
+export const GRADLE_CATALOG_REFERENCE_INSPECTION = "builtin:gradle-catalog-unresolved-reference";
+
 /** Duplicate `<dependency>` declarations in Maven POM files (`features/build-tools/pomDuplicateDependencies.ts`). */
 export const MAVEN_DUPLICATE_DEPENDENCIES_PRODUCER = "maven-duplicate-dependencies";
 export const MAVEN_DUPLICATE_DEPENDENCIES_INSPECTION = "builtin:maven-duplicate-dependencies";
@@ -265,6 +287,25 @@ export const CUCUMBER_UNDEFINED_STEP_INSPECTION = "builtin:cucumber-undefined-st
 /** `needs:` of a GitHub workflow's jobs (`features/github-workflows`). */
 export const WORKFLOW_UNDEFINED_NEEDS_PRODUCER = "github-workflow-undefined-needs";
 export const WORKFLOW_CYCLIC_NEEDS_PRODUCER = "github-workflow-cyclic-needs";
+
+/** `.editorconfig` lines that do nothing (`features/editorconfig/inspections.ts`). */
+export const EDITORCONFIG_INVALID_VALUE_PRODUCER = "editorconfig-invalid-value";
+export const EDITORCONFIG_DUPLICATE_PROPERTY_PRODUCER = "editorconfig-duplicate-property";
+export const EDITORCONFIG_MISPLACED_ROOT_PRODUCER = "editorconfig-misplaced-root";
+
+/** Markdown tables of contents that differ from the headings (`features/viewers/markdown/outdatedTable.ts`). */
+export const MARKDOWN_OUTDATED_TOC_PRODUCER = "markdown-outdated-toc";
+export const MARKDOWN_OUTDATED_TOC_INSPECTION = "builtin:markdown-outdated-toc";
+
+/** Markdown headings without a space after `#` (`features/viewers/markdown/headerSpace.ts`). */
+export const MARKDOWN_HEADER_SPACE_PRODUCER = "markdown-header-space";
+export const MARKDOWN_HEADER_SPACE_INSPECTION = "builtin:markdown-header-space";
+
+/** Markdown `[label]: address` lines (`features/viewers/markdown/linkDefinitionInspections.ts`). */
+export const MARKDOWN_UNUSED_LINK_DEFINITION_PRODUCER = "markdown-unused-link-definition";
+export const MARKDOWN_UNUSED_LINK_DEFINITION_INSPECTION = "builtin:markdown-unused-link-definition";
+export const MARKDOWN_DUPLICATE_LINK_DEFINITION_PRODUCER = "markdown-duplicate-link-definition";
+export const MARKDOWN_DUPLICATE_LINK_DEFINITION_INSPECTION = "builtin:markdown-duplicate-link-definition";
 
 /** Python inheritance checks the IDE computes from its own inheritance graph (no server offers one). */
 export const PYTHON_CIRCULAR_BASES_PRODUCER = "python-circular-bases";
@@ -479,12 +520,83 @@ export const BUILTIN_INSPECTIONS: readonly BuiltinInspection[] = [
     defaultLevel: "error",
   },
   {
+    id: GRADLE_CATALOG_REFERENCE_INSPECTION,
+    producer: GRADLE_CATALOG_REFERENCE_PRODUCER,
+    name: "Unresolved reference in version catalog",
+    group: "Gradle",
+    description:
+      "Reports version.ref values and bundle members in a Gradle version catalog that name no version or library of the catalog. Gradle rejects such a catalog.",
+    defaultLevel: "warning",
+  },
+  {
     id: MAVEN_DUPLICATE_DEPENDENCIES_INSPECTION,
     producer: MAVEN_DUPLICATE_DEPENDENCIES_PRODUCER,
     name: "Duplicate dependencies",
     group: "Maven",
     description:
       "Reports duplicate <dependency> declarations with the same groupId, artifactId, type and classifier inside a Maven POM <dependencies> block. Alt+Enter removes the duplicate declaration.",
+    defaultLevel: "warning",
+  },
+  {
+    id: "builtin:editorconfig-invalid-value",
+    producer: EDITORCONFIG_INVALID_VALUE_PRODUCER,
+    name: "Invalid property value",
+    group: "EditorConfig",
+    description:
+      "Reports values in .editorconfig that the IDE does not read for the property, such as 'spaces' for indent_style or a comment after the value.",
+    defaultLevel: "warning",
+  },
+  {
+    id: "builtin:editorconfig-duplicate-property",
+    producer: EDITORCONFIG_DUPLICATE_PROPERTY_PRODUCER,
+    name: "Duplicate property",
+    group: "EditorConfig",
+    description:
+      "Reports properties in .editorconfig that a later line of the same section sets again. The last one applies. Alt+Enter removes the overridden line.",
+    defaultLevel: "warning",
+  },
+  {
+    id: "builtin:editorconfig-misplaced-root",
+    producer: EDITORCONFIG_MISPLACED_ROOT_PRODUCER,
+    name: "'root' inside a section",
+    group: "EditorConfig",
+    description:
+      "Reports 'root' in a section of .editorconfig, where it has no effect: it belongs above the first section. Alt+Enter moves it to the top of the file.",
+    defaultLevel: "warning",
+  },
+  {
+    id: MARKDOWN_OUTDATED_TOC_INSPECTION,
+    producer: MARKDOWN_OUTDATED_TOC_PRODUCER,
+    name: "Outdated table of contents",
+    group: "Markdown",
+    description:
+      "Reports a table of contents between two <!-- TOC --> comments whose entries differ from the headings of the Markdown file. Alt+Enter updates it.",
+    defaultLevel: "warning",
+  },
+  {
+    id: MARKDOWN_HEADER_SPACE_INSPECTION,
+    producer: MARKDOWN_HEADER_SPACE_PRODUCER,
+    name: "Missing space after header marker",
+    group: "Markdown",
+    description:
+      "Reports text such as '##Title' at the start of a Markdown paragraph: without a space after '#' it is not a heading. A number after '#', as in '#12', is not reported. Alt+Enter inserts the space.",
+    defaultLevel: "warning",
+  },
+  {
+    id: MARKDOWN_UNUSED_LINK_DEFINITION_INSPECTION,
+    producer: MARKDOWN_UNUSED_LINK_DEFINITION_PRODUCER,
+    name: "Unused link definition",
+    group: "Markdown",
+    description: "Reports link definitions in Markdown ([label]: address) that no link or image of the file refers to.",
+    defaultLevel: "warning",
+  },
+  {
+    id: MARKDOWN_DUPLICATE_LINK_DEFINITION_INSPECTION,
+    producer: MARKDOWN_DUPLICATE_LINK_DEFINITION_PRODUCER,
+    name: "Duplicate link definition",
+    group: "Markdown",
+    description:
+      "Reports link definitions in Markdown ([label]: address) whose label an earlier one has. The first one applies.",
     defaultLevel: "warning",
   },
   {
@@ -608,6 +720,40 @@ export function applyProfileMixed<D extends Diagnostic>(profile: ProfileOverride
     list.push(d);
   }
   return [...byProducer].flatMap(([p, list]) => applyProfile(profile, p, list));
+}
+
+/**
+ * `items` of `producer` with only the profile's severity remapping applied:
+ * an inspection turned off still reports, at the severity the profile sets
+ * for it (its code's own override winning over the producer's). Used by
+ * "Run Inspection by Name", which runs the chosen inspection whatever the
+ * profile says about it.
+ */
+export function applyProfileSeverity<D extends Diagnostic>(
+  profile: ProfileOverrides,
+  producer: string,
+  items: readonly D[],
+): readonly D[] {
+  const base = producerInspectionId(producer);
+  const own = profile[base];
+  const fallback = BUILTIN_BY_PRODUCER.get(producer)?.defaultLevel;
+  let changed = false;
+  const out: D[] = [];
+  for (const d of items) {
+    const code = d.code ? profile[codeInspectionId(base, d.code)] : undefined;
+    const level = code?.severity ?? own?.severity ?? fallback;
+    const severity = level ? levelSeverity(level) : d.severity;
+    if (level === "typo") {
+      changed = true;
+      out.push({ ...d, severity, typo: true });
+    } else if (severity !== d.severity) {
+      changed = true;
+      out.push({ ...d, severity });
+    } else {
+      out.push(d);
+    }
+  }
+  return changed ? out : items;
 }
 
 // --- profile in effect --------------------------------------------------------

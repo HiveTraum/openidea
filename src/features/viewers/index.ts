@@ -9,6 +9,7 @@ import { getContext } from "@/platform/context";
 import { call, commands, isErrorKind } from "@/platform/ipc";
 import {
   activeEditor,
+  asyncIntentionProviders,
   intentionProviders,
   registerAnchorProvider,
   registerEditorContribution,
@@ -54,8 +55,12 @@ import { MediaViewer } from "./MediaViewer";
 import { isMediaPath, MAX_MEDIA_SIZE } from "./previewMedia";
 import { markdownAnchorLine } from "./markdown/anchors";
 import { markdownGenerateEntries } from "./markdown/generate";
+import { headerSpaceInspection } from "./markdown/headerSpace";
+import { linkDefinitionInspections } from "./markdown/linkDefinitionInspections";
 import { registerMarkdownLiveSource } from "./markdown/live";
 import { setMarkdownMode, useMarkdownModes, useMarkdownSourceHidden } from "./markdown/modes";
+import { omitHeadingIntentions } from "./markdown/omitHeading";
+import { outdatedTableInspection } from "./markdown/outdatedTable";
 import { reformatTableIntentions } from "./markdown/reformatTable";
 import { tableEditIntentions } from "./markdown/tableEdits";
 import { tableNavigationKeys } from "./markdown/tableNavigation";
@@ -67,6 +72,7 @@ import { rstModes, RstLayoutActions } from "./rst/RstLayoutActions";
 import { SvgLayoutActions, svgModes } from "./svg/SvgEditor";
 import { MarkdownLayoutActions } from "./markdown/MarkdownLayoutActions";
 import { markdownPreviewFontActions } from "./markdown/previewFontActions";
+import { canExportMarkdown } from "./markdown/canExport";
 import { canExtractImages, extractImages, EXTRACT_IMAGES, EXTRACT_IMAGES_TITLE } from "./markdown/extractImages";
 
 const titleOf = (input: EditorInput) => basename(input.path ?? input.key);
@@ -220,6 +226,16 @@ function markdownActions(): Action[] {
       enabled: () => canExtractImages(),
       run: extractImages,
     },
+    {
+      id: "markdown.exportHtml",
+      title: "Export Markdown File to HTML…",
+      category: "Markdown",
+      icon: "export",
+      keywords: ["html", "convert", "save", "print"],
+      when: "textEditorActive",
+      enabled: () => canExportMarkdown(),
+      run: () => import("./markdown/exportHtml").then((m) => m.exportMarkdown()),
+    },
   ];
 }
 
@@ -316,6 +332,22 @@ export function activate(): () => void {
       id: "markdown.tableEdits",
       extensions: ({ language }) =>
         language === "markdown" || language === "mdx" ? intentionProviders.of(tableEditIntentions) : [],
+    }),
+    registerEditorContribution({
+      id: "markdown.omitHeading",
+      extensions: ({ language }) => (language === "markdown" ? asyncIntentionProviders.of(omitHeadingIntentions) : []),
+    }),
+    registerEditorContribution({
+      id: "markdown.outdatedTableOfContents",
+      extensions: (doc) => (doc.language === "markdown" ? outdatedTableInspection(doc) : []),
+    }),
+    registerEditorContribution({
+      id: "markdown.headerSpace",
+      extensions: (doc) => (doc.language === "markdown" ? headerSpaceInspection(doc) : []),
+    }),
+    registerEditorContribution({
+      id: "markdown.linkDefinitions",
+      extensions: (doc) => (doc.language === "markdown" ? linkDefinitionInspections(doc) : []),
     }),
     registerEditorContribution({
       id: "markdown.tableNavigation",

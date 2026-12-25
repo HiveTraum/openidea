@@ -26,6 +26,7 @@ function open(render: (close: () => void) => ReactNode): void {
   const close = () => useDialogs.setState((s) => ({ stack: s.stack.filter((e) => e.id !== id) }));
   useDialogs.setState((s) => ({ stack: [...s.stack, { id, node: render(close) }] }));
 }
+export { open as openServicesDialog };
 
 export function ServicesDialogHost() {
   const stack = useDialogs((s) => s.stack);
@@ -38,7 +39,13 @@ export function ServicesDialogHost() {
   );
 }
 
-export function promptText(title: string, label: string, placeholder: string, value = ""): Promise<string | null> {
+export function promptText(
+  title: string,
+  label: string,
+  placeholder: string,
+  value = "",
+  valid?: (value: string) => boolean,
+): Promise<string | null> {
   return new Promise((resolve) =>
     open((close) => (
       <PromptDialog
@@ -46,6 +53,7 @@ export function promptText(title: string, label: string, placeholder: string, va
         label={label}
         placeholder={placeholder}
         value={value}
+        valid={valid}
         onDone={(v) => {
           close();
           resolve(v);
@@ -60,10 +68,11 @@ function PromptDialog(props: {
   label: string;
   placeholder: string;
   value?: string;
+  valid?: (value: string) => boolean;
   onDone: (v: string | null) => void;
 }) {
   const [value, setValue] = useState(props.value ?? "");
-  const ok = value.trim().length > 0;
+  const ok = value.trim().length > 0 && (props.valid?.(value.trim()) ?? true);
   return (
     <Dialog
       open

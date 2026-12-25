@@ -23,19 +23,21 @@ import {
   type DebugSession,
 } from "../state";
 import { clearObjectMarks, markObject, unmarkObject } from "../objectMarks";
+import { findLanguageDescription, loadSupport } from "@/editor/core/cm/languages";
 import { getContext } from "@/platform/context";
 import { completedSyntaxState } from "@/test/syntax";
 import styles from "../editor/editor.module.css";
 
 const ctx = { doc: 1, path: "/proj/a.py", language: "python", uiMode: null, readOnly: false };
 const views: EditorView[] = [];
+const IDS: Record<string, string> = { "C#": "csharp", Shell: "shellscript", Rust: "rust" };
 
-function makeView(doc: string, language: Extension = []) {
+function makeView(doc: string, language: Extension = [], context = ctx) {
   const view = new EditorView({
     state: completedSyntaxState(
       EditorState.create({
         doc,
-        extensions: [language, lineNumbers(), breakpointGutter(ctx), executionPoint(ctx)],
+        extensions: [language, lineNumbers(), breakpointGutter(context), executionPoint(context)],
       }),
     ),
     parent: document.body,
@@ -546,6 +548,76 @@ describe("execution point", () => {
     useExecutionPoint.setState({ path: ctx.path, line: 1, top: true, values });
     await flush();
     expect(view.dom.querySelector(`.${styles.inlineValue}`)?.textContent ?? null).toBe(expected);
+  });
+
+  it.each([
+    ["JavaScript", "function f() {", "log(`c ${name}: ${e.c}`, 'name');", "name: 1, e: 4"],
+    ["JavaScript", "function f() {", "log(`c ${'name'} ${`e ${name}`}`);", "name: 1"],
+    ["JavaScript", "function f() {", "log(`${list.map((name) => name)}`);", null],
+    ["JavaScript", "function f() {", "log(`name $name {name} \\${name}`);", null],
+    ["JavaScript", "function f() {", "log('${name}');", null],
+    ["TSX", "function f() {", "x = <p title={`c ${name}`}>name</p>;", "name: 1"],
+    ["JavaScript", "function f() { log(`c", "name ${name} e`);", "name: 1"],
+    ["Python", "def f():", "    print(f'c {name} {e!r:>{größe}} {{c}}')", "name: 1, e: 4, größe: 3"],
+    ["Python", "def f():", '    print(f"c {d["name"]} {e}")', "e: 4"],
+    ["Python", "def f():", "    print('{name}', rf'\\d {e}')", "e: 4"],
+    ["PHP", "<?php function f() {", "echo \"c $name {$e} \\$c\", '$c';", "$name: 1, $e: 4"],
+    ["Kotlin", "fun f() {", "log(\"c $name ${e + 1} \\$c\", 'c')", "name: 1, e: 4"],
+    ["Kotlin", "fun f() {", 'log("""c $name', "name: 1"],
+    ["Groovy", "def f() {", "log(\"c $name ${e}\", '$c')", "name: 1, e: 4"],
+    ["Scala", "def f() = {", 'log(s"c $name ${e}", "$c")', "name: 1, e: 4"],
+    ["Dart", "f() {", "log('c $name ${e}', r'$c');", "name: 1, e: 4"],
+    ["C#", "void f() {", 'log($"c {name} {{c}}", "{e}");', "name: 1"],
+    ["C#", "void f() {", 'log($"{name:c} {Max(e, 1):c} {F(x: name)}");', "name: 1, e: 4"],
+    ["C#", "void f() {", 'log($"{name}{e[0]:c}{F(G(1)):c}{(e ? $"{e}" : größe)}");', "name: 1, e: 4, größe: 3"],
+    ["Kotlin", "fun f() {", 'log("${e::name}")', "e: 4"],
+    ["Shell", "f() {", 'echo "$(( name * 2 + e )) ${x:-${x}c}"', "name: 1, e: 4"],
+    ["Kotlin", "fun f() {", 'log("${e.name} ${e?.c} ${1..name}")', "e: 4, name: 1"],
+    ["Groovy", "def f() {", 'log("$e.name")', "e: 4"],
+    ["Shell", "f() {", 'echo "c $name ${x:-c} ${x/c/c} ${#e}"', "name: 1, e: 4"],
+    ["Ruby", "def f", "  log(\"c #{name}\", '#{e}')", "name: 1"],
+    ["Swift", "func f() {", 'log("c \\(name)", "e")', "name: 1"],
+    ["Rust", "fn f() {", 'log("c {name}", e);', "e: 4"],
+    ["Rust", "fn f() {", 'println!("c {name} {e:?} {{c}}");', "name: 1, e: 4"],
+    ["Rust", "fn f() {", 'println!("{:>name$.e$} {0:c$}", x);', "name: 1, e: 4, c: 2"],
+    ["Rust", "fn f() {", 'println!("{ name } {e:}<+#08.3} {{{größe:#?}}}");', "name: 1, e: 4, größe: 3"],
+    ["Rust", "fn f() {", 'println!("{c} {name}", c = e);', "name: 1, c: 2, e: 4"],
+    ["Rust", "fn f() {", 'println!("{c.name} {} {0} \\{c}", 1);', null],
+    ["Rust", "fn f() {", 'println!("\\u{c} \\\\u{e}");', "e: 4"],
+    ["Rust", "fn f() {", 'println!(r#"\\u{c} "{e}""#);', "c: 2, e: 4"],
+    ["Rust", "fn f() {", 'println!("{}", "{name}");', null],
+    ["Rust", "fn f() {", 'x!("{name}"); let s = "{e}"; y(&["{c}"]);', null],
+    ["Rust", "fn f() {", 'std::write!(w, "{name}")?; log::info!(target: "{c}", "{e}");', "name: 1, e: 4"],
+    ["Rust", "fn f() {", 'assert!(x == "{c}", "{name}"); assert_eq!("{c}", x, "{e}");', "name: 1, e: 4"],
+    ["Rust", "fn f() {", 'let v = vec![format!("{name}"), g(format!["{e}"])];', "name: 1, e: 4"],
+    ["Rust", "fn f() {", 'println!(/* c */ "{name}" /* c */, "{e}");', "name: 1"],
+    ["Rust", "fn f() {", 'info!(k = 1; "{name}", "{c}"); info!(log, "{e}"; "k" => 1);', "name: 1, e: 4"],
+    [
+      "Rust",
+      "fn f() {",
+      'assert_eq!(m.x::<M<_, _>>(), "{c}", "{e}"); assert_eq!(1 < 2, "{c}", "{name}");',
+      "e: 4, name: 1",
+    ],
+    ["Rust", 'fn f() { println!("c', '{name} \\\\ {e}");', "name: 1, e: 4"],
+    ["Rust", "fn f() { let g = || {", 'println!("{name}"); }; }', "name: 1"],
+    ["Vue", "<script>", "log(`c ${name}`)</script>", "name: 1"],
+  ])("shows variables embedded in %s strings: %s %s", async (language, head, code, expected) => {
+    const parser = await loadSupport(findLanguageDescription(language, "")!);
+    const view = makeView(`${head}\n${code}`, parser!, { ...ctx, language: IDS[language] ?? "" });
+    const values: Record<string, string> =
+      language === "PHP" ? { $name: "1", $c: "2", $e: "4" } : { name: "1", c: "2", größe: "3", e: "4" };
+    useExecutionPoint.setState({ path: ctx.path, line: 1, top: true, values });
+    await flush();
+    expect(view.dom.querySelector(`.${styles.inlineValue}`)?.textContent ?? null).toBe(expected);
+  });
+
+  it("leaves out names a Rust format call defines itself", async () => {
+    const parser = await loadSupport(findLanguageDescription("Rust", "")!);
+    const source = ["fn f() {", 'println!("{e} {name}",', "// note", "e = 5,", "c = 6);", "}"];
+    const view = makeView(source.join("\n"), parser!, { ...ctx, language: "rust" });
+    useExecutionPoint.setState({ path: ctx.path, line: 1, top: true, values: { name: "1", e: "4" } });
+    await flush();
+    expect(view.dom.querySelector(`.${styles.inlineValue}`)?.textContent).toBe("name: 1");
   });
 
   it("replaces inline values when switching selected frames in the same file", async () => {
